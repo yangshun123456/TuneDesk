@@ -14,6 +14,7 @@ const (
 	CodeMetalOOM            = "metal_oom"
 	CodeGGUFUnsupportedArch = "gguf_unsupported_arch"
 	CodeMissingLlamaCPP     = "missing_llamacpp"
+	CodeMissingDependency   = "missing_dependency"
 	CodePortInUse           = "port_in_use"
 	CodeUnknown             = "unknown"
 )
@@ -45,7 +46,8 @@ var (
 	reLineNumber   = regexp.MustCompile(`(?i)(?:line|lineno|第)\s*(\d+)`)
 	reMetalOOM     = regexp.MustCompile(`(?i)(out of memory|kiorreturnoutofmemory|kiogpucommandbuffercallbackerroroutofmemory|insufficient memory|cannot allocate memory|memoryerror|working_set_size|\[metal\].*(?:memory|alloc|buffer|oom)|gpu.*out of memory|\boom\b)`)
 	reGGUFArch     = regexp.MustCompile(`(?i)(export[-_]gguf|gguf).*(not support|unsupported|does not support|only supports|not implemented)|(not support|unsupported|does not support).*(export[-_]gguf|gguf)`)
-	reLlamaMissing = regexp.MustCompile(`(?i)(llama-quantize|convert_hf_to_gguf(?:\.py)?).*(not found|no such file|missing|cannot find|找不到|不存在)|(not found|no such file|missing|cannot find|找不到|不存在).*(llama-quantize|convert_hf_to_gguf(?:\.py)?)`)
+	reLlamaMissing        = regexp.MustCompile(`(?i)(llama-quantize|convert_hf_to_gguf(?:\.py)?).*(not found|no such file|missing|cannot find|找不到|不存在)|(not found|no such file|missing|cannot find|找不到|不存在).*(llama-quantize|convert_hf_to_gguf(?:\.py)?)`)
+	reMissingTransformers = regexp.MustCompile(`(?i)(?:no module named ['"]?transformers['"]?|未安装\s*transformers)`)
 	reHFGated      = regexp.MustCompile(`(?i)(gatedrepoerror|gated repo|cannot access gated|access to model.*restricted|\b401\b.*(?:unauthorized|client error|huggingface|hf|repo|model)|\b403\b.*(?:forbidden|client error|restricted|huggingface|hf|repo|model)|unauthorized.*huggingface|forbidden.*model)`)
 	reArchBad      = regexp.MustCompile(`(?i)(only supports apple silicon|not apple silicon|apple silicon required|arm64 required|incompatible architecture|intel mac|unsupported arch|非\s*apple\s*silicon|(?:detected|running on|unsupported|incompatible).*x86_64|x86_64.*(?:not support|unsupported|incompatible))`)
 	reJSONLBad     = regexp.MustCompile(`(?i)(jsondecodeerror|unicodedecodeerror|invalid json|expecting value|expecting property name|unterminated string|missing required field|missing field|field missing|invalid messages|缺少必填|字段缺失|jsonl.*(?:invalid|error|decode|missing|format|格式|错误|解析))`)
@@ -70,6 +72,12 @@ func Translate(raw string) AppError {
 		return New(
 			CodeMissingLlamaCPP,
 			"未找到 llama.cpp 转换工具：通用 GGUF 导出依赖 llama-quantize 与 convert_hf_to_gguf.py，请先运行 brew install llama.cpp 或在设置中指定本地 llama.cpp 目录。",
+			raw,
+		)
+	case reMissingTransformers.MatchString(raw):
+		return New(
+			CodeMissingDependency,
+			"依赖缺失：MLX 运行环境缺少 transformers，请先在「环境设置」中安装或修复 MLX 运行环境。",
 			raw,
 		)
 	case reGGUFArch.MatchString(raw):

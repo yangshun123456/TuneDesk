@@ -60,6 +60,18 @@ func TestTranslateEightCategories(t *testing.T) {
 			wantCode: CodePortInUse,
 			wantHint: "端口",
 		},
+		{
+			name:     "missing transformers chinese message",
+			raw:      "未安装 transformers：请先在「环境设置」中安装或修复 MLX 运行环境。",
+			wantCode: CodeMissingDependency,
+			wantHint: "transformers",
+		},
+		{
+			name:     "missing transformers python import error",
+			raw:      "ModuleNotFoundError: No module named 'transformers'",
+			wantCode: CodeMissingDependency,
+			wantHint: "环境设置",
+		},
 	}
 
 	for _, tc := range cases {

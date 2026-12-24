@@ -493,4 +493,51 @@ sys.exit(1)
 			t.Fatalf("expected translated JSONL AppError for line 3, got %T %+v", err, err)
 		}
 	}
+
+	// 验证缺少 transformers 时的中文错误不会被覆盖为 generic 未识别错误
+	missingScript := `#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"error": "未安装 transformers：请先在「环境设置」中安装或修复 MLX 运行环境。"}, ensure_ascii=False))
+sys.exit(1)
+`
+	if err := os.WriteFile(fakePy, []byte(missingScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "TokenStats",
+			call: func() error {
+				_, err := svc.TokenStats(context.Background(), rec.ID, "/models/qwen", 1024)
+				return err
+			},
+		},
+		{
+			name: "PreviewChatTemplate",
+			call: func() error {
+				_, err := svc.PreviewChatTemplate(context.Background(), rec.ID, "/models/qwen", 3)
+				return err
+			},
+		},
+	} {
+		err := tc.call()
+		if err == nil {
+			t.Fatalf("%s: expected missing transformers error", tc.name)
+		}
+		var appErr errorsx.AppError
+		if !errors.As(err, &appErr) {
+			t.Fatalf("%s: expected errorsx.AppError, got %T %v", tc.name, err, err)
+		}
+		if appErr.Code != errorsx.CodeMissingDependency {
+			t.Fatalf("%s: expected code %s, got %s (%+v)", tc.name, errorsx.CodeMissingDependency, appErr.Code, appErr)
+		}
+		if !strings.Contains(appErr.UserMessage, "transformers") || !strings.Contains(appErr.UserMessage, "环境设置") {
+			t.Fatalf("%s: expected transformers & 环境设置 in UserMessage, got %q", tc.name, appErr.UserMessage)
+		}
+		if strings.Contains(appErr.UserMessage, "未识别") {
+			t.Fatalf("%s: must not fall back to generic 未识别 error, got %q", tc.name, appErr.UserMessage)
+		}
+	}
 }
