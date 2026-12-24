@@ -526,11 +526,11 @@ func (s *Service) CompareBaseVsLoRA(ctx context.Context, req CompareRequest, onS
 	}
 	baseArgs := []string{
 		helperScript,
-		"--model", baseModelPath,
-		"--system", req.SystemPrompt,
-		"--prompt", prompt,
-		"--temp", strconv.FormatFloat(temp, 'f', -1, 64),
-		"--max-tokens", strconv.Itoa(maxTokens),
+		"--model=" + baseModelPath,
+		"--system=" + req.SystemPrompt,
+		"--prompt=" + prompt,
+		"--temp=" + strconv.FormatFloat(temp, 'f', -1, 64),
+		"--max-tokens=" + strconv.Itoa(maxTokens),
 	}
 	baseEv, err := s.runCompareOnce(cmpCtx, taskID, pythonPath, baseArgs, hfEnv, runFn)
 	if err != nil {
@@ -545,12 +545,12 @@ func (s *Service) CompareBaseVsLoRA(ctx context.Context, req CompareRequest, onS
 	}
 	adapterArgs := []string{
 		helperScript,
-		"--model", baseModelPath,
-		"--adapter", stagedDir,
-		"--system", req.SystemPrompt,
-		"--prompt", prompt,
-		"--temp", strconv.FormatFloat(temp, 'f', -1, 64),
-		"--max-tokens", strconv.Itoa(maxTokens),
+		"--model=" + baseModelPath,
+		"--adapter=" + stagedDir,
+		"--system=" + req.SystemPrompt,
+		"--prompt=" + prompt,
+		"--temp=" + strconv.FormatFloat(temp, 'f', -1, 64),
+		"--max-tokens=" + strconv.Itoa(maxTokens),
 	}
 	adapterEv, err := s.runCompareOnce(cmpCtx, taskID, pythonPath, adapterArgs, hfEnv, runFn)
 	if err != nil {

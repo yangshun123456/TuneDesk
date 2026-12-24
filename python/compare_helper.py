@@ -94,17 +94,19 @@ def count_tokens(tokenizer: Any, text: str) -> int:
 
 
 def build_generate_kwargs(generate_fn: Any, temp: float, max_tokens: int) -> Dict[str, Any]:
-    """兼容不同版本 mlx_lm.generate 的采样参数签名（sampler vs temp）。"""
+    """兼容不同版本 mlx_lm.generate 的采样参数签名（含 **kwargs 转发到 stream_generate）。"""
     kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
     try:
         params = inspect.signature(generate_fn).parameters
     except (TypeError, ValueError):
         params = {}
 
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     if "verbose" in params:
         kwargs["verbose"] = False
 
-    if "sampler" in params:
+    if "sampler" in params or has_var_kw:
         try:
             from mlx_lm.sample_utils import make_sampler  # type: ignore
 
@@ -113,7 +115,7 @@ def build_generate_kwargs(generate_fn: Any, temp: float, max_tokens: int) -> Dic
         except Exception as exc:
             sys.stderr.write(f"[compare_helper] make_sampler 不可用，尝试回退 temp 参数: {exc}\n")
 
-    if "temp" in params:
+    if "temp" in params or has_var_kw:
         kwargs["temp"] = temp
 
     return kwargs

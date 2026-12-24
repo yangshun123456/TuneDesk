@@ -432,9 +432,14 @@ func TestCompareBaseVsLoRA_SequentialOrderAndStaging(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 
 		var adapterArg string
-		for i := 0; i < len(spec.Args)-1; i++ {
-			if spec.Args[i] == "--adapter" {
+		for i, a := range spec.Args {
+			if strings.HasPrefix(a, "--adapter=") {
+				adapterArg = strings.TrimPrefix(a, "--adapter=")
+				break
+			}
+			if a == "--adapter" && i+1 < len(spec.Args) {
 				adapterArg = spec.Args[i+1]
+				break
 			}
 		}
 		if adapterArg != "" {
@@ -498,7 +503,7 @@ func TestCompareBaseVsLoRA_SequentialOrderAndStaging(t *testing.T) {
 		t.Fatalf("expected 2 sequential calls, got %d", len(calls))
 	}
 	for _, a := range calls[0] {
-		if a == "--adapter" {
+		if a == "--adapter" || strings.HasPrefix(a, "--adapter=") {
 			t.Fatalf("base call must not include --adapter: %v", calls[0])
 		}
 	}
@@ -708,5 +713,69 @@ func TestStartFuse_FailureMarksJobFailed(t *testing.T) {
 	}
 	if status != "failed" || errSummary == "" {
 		t.Fatalf("expected failed export job with error summary, got status=%q summary=%q", status, errSummary)
+	}
+}
+
+func TestCompareBaseVsLoRA_DashPrefixedPromptUsesEqualsForm(t *testing.T) {
+	te := setupTestEnv(t)
+	adapterDir := makeAdapterDir(t, t.TempDir(), "cmp-dash", map[string]string{
+		"adapter_config.json":  `{"lora_layers": 8}`,
+		"adapters.safetensors": "final",
+	})
+	rec, err := te.svc.ImportExternal("短横线提示词测试", te.baseID, adapterDir, "")
+	if err != nil {
+		t.Fatalf("ImportExternal failed: %v", err)
+	}
+
+	var calls [][]string
+	te.svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		calls = append(calls, append([]string(nil), spec.Args...))
+		onLine("stdout", `{"event":"result","text":"ok","reasoning":"","duration_ms":10,"tok_per_sec":5.0}`)
+		return nil
+	}
+
+	cases := []struct {
+		name   string
+		system string
+		prompt string
+	}{
+		{name: "leading-dash", system: "- 系统规则", prompt: "- 列出三条建议"},
+		{name: "double-dash-flag", system: "--system-literal", prompt: "--help"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls = nil
+			if _, err := te.svc.CompareBaseVsLoRA(context.Background(), CompareRequest{
+				AdapterID:    rec.ID,
+				SystemPrompt: tc.system,
+				Prompt:       tc.prompt,
+				Temperature:  0.2,
+				MaxTokens:    64,
+			}, nil); err != nil {
+				t.Fatalf("CompareBaseVsLoRA failed: %v", err)
+			}
+			if len(calls) != 2 {
+				t.Fatalf("expected 2 calls, got %d", len(calls))
+			}
+			wantSys := "--system=" + tc.system
+			wantPrompt := "--prompt=" + tc.prompt
+			for i, args := range calls {
+				var gotSys, gotPrompt bool
+				for _, a := range args {
+					if a == "--system" || a == "--prompt" || a == "--model" || a == "--adapter" {
+						t.Fatalf("call[%d] must use --flag=val form, got separate flag %q in %v", i, a, args)
+					}
+					if a == wantSys {
+						gotSys = true
+					}
+					if a == wantPrompt {
+						gotPrompt = true
+					}
+				}
+				if !gotSys || !gotPrompt {
+					t.Fatalf("call[%d] missing expected equals-form args (%q, %q): %v", i, wantSys, wantPrompt, args)
+				}
+			}
+		})
 	}
 }
