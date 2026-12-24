@@ -672,14 +672,14 @@ func TestService_BackendCrashAndTaskStopActive(t *testing.T) {
 
 func assertCORSHeaders(t *testing.T, h http.Header) {
 	t.Helper()
-	if h.Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("missing/wrong Access-Control-Allow-Origin: %q", h.Get("Access-Control-Allow-Origin"))
+	if vals := h.Values("Access-Control-Allow-Origin"); len(vals) != 1 || vals[0] != "*" {
+		t.Fatalf("expected single Access-Control-Allow-Origin: *, got %#v", vals)
 	}
-	if !strings.Contains(h.Get("Access-Control-Allow-Headers"), "Authorization") {
-		t.Fatalf("missing Authorization in Access-Control-Allow-Headers: %q", h.Get("Access-Control-Allow-Headers"))
+	if vals := h.Values("Access-Control-Allow-Headers"); len(vals) != 1 || !strings.Contains(vals[0], "Authorization") {
+		t.Fatalf("expected single Access-Control-Allow-Headers containing Authorization, got %#v", vals)
 	}
-	if !strings.Contains(h.Get("Access-Control-Allow-Methods"), "OPTIONS") {
-		t.Fatalf("missing OPTIONS in Access-Control-Allow-Methods: %q", h.Get("Access-Control-Allow-Methods"))
+	if vals := h.Values("Access-Control-Allow-Methods"); len(vals) != 1 || !strings.Contains(vals[0], "OPTIONS") {
+		t.Fatalf("expected single Access-Control-Allow-Methods containing OPTIONS, got %#v", vals)
 	}
 }
 

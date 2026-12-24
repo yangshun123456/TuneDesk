@@ -914,7 +914,7 @@ func (s *Service) finalizeFailure(
 			backend.cancel()
 		}
 		if backend.done != nil {
-			timer := time.NewTimer(8 * time.Second)
+			timer := time.NewTimer(stopWaitTimeout)
 			select {
 			case <-backend.done:
 			case <-timer.C:

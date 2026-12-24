@@ -69,21 +69,22 @@ func NewAuthProxy(targetURL string, apiKey string) http.Handler {
 	expectedKey := []byte(apiKey)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setCORSHeaders(w.Header())
-
 		// 预检请求始终放行，方便本地 OpenWebUI 或调试页面跨域接入。
 		if r.Method == http.MethodOptions {
+			setCORSHeaders(w.Header())
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
 		if len(expectedKey) > 0 && !verifyBearerToken(r.Header.Get("Authorization"), expectedKey) {
+			setCORSHeaders(w.Header())
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(openAIAuthErrorJSON))
 			return
 		}
 
+		// 正常透传路径的 CORS 头由 ModifyResponse（或失败时的 ErrorHandler）统一 Set，避免 ReverseProxy copyHeader 追加导致重复。
 		proxy.ServeHTTP(w, r)
 	})
 }
