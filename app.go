@@ -1,12 +1,195 @@
 package main
 
-import "context"
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
 
-const appVersion = "0.1.0"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
 
-// App 封装暴露给 Wails 前端的桌面应用控制面。
+	"mlx-workbench/internal/adapter"
+	"mlx-workbench/internal/config"
+	"mlx-workbench/internal/dataset"
+	"mlx-workbench/internal/db"
+	"mlx-workbench/internal/env"
+	"mlx-workbench/internal/errorsx"
+	"mlx-workbench/internal/export"
+	"mlx-workbench/internal/model"
+	"mlx-workbench/internal/server"
+	"mlx-workbench/internal/sysmon"
+	"mlx-workbench/internal/task"
+	"mlx-workbench/internal/train"
+	"mlx-workbench/python"
+)
+
+const (
+	appVersion = "0.1.0"
+
+	// Wails 前后端事件总线名称约定。
+	eventSysStats         = "sys:stats"
+	eventTaskEvent        = "task:event"
+	eventTaskLog          = "task:log"
+	eventDownloadProgress = "download:progress"
+	eventTrainMetric      = "train:metric"
+	eventServerStatus     = "server:status"
+	eventChatDelta        = "chat:delta"
+	eventChatDone         = "chat:done"
+	eventChatError        = "chat:error"
+
+	sysmonInterval      = 2 * time.Second
+	shutdownStopTimeout = 12 * time.Second
+	gibBytes            = 1024.0 * 1024.0 * 1024.0
+)
+
+// TokenStatus 描述 Hugging Face Token 的配置状态与存储来源（不含明文）。
+type TokenStatus struct {
+	Configured bool   `json:"configured"`
+	Source     string `json:"source"`
+}
+
+// CleanCopyResult 描述清洗副本导出的保留与丢弃行数。
+type CleanCopyResult struct {
+	Kept    int `json:"kept"`
+	Dropped int `json:"dropped"`
+}
+
+// TrainMetricEvent 描述推送给前端的实时训练指标事件负载。
+type TrainMetricEvent struct {
+	RunID string            `json:"run_id"`
+	Point train.MetricPoint `json:"point"`
+}
+
+// ChatErrorEvent 描述推送给前端的流式对话错误事件负载。
+type ChatErrorEvent struct {
+	SessionID   string `json:"session_id"`
+	Code        string `json:"code"`
+	UserMessage string `json:"user_message"`
+	RawDetail   string `json:"raw_detail"`
+}
+
+// CompareStagePayload 描述对比评测阶段切换事件负载。
+type CompareStagePayload struct {
+	Stage string `json:"stage"`
+}
+
+// ExportRequestDTO 与 export.ExportRequest 字段完全一致，用于避免 Wails 生成保留字命名空间 `export`。
+type ExportRequestDTO struct {
+	BaseModelID string `json:"base_model_id"`
+	AdapterID   string `json:"adapter_id"`
+	Checkpoint  string `json:"checkpoint"`
+	Target      string `json:"target"`
+	OutputName  string `json:"output_name"`
+	OutputDir   string `json:"output_dir"`
+	CleanupTemp bool   `json:"cleanup_temp"`
+}
+
+// ExportPlanDTO 与 export.Plan 字段完全一致。
+type ExportPlanDTO struct {
+	Route           string   `json:"route"`
+	NeedsDequantize bool     `json:"needs_dequantize"`
+	NeedsLlamaCPP   bool     `json:"needs_llama_cpp"`
+	NeedsGGUFVenv   bool     `json:"needs_gguf_venv"`
+	EstTempBytes    int64    `json:"est_temp_bytes"`
+	EstFinalBytes   int64    `json:"est_final_bytes"`
+	PeakDiskBytes   int64    `json:"peak_disk_bytes"`
+	Warnings        []string `json:"warnings"`
+}
+
+// ExportJobRecordDTO 与 export.ExportJobRecord 字段完全一致。
+type ExportJobRecordDTO struct {
+	ID            string `json:"id"`
+	Kind          string `json:"kind"`
+	SourceModelID string `json:"source_model_id"`
+	AdapterID     string `json:"adapter_id"`
+	Checkpoint    string `json:"checkpoint"`
+	TargetFormat  string `json:"target_format"`
+	OutputPath    string `json:"output_path"`
+	Status        string `json:"status"`
+	ErrorSummary  string `json:"error_summary"`
+	CreatedAt     int64  `json:"created_at"`
+}
+
+func toExportRequest(req ExportRequestDTO) export.ExportRequest {
+	return export.ExportRequest{
+		BaseModelID: req.BaseModelID,
+		AdapterID:   req.AdapterID,
+		Checkpoint:  req.Checkpoint,
+		Target:      export.TargetFormat(req.Target),
+		OutputName:  req.OutputName,
+		OutputDir:   req.OutputDir,
+		CleanupTemp: req.CleanupTemp,
+	}
+}
+
+type rpcAppError struct {
+	payload errorsx.AppError
+	cause   error
+}
+
+func (e rpcAppError) Error() string {
+	data, err := json.Marshal(e.payload)
+	if err != nil {
+		return e.payload.Error()
+	}
+	return string(data)
+}
+
+func (e rpcAppError) Unwrap() error {
+	return e.cause
+}
+
+func rpcError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var appErr errorsx.AppError
+	if errors.As(err, &appErr) {
+		return rpcAppError{payload: appErr, cause: err}
+	}
+	var conflictErr *task.ConflictError
+	if errors.As(err, &conflictErr) {
+		return rpcAppError{
+			payload: errorsx.New("task_conflict", conflictErr.Error(), fmt.Sprintf("active_task_id=%s kind=%s", conflictErr.Active.ID, conflictErr.Active.Kind)),
+			cause:   err,
+		}
+	}
+	return err
+}
+
+// App 封装暴露给 Wails 前端的桌面应用控制面与生命周期钩子。
 type App struct {
-	ctx context.Context
+	mu           sync.Mutex
+	initialized  bool
+	ctx          context.Context
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	sysStopCh    chan struct{}
+	sysDoneCh    chan struct{}
+	sysRunning   bool
+	tokenBackend config.KeychainBackend // 仅供单元测试注入假钥匙串后端
+
+	paths    config.Paths
+	settings *config.Store
+	tokens   config.TokenStore
+	db       *db.DB
+	tasks    *task.Manager
+	env      *env.Service
+	models   *model.Service
+	datasets *dataset.Service
+	train    *train.Service
+	adapters *adapter.Service
+	exports  *export.Service
+	server   *server.Service
+
+	wg sync.WaitGroup
 }
 
 // NewApp 创建 App 实例。
@@ -14,12 +197,1111 @@ func NewApp() *App {
 	return &App{}
 }
 
-// startup 在 Wails 启动时保存运行时上下文。
-func (a *App) startup(ctx context.Context) {
-	a.ctx = ctx
+// InitWithPaths 使用指定路径集合完成目录初始化、数据库迁移、脚本同步与全部后端服务装配。
+// 可在无 Wails 窗口上下文下调用，便于集成测试隔离。
+func (a *App) InitWithPaths(paths config.Paths) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.initialized {
+		return nil
+	}
+
+	if err := config.EnsureDirs(paths); err != nil {
+		return fmt.Errorf("初始化应用目录失败: %w", err)
+	}
+
+	settingsStore := config.NewStore(paths)
+	var tokenStore config.TokenStore
+	if a.tokenBackend != nil {
+		tokenStore = config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), a.tokenBackend)
+	} else {
+		tokenStore = config.NewTokenStore(paths.AppSupportDir)
+	}
+
+	database, err := db.Open(paths.DBPath)
+	if err != nil {
+		return fmt.Errorf("打开数据库失败: %w", err)
+	}
+
+	if err := python.SyncScripts(paths.ScriptsDir); err != nil {
+		_ = database.Close()
+		return fmt.Errorf("同步内嵌 Python 脚本失败: %w", err)
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	taskMgr := task.NewManager(a.handleTaskEvent)
+	envSvc := env.NewService(paths, settingsStore, tokenStore, taskMgr)
+	modelSvc := model.NewService(paths, settingsStore, tokenStore, database, taskMgr, envSvc)
+	datasetSvc := dataset.NewService(paths, settingsStore, database, envSvc)
+	trainSvc := train.NewService(paths, settingsStore, database, taskMgr, envSvc)
+	adapterSvc := adapter.NewService(paths, settingsStore, database, taskMgr, envSvc, modelSvc)
+	exportSvc := export.NewService(paths, settingsStore, database, taskMgr, envSvc)
+	serverSvc := server.NewService(settingsStore, database, taskMgr, envSvc)
+
+	trainSvc.SetOnMetric(func(runID string, pt train.MetricPoint) {
+		a.emit(eventTrainMetric, TrainMetricEvent{
+			RunID: runID,
+			Point: pt,
+		})
+	})
+	serverSvc.SetOnStatus(func(st server.Status) {
+		a.emit(eventServerStatus, st)
+	})
+
+	a.paths = paths
+	a.settings = settingsStore
+	a.tokens = tokenStore
+	a.db = database
+	a.tasks = taskMgr
+	a.env = envSvc
+	a.models = modelSvc
+	a.datasets = datasetSvc
+	a.train = trainSvc
+	a.adapters = adapterSvc
+	a.exports = exportSvc
+	a.server = serverSvc
+	a.baseCtx = baseCtx
+	a.baseCancel = baseCancel
+	a.initialized = true
+	return nil
 }
+
+// startup 在 Wails 启动时初始化后端服务、保存运行时上下文并启动 2 秒系统监控推送协程。
+func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
+	a.ctx = ctx
+	initialized := a.initialized
+	a.mu.Unlock()
+
+	if !initialized {
+		paths, err := config.ResolvePaths()
+		if err != nil {
+			runtime.LogErrorf(ctx, "解析应用路径失败: %v", err)
+			return
+		}
+		if err := a.InitWithPaths(paths); err != nil {
+			runtime.LogErrorf(ctx, "初始化应用失败: %v", err)
+			return
+		}
+	}
+
+	a.startSysmonLoop()
+}
+
+// beforeClose 在仍有互斥重任务运行时弹出原生确认框，避免误关窗口中断长时间训练或导出。
+func (a *App) beforeClose(ctx context.Context) (prevent bool) {
+	a.mu.Lock()
+	tasks := a.tasks
+	runtimeCtx := a.ctx
+	a.mu.Unlock()
+
+	if tasks == nil || tasks.Active() == nil || runtimeCtx == nil {
+		return false
+	}
+
+	res, err := runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
+		Type:          runtime.QuestionDialog,
+		Title:         "当前仍有任务正在运行",
+		Message:       "停止当前任务并退出吗？",
+		Buttons:       []string{"取消", "停止并退出"},
+		DefaultButton: "取消",
+		CancelButton:  "取消",
+	})
+	if err != nil {
+		return false
+	}
+	return res != "停止并退出"
+}
+
+// shutdown 幂等停止系统监控协程、API 服务、活跃重任务与后台 RPC，最后关闭数据库连接。
+func (a *App) shutdown(_ context.Context) {
+	a.mu.Lock()
+	var (
+		sysStopCh  chan struct{}
+		sysDoneCh  chan struct{}
+		baseCancel context.CancelFunc
+		serverSvc  *server.Service
+		taskMgr    *task.Manager
+	)
+	if a.sysRunning {
+		sysStopCh = a.sysStopCh
+		sysDoneCh = a.sysDoneCh
+		a.sysRunning = false
+		a.sysStopCh = nil
+		a.sysDoneCh = nil
+	}
+	baseCancel = a.baseCancel
+	a.baseCancel = nil
+	serverSvc = a.server
+	taskMgr = a.tasks
+	a.mu.Unlock()
+
+	if sysStopCh != nil {
+		close(sysStopCh)
+		if sysDoneCh != nil {
+			<-sysDoneCh
+		}
+	}
+
+	if serverSvc != nil {
+		_ = serverSvc.Stop()
+	}
+	if baseCancel != nil {
+		baseCancel()
+	}
+	if taskMgr != nil {
+		_ = taskMgr.StopActive(shutdownStopTimeout)
+	}
+
+	a.wg.Wait()
+
+	a.mu.Lock()
+	database := a.db
+	a.db = nil
+	a.initialized = false
+	a.ctx = nil
+	a.mu.Unlock()
+
+	if database != nil {
+		_ = database.Close()
+	}
+}
+
+func (a *App) startSysmonLoop() {
+	a.mu.Lock()
+	if a.sysRunning || !a.initialized {
+		a.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	a.sysStopCh = stopCh
+	a.sysDoneCh = doneCh
+	a.sysRunning = true
+	a.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		if snap, err := a.SysSnapshot(); err == nil {
+			a.emit(eventSysStats, snap)
+		}
+		ticker := time.NewTicker(sysmonInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				if snap, err := a.SysSnapshot(); err == nil {
+					a.emit(eventSysStats, snap)
+				}
+			}
+		}
+	}()
+}
+
+func (a *App) handleTaskEvent(ev task.Event) {
+	if ev.Type == task.EventLog {
+		a.emit(eventTaskLog, ev)
+		return
+	}
+	a.emit(eventTaskEvent, ev)
+	if ev.Kind == task.KindDownload && ev.Type == task.EventProgress {
+		a.emit(eventDownloadProgress, ev)
+	}
+}
+
+func (a *App) emit(eventName string, payload any) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	runtime.EventsEmit(ctx, eventName, payload)
+}
+
+func (a *App) opContext() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.baseCtx != nil {
+		return a.baseCtx
+	}
+	return context.Background()
+}
+
+func (a *App) requireReady() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.initialized {
+		return errors.New("应用尚未完成初始化，请稍后重试。")
+	}
+	return nil
+}
+
+func (a *App) requireRuntimeCtx() (context.Context, error) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return nil, errors.New("Wails 运行时未就绪，无法打开系统对话框。")
+	}
+	return ctx, nil
+}
+
+func (a *App) diskProbePath() string {
+	a.mu.Lock()
+	settings := a.settings
+	paths := a.paths
+	a.mu.Unlock()
+
+	target := paths.DefaultArtifactsDir
+	if settings != nil {
+		if cfg, err := settings.Load(); err == nil && strings.TrimSpace(cfg.ArtifactsRoot) != "" {
+			target = cfg.ArtifactsRoot
+		}
+	}
+	return existingAncestor(target)
+}
+
+func existingAncestor(path string) string {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return "/"
+	}
+	cur := filepath.Clean(cleaned)
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "/"
+		}
+		cur = parent
+	}
+}
+
+// ---------- 基础与系统监控 ----------
 
 // AppVersion 返回当前应用版本号。
 func (a *App) AppVersion() string {
 	return appVersion
+}
+
+// SysSnapshot 采集当前架构、芯片名、统一内存及产物卷磁盘空间快照。
+func (a *App) SysSnapshot() (sysmon.Snapshot, error) {
+	snap, err := sysmon.Read(a.diskProbePath())
+	return snap, rpcError(err)
+}
+
+// ---------- 环境检测与安装 ----------
+
+// EnvDetect 检测硬件架构、统一内存档位、uv 来源及双虚拟环境/工具就绪状态。
+func (a *App) EnvDetect() (env.Status, error) {
+	if err := a.requireReady(); err != nil {
+		return env.Status{}, err
+	}
+	st, err := a.env.Detect(a.opContext())
+	return st, rpcError(err)
+}
+
+// EnvInstallMLX 创建或升级独立 MLX 虚拟环境（可并行轻任务）。
+func (a *App) EnvInstallMLX(pypiMirror string, upgrade bool) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	a.wg.Add(1)
+	defer a.wg.Done()
+	return rpcError(a.env.EnsureMLXVenv(a.opContext(), pypiMirror, upgrade, nil))
+}
+
+// EnvInstallGGUF 创建独立 GGUF 转换虚拟环境（不影响 mlx-venv）。
+func (a *App) EnvInstallGGUF(pypiMirror string, convertScriptPath string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	a.wg.Add(1)
+	defer a.wg.Done()
+	return rpcError(a.env.EnsureGGUFVenv(a.opContext(), pypiMirror, convertScriptPath, nil))
+}
+
+// EnvExportDiagnostics 将脱敏后的诊断信息导出为 ZIP 文件。
+func (a *App) EnvExportDiagnostics(destPath string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.env.ExportDiagnosticsZip(destPath, a.db))
+}
+
+// ---------- 设置与 HF Token ----------
+
+// SettingsGet 读取当前应用设置。
+func (a *App) SettingsGet() (config.Settings, error) {
+	if err := a.requireReady(); err != nil {
+		return config.Settings{}, err
+	}
+	cfg, err := a.settings.Load()
+	return cfg, rpcError(err)
+}
+
+// SettingsSave 校验并原子保存应用设置。
+func (a *App) SettingsSave(s config.Settings) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.settings.Save(s))
+}
+
+// SettingsGetHFTokenStatus 返回 HF Token 是否已配置及其存储来源（绝不返回明文）。
+func (a *App) SettingsGetHFTokenStatus() (TokenStatus, error) {
+	if err := a.requireReady(); err != nil {
+		return TokenStatus{}, err
+	}
+	tok, source, err := a.tokens.GetHFTokenWithSource()
+	if err != nil {
+		return TokenStatus{}, rpcError(err)
+	}
+	return TokenStatus{
+		Configured: strings.TrimSpace(tok) != "",
+		Source:     source,
+	}, nil
+}
+
+// SettingsSetHFToken 保存 HF Token（优先写入 macOS Keychain，失败时回退 0600 文件）。
+func (a *App) SettingsSetHFToken(token string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.tokens.SetHFToken(token))
+}
+
+// SettingsDeleteHFToken 清理已保存的 HF Token。
+func (a *App) SettingsDeleteHFToken() error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.tokens.DeleteHFToken())
+}
+
+// ---------- 原生文件对话框与 Finder ----------
+
+// SelectDirectory 打开原生目录选择框并返回所选路径。
+func (a *App) SelectDirectory(title string) (string, error) {
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return "", err
+	}
+	return runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{
+		Title: title,
+	})
+}
+
+// SelectFile 打开原生文件选择框并返回所选路径。
+func (a *App) SelectFile(title string, patterns []string) (string, error) {
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return "", err
+	}
+	opts := runtime.OpenDialogOptions{
+		Title:   title,
+		Filters: buildFileFilters(patterns),
+	}
+	return runtime.OpenFileDialog(ctx, opts)
+}
+
+// SaveFile 打开原生保存文件对话框并返回目标路径。
+func (a *App) SaveFile(title string, defaultFilename string, patterns []string) (string, error) {
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return "", err
+	}
+	opts := runtime.SaveDialogOptions{
+		Title:           title,
+		DefaultFilename: defaultFilename,
+		Filters:         buildFileFilters(patterns),
+	}
+	return runtime.SaveFileDialog(ctx, opts)
+}
+
+func buildFileFilters(patterns []string) []runtime.FileFilter {
+	cleaned := make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return []runtime.FileFilter{
+		{
+			DisplayName: "支持的文件",
+			Pattern:     strings.Join(cleaned, ";"),
+		},
+	}
+}
+
+// RevealInFinder 在 macOS Finder 中定位并高亮显示指定文件或目录。
+func (a *App) RevealInFinder(path string) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return errors.New("路径不能为空。")
+	}
+	cleanPath := filepath.Clean(trimmed)
+	if _, err := os.Stat(cleanPath); err != nil {
+		return fmt.Errorf("目标路径不存在或不可访问: %s", cleanPath)
+	}
+	if err := exec.Command("open", "-R", cleanPath).Run(); err != nil {
+		return fmt.Errorf("在 Finder 中打开失败: %w", err)
+	}
+	return nil
+}
+
+// ---------- 任务状态与日志 ----------
+
+// TaskActive 返回当前正在运行的互斥重任务快照；无活跃任务时返回 nil。
+func (a *App) TaskActive() *task.ActiveTask {
+	a.mu.Lock()
+	mgr := a.tasks
+	a.mu.Unlock()
+	if mgr == nil {
+		return nil
+	}
+	return mgr.Active()
+}
+
+// TaskStopActive 停止当前活跃的互斥重任务。
+func (a *App) TaskStopActive() error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.tasks.StopActive(shutdownStopTimeout))
+}
+
+// TaskLogs 返回指定任务最近最多 2000 行日志。
+func (a *App) TaskLogs(taskID string) []task.LogLine {
+	a.mu.Lock()
+	mgr := a.tasks
+	a.mu.Unlock()
+	if mgr == nil {
+		return []task.LogLine{}
+	}
+	logs := mgr.Logs(taskID)
+	if logs == nil {
+		return []task.LogLine{}
+	}
+	return logs
+}
+
+// ---------- 模型库 ----------
+
+// ModelPresets 返回内置推荐的 mlx-community 模型目录。
+func (a *App) ModelPresets() []model.PresetModel {
+	a.mu.Lock()
+	svc := a.models
+	a.mu.Unlock()
+	if svc == nil {
+		return model.DefaultPresets()
+	}
+	return svc.Presets()
+}
+
+// ModelSearchHF 通过 Hugging Face Hub 搜索模型。
+func (a *App) ModelSearchHF(query string, limit int) ([]model.HFModelItem, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	items, err := a.models.SearchHF(a.opContext(), query, limit)
+	if items == nil {
+		items = []model.HFModelItem{}
+	}
+	return items, rpcError(err)
+}
+
+// ModelStartDownload 启动可并行的模型下载任务并返回任务 ID。
+func (a *App) ModelStartDownload(repoID string) (string, error) {
+	if err := a.requireReady(); err != nil {
+		return "", err
+	}
+	id, err := a.models.StartDownload(a.opContext(), repoID)
+	return id, rpcError(err)
+}
+
+// ModelCancelDownload 取消指定 ID 的下载任务。
+func (a *App) ModelCancelDownload(taskID string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.models.CancelDownload(taskID))
+}
+
+// ModelScanAndList 扫描全部 HF 缓存目录并返回合并后的本地模型列表。
+func (a *App) ModelScanAndList() ([]model.ModelRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.models.ScanAndList(a.opContext())
+	if list == nil {
+		list = []model.ModelRecord{}
+	}
+	return list, rpcError(err)
+}
+
+// ModelImportLocal 校验并导入本地模型目录。
+func (a *App) ModelImportLocal(dirPath, alias string) (model.ModelRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return model.ModelRecord{}, err
+	}
+	rec, err := a.models.ImportLocal(dirPath, alias)
+	return rec, rpcError(err)
+}
+
+// ModelDelete 删除模型记录并可选删除本地文件，返回曾关联的 Adapter 数量。
+func (a *App) ModelDelete(modelID string, deleteFiles bool) (int, error) {
+	if err := a.requireReady(); err != nil {
+		return 0, err
+	}
+	affected, err := a.models.Delete(modelID, deleteFiles)
+	return affected, rpcError(err)
+}
+
+// ModelStartConvert 启动 mlx_lm.convert 模型转换重任务。
+func (a *App) ModelStartConvert(req model.ConvertRequest) (string, error) {
+	if err := a.requireReady(); err != nil {
+		return "", err
+	}
+	id, err := a.models.StartConvert(a.opContext(), req)
+	return id, rpcError(err)
+}
+
+// ---------- 训练数据集 ----------
+
+// DatasetList 返回全部数据集记录。
+func (a *App) DatasetList() ([]dataset.DatasetRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.datasets.List()
+	if list == nil {
+		list = []dataset.DatasetRecord{}
+	}
+	return list, rpcError(err)
+}
+
+// DatasetValidateFile 校验本地 JSONL 文件并返回结构化报告。
+func (a *App) DatasetValidateFile(path string) (dataset.ValidationReport, error) {
+	if err := a.requireReady(); err != nil {
+		return dataset.ValidationReport{}, err
+	}
+	rep, err := a.datasets.ValidateFile(path)
+	return rep, rpcError(err)
+}
+
+// DatasetImportSingleFile 校验并切分单个 JSONL 文件为新的不可变数据集版本。
+func (a *App) DatasetImportSingleFile(name, srcPath string, trainPct, validPct, testPct int, seed int64, skipInvalid bool) (dataset.DatasetRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return dataset.DatasetRecord{}, err
+	}
+	rec, err := a.datasets.ImportSingleFile(name, srcPath, trainPct, validPct, testPct, seed, skipInvalid)
+	return rec, rpcError(err)
+}
+
+// DatasetImportDirectory 校验并导入包含 train/valid(/test).jsonl 的目录。
+func (a *App) DatasetImportDirectory(name, dirPath string) (dataset.DatasetRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return dataset.DatasetRecord{}, err
+	}
+	rec, err := a.datasets.ImportDirectory(name, dirPath)
+	return rec, rpcError(err)
+}
+
+// DatasetExportCleanCopy 导出清洗后的 JSONL 副本并返回保留/丢弃行数。
+func (a *App) DatasetExportCleanCopy(srcPath, destPath string) (CleanCopyResult, error) {
+	if err := a.requireReady(); err != nil {
+		return CleanCopyResult{}, err
+	}
+	kept, dropped, err := a.datasets.ExportCleanCopy(srcPath, destPath)
+	return CleanCopyResult{Kept: kept, Dropped: dropped}, rpcError(err)
+}
+
+// DatasetAppendPendingMessage 将单组对话追加到指定 messages 数据集的回流暂存区。
+func (a *App) DatasetAppendPendingMessage(datasetID string, messages []dataset.ChatTurn) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.datasets.AppendPendingMessage(datasetID, messages))
+}
+
+// DatasetMergePending 将 pending.jsonl 与原数据集融合生成新的不可变版本。
+func (a *App) DatasetMergePending(datasetID, newName string, trainPct, validPct, testPct int, seed int64) (dataset.DatasetRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return dataset.DatasetRecord{}, err
+	}
+	rec, err := a.datasets.MergePendingAsNewVersion(datasetID, newName, trainPct, validPct, testPct, seed)
+	return rec, rpcError(err)
+}
+
+// DatasetCreateMessages 从多组对话快速创建 messages 格式数据集。
+func (a *App) DatasetCreateMessages(name string, initialMessages [][]dataset.ChatTurn) (dataset.DatasetRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return dataset.DatasetRecord{}, err
+	}
+	rec, err := a.datasets.CreateMessagesDataset(name, initialMessages)
+	return rec, rpcError(err)
+}
+
+// DatasetTokenStats 使用目标模型分词器统计训练集 token 长度分布。
+func (a *App) DatasetTokenStats(datasetID, modelPath string, maxSeq int) (dataset.TokenStats, error) {
+	if err := a.requireReady(); err != nil {
+		return dataset.TokenStats{}, err
+	}
+	stats, err := a.datasets.TokenStats(a.opContext(), datasetID, modelPath, maxSeq)
+	return stats, rpcError(err)
+}
+
+// DatasetPreviewChatTemplate 预览前 limit 条样本经 chat_template 渲染后的结果。
+func (a *App) DatasetPreviewChatTemplate(datasetID, modelPath string, limit int) ([]dataset.TemplatePreview, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	items, err := a.datasets.PreviewChatTemplate(a.opContext(), datasetID, modelPath, limit)
+	if items == nil {
+		items = []dataset.TemplatePreview{}
+	}
+	return items, rpcError(err)
+}
+
+// DatasetDelete 删除数据集记录并可选移除目录文件。
+func (a *App) DatasetDelete(id string, deleteFiles bool) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.datasets.Delete(id, deleteFiles))
+}
+
+// ---------- 微调训练 ----------
+
+func (a *App) totalMemGB() float64 {
+	snap, err := sysmon.Read(a.diskProbePath())
+	if err != nil || snap.TotalMemBytes == 0 {
+		return 16
+	}
+	return float64(snap.TotalMemBytes) / gibBytes
+}
+
+func (a *App) lookupModelMeta(modelID string) (sizeBytes int64, quantBits int, err error) {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return 0, 0, nil
+	}
+	var qb sql.NullInt64
+	err = a.db.SQL().QueryRow(`SELECT size_bytes, quant_bits FROM models WHERE id = ?`, trimmed).Scan(&sizeBytes, &qb)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, fmt.Errorf("未找到模型记录: %s", trimmed)
+		}
+		return 0, 0, fmt.Errorf("查询模型元数据失败: %w", err)
+	}
+	if qb.Valid {
+		quantBits = int(qb.Int64)
+	}
+	return sizeBytes, quantBits, nil
+}
+
+func (a *App) lookupDatasetTrainCount(datasetID string) (int, error) {
+	trimmed := strings.TrimSpace(datasetID)
+	if trimmed == "" {
+		return 0, nil
+	}
+	var count int
+	err := a.db.SQL().QueryRow(`SELECT train_count FROM datasets WHERE id = ?`, trimmed).Scan(&count)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("未找到数据集记录: %s", trimmed)
+		}
+		return 0, fmt.Errorf("查询数据集样本数失败: %w", err)
+	}
+	return count, nil
+}
+
+// TrainRecommendPreset 基于当前统一内存、所选模型量化/体积与数据集样本数生成推荐超参。
+func (a *App) TrainRecommendPreset(preset, baseModelID, datasetID string) (train.RunConfig, error) {
+	if err := a.requireReady(); err != nil {
+		return train.RunConfig{}, err
+	}
+	sizeBytes, quantBits, err := a.lookupModelMeta(baseModelID)
+	if err != nil {
+		return train.RunConfig{}, rpcError(err)
+	}
+	trainCount, err := a.lookupDatasetTrainCount(datasetID)
+	if err != nil {
+		return train.RunConfig{}, rpcError(err)
+	}
+	cfg := train.RecommendPreset(preset, a.totalMemGB(), quantBits, sizeBytes, trainCount)
+	cfg.BaseModelID = strings.TrimSpace(baseModelID)
+	cfg.DatasetID = strings.TrimSpace(datasetID)
+	return cfg, nil
+}
+
+// TrainEstimateMemory 基于训练超参与模型元数据估算峰值统一内存区间与风险等级。
+func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, error) {
+	if err := a.requireReady(); err != nil {
+		return train.MemoryEstimate{}, err
+	}
+	sizeBytes, quantBits, err := a.lookupModelMeta(cfg.BaseModelID)
+	if err != nil {
+		return train.MemoryEstimate{}, rpcError(err)
+	}
+	return train.EstimateMemory(cfg, sizeBytes, quantBits, a.totalMemGB()), nil
+}
+
+// TrainStart 启动 LoRA/DoRA/QLoRA 微调任务并返回 runID。
+func (a *App) TrainStart(cfg train.RunConfig) (string, error) {
+	if err := a.requireReady(); err != nil {
+		return "", err
+	}
+	id, err := a.train.Start(a.opContext(), cfg)
+	return id, rpcError(err)
+}
+
+// TrainStop 停止当前正在运行的训练任务。
+func (a *App) TrainStop() error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.train.Stop())
+}
+
+// TrainListRuns 返回全部训练历史记录。
+func (a *App) TrainListRuns() ([]train.TrainingRunRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.train.ListRuns()
+	if list == nil {
+		list = []train.TrainingRunRecord{}
+	}
+	return list, rpcError(err)
+}
+
+// TrainGetMetrics 返回指定训练任务的全部 Loss 与性能指标点。
+func (a *App) TrainGetMetrics(runID string) ([]train.MetricPoint, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.train.GetMetrics(runID)
+	if list == nil {
+		list = []train.MetricPoint{}
+	}
+	return list, rpcError(err)
+}
+
+// TrainDeleteRun 删除训练任务记录并可选删除受管运行目录。
+func (a *App) TrainDeleteRun(runID string, deleteFiles bool) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.train.DeleteRun(runID, deleteFiles))
+}
+
+// ---------- LoRA Adapter 管理与融合 ----------
+
+// AdapterList 返回全部 Adapter 记录及检查点列表。
+func (a *App) AdapterList() ([]adapter.AdapterRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.adapters.List()
+	if list == nil {
+		list = []adapter.AdapterRecord{}
+	}
+	return list, rpcError(err)
+}
+
+// AdapterImportExternal 导入外部 LoRA Adapter 目录。
+func (a *App) AdapterImportExternal(name, baseModelID, dirPath, notes string) (adapter.AdapterRecord, error) {
+	if err := a.requireReady(); err != nil {
+		return adapter.AdapterRecord{}, err
+	}
+	rec, err := a.adapters.ImportExternal(name, baseModelID, dirPath, notes)
+	return rec, rpcError(err)
+}
+
+// AdapterUpdateMeta 更新 Adapter 名称与备注。
+func (a *App) AdapterUpdateMeta(id, name, notes string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.adapters.UpdateMeta(id, name, notes))
+}
+
+// AdapterDeleteCheckpoint 删除指定 Adapter 下的单个检查点文件。
+func (a *App) AdapterDeleteCheckpoint(id, filename string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.adapters.DeleteCheckpoint(id, filename))
+}
+
+// AdapterDelete 删除 Adapter 记录并可选清理磁盘文件。
+func (a *App) AdapterDelete(id string, deleteFiles bool) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.adapters.DeleteAdapter(id, deleteFiles))
+}
+
+// AdapterCompareBaseVsLoRA 顺序执行基座与基座+LoRA 对比评测，避免同时驻留两份模型。
+func (a *App) AdapterCompareBaseVsLoRA(req adapter.CompareRequest) (adapter.CompareResult, error) {
+	if err := a.requireReady(); err != nil {
+		return adapter.CompareResult{}, err
+	}
+	a.wg.Add(1)
+	defer a.wg.Done()
+	res, err := a.adapters.CompareBaseVsLoRA(a.opContext(), req, func(stage string) {
+		a.emit(eventTaskEvent, task.Event{
+			Type:    "compare:stage",
+			Kind:    task.KindCompareEval,
+			Payload: CompareStagePayload{Stage: stage},
+		})
+	})
+	return res, rpcError(err)
+}
+
+// AdapterStartFuse 启动 mlx_lm.fuse 权重融合任务并返回 jobID。
+func (a *App) AdapterStartFuse(req adapter.FuseRequest) (string, error) {
+	if err := a.requireReady(); err != nil {
+		return "", err
+	}
+	id, err := a.adapters.StartFuse(a.opContext(), req)
+	return id, rpcError(err)
+}
+
+// ---------- GGUF 导出与 Ollama ----------
+
+// ExportPreviewPlan 预览导出路由、依赖要求、峰值磁盘空间与风险提示。
+func (a *App) ExportPreviewPlan(req ExportRequestDTO) (ExportPlanDTO, error) {
+	if err := a.requireReady(); err != nil {
+		return ExportPlanDTO{}, err
+	}
+	plan, err := a.exports.PreviewPlan(toExportRequest(req))
+	if err != nil {
+		return ExportPlanDTO{}, rpcError(err)
+	}
+	warnings := plan.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return ExportPlanDTO{
+		Route:           plan.Route,
+		NeedsDequantize: plan.NeedsDequantize,
+		NeedsLlamaCPP:   plan.NeedsLlamaCPP,
+		NeedsGGUFVenv:   plan.NeedsGGUFVenv,
+		EstTempBytes:    plan.EstTempBytes,
+		EstFinalBytes:   plan.EstFinalBytes,
+		PeakDiskBytes:   plan.PeakDiskBytes,
+		Warnings:        warnings,
+	}, nil
+}
+
+// ExportStart 启动 GGUF 导出任务并返回 jobID。
+func (a *App) ExportStart(req ExportRequestDTO) (string, error) {
+	if err := a.requireReady(); err != nil {
+		return "", err
+	}
+	id, err := a.exports.StartExport(a.opContext(), toExportRequest(req))
+	return id, rpcError(err)
+}
+
+// ExportWriteModelfile 生成 Ollama Modelfile 并返回文件路径。
+func (a *App) ExportWriteModelfile(ggufPath, modelType, systemPrompt string) (string, error) {
+	if err := a.requireReady(); err != nil {
+		return "", err
+	}
+	outPath, err := a.exports.WriteModelfile(ggufPath, modelType, systemPrompt)
+	return outPath, rpcError(err)
+}
+
+// ExportImportToOllama 调用 `ollama create` 将模型导入本地 Ollama。
+func (a *App) ExportImportToOllama(modelName, modelfilePath string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	a.wg.Add(1)
+	defer a.wg.Done()
+	return rpcError(a.exports.ImportToOllama(a.opContext(), modelName, modelfilePath))
+}
+
+// ExportListJobs 返回全部 GGUF 导出历史记录。
+func (a *App) ExportListJobs() ([]ExportJobRecordDTO, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.exports.ListJobs()
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	out := make([]ExportJobRecordDTO, 0, len(list))
+	for _, rec := range list {
+		out = append(out, ExportJobRecordDTO{
+			ID:            rec.ID,
+			Kind:          rec.Kind,
+			SourceModelID: rec.SourceModelID,
+			AdapterID:     rec.AdapterID,
+			Checkpoint:    rec.Checkpoint,
+			TargetFormat:  rec.TargetFormat,
+			OutputPath:    rec.OutputPath,
+			Status:        rec.Status,
+			ErrorSummary:  rec.ErrorSummary,
+			CreatedAt:     rec.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+// ---------- 本地 OpenAI 兼容 API 服务 ----------
+
+// ServerStart 启动托管 mlx_lm.server 与本地鉴权代理。
+func (a *App) ServerStart(cfg server.ServerConfig) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	a.wg.Add(1)
+	defer a.wg.Done()
+	return rpcError(a.server.Start(a.opContext(), cfg))
+}
+
+// ServerStop 幂等停止本地 API 服务。
+func (a *App) ServerStop() error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.server.Stop())
+}
+
+// ServerStatus 返回当前本地 API 服务运行状态。
+func (a *App) ServerStatus() server.Status {
+	a.mu.Lock()
+	svc := a.server
+	a.mu.Unlock()
+	if svc == nil {
+		return server.Status{State: server.StateStopped}
+	}
+	return svc.GetStatus()
+}
+
+// ServerSnippets 返回不含明文密钥的 curl 与 Python SDK 调用示例。
+func (a *App) ServerSnippets() server.CodeSnippets {
+	a.mu.Lock()
+	svc := a.server
+	a.mu.Unlock()
+	if svc == nil {
+		return server.CodeSnippets{}
+	}
+	return svc.Snippets()
+}
+
+// ---------- 内置对话工作台 ----------
+
+// ChatListSessions 返回全部聊天会话。
+func (a *App) ChatListSessions() ([]server.ChatSession, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.server.ListSessions()
+	if list == nil {
+		list = []server.ChatSession{}
+	}
+	return list, rpcError(err)
+}
+
+// ChatCreateSession 新建聊天会话。
+func (a *App) ChatCreateSession(title, systemPrompt, modelLabel string) (server.ChatSession, error) {
+	if err := a.requireReady(); err != nil {
+		return server.ChatSession{}, err
+	}
+	sess, err := a.server.CreateSession(title, systemPrompt, modelLabel)
+	return sess, rpcError(err)
+}
+
+// ChatRenameSession 重命名指定会话。
+func (a *App) ChatRenameSession(id, title string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.server.RenameSession(id, title))
+}
+
+// ChatDeleteSession 删除指定会话及其消息。
+func (a *App) ChatDeleteSession(id string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.server.DeleteSession(id))
+}
+
+// ChatListMessages 返回指定会话的全部消息记录。
+func (a *App) ChatListMessages(sessionID string) ([]server.ChatMessage, error) {
+	if err := a.requireReady(); err != nil {
+		return nil, err
+	}
+	list, err := a.server.ListMessages(sessionID)
+	if list == nil {
+		list = []server.ChatMessage{}
+	}
+	return list, rpcError(err)
+}
+
+// ChatClearSession 清空指定会话下的全部消息。
+func (a *App) ChatClearSession(sessionID string) error {
+	if err := a.requireReady(); err != nil {
+		return err
+	}
+	return rpcError(a.server.ClearSession(sessionID))
+}
+
+// ChatSendStream 发送流式对话请求并实时推送 chat:delta，完成时推送 chat:done，异常或取消时推送 chat:error。
+func (a *App) ChatSendStream(req server.ChatRequest) (server.ChatMessage, error) {
+	if err := a.requireReady(); err != nil {
+		return server.ChatMessage{}, err
+	}
+	a.wg.Add(1)
+	defer a.wg.Done()
+
+	msg, err := a.server.SendChatStream(a.opContext(), req, func(delta server.ChatDelta) {
+		a.emit(eventChatDelta, delta)
+	})
+	if err != nil {
+		errEv := ChatErrorEvent{
+			SessionID:   req.SessionID,
+			Code:        errorsx.CodeUnknown,
+			UserMessage: err.Error(),
+			RawDetail:   err.Error(),
+		}
+		var appErr errorsx.AppError
+		if errors.Is(err, context.Canceled) {
+			errEv.Code = "canceled"
+			errEv.UserMessage = "已停止生成。"
+		} else if errors.As(err, &appErr) {
+			errEv.Code = appErr.Code
+			errEv.UserMessage = appErr.UserMessage
+			errEv.RawDetail = appErr.RawDetail
+		}
+		a.emit(eventChatError, errEv)
+		return msg, rpcError(err)
+	}
+
+	a.emit(eventChatDone, msg)
+	return msg, nil
+}
+
+// ChatStop 立即取消当前流式生成。
+func (a *App) ChatStop() {
+	a.mu.Lock()
+	svc := a.server
+	a.mu.Unlock()
+	if svc != nil {
+		svc.StopChat()
+	}
 }

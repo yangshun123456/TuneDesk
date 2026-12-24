@@ -1,0 +1,1020 @@
+export namespace adapter {
+	
+	export class CheckpointInfo {
+	    filename: string;
+	    full_path: string;
+	    step: number;
+	    size_bytes: number;
+	    is_final: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new CheckpointInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.filename = source["filename"];
+	        this.full_path = source["full_path"];
+	        this.step = source["step"];
+	        this.size_bytes = source["size_bytes"];
+	        this.is_final = source["is_final"];
+	    }
+	}
+	export class AdapterRecord {
+	    id: string;
+	    name: string;
+	    run_id: string;
+	    base_model_id: string;
+	    base_model_name: string;
+	    adapter_path: string;
+	    best_checkpoint: string;
+	    notes: string;
+	    size_bytes: number;
+	    checkpoints: CheckpointInfo[];
+	    created_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new AdapterRecord(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.run_id = source["run_id"];
+	        this.base_model_id = source["base_model_id"];
+	        this.base_model_name = source["base_model_name"];
+	        this.adapter_path = source["adapter_path"];
+	        this.best_checkpoint = source["best_checkpoint"];
+	        this.notes = source["notes"];
+	        this.size_bytes = source["size_bytes"];
+	        this.checkpoints = this.convertValues(source["checkpoints"], CheckpointInfo);
+	        this.created_at = source["created_at"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class CompareRequest {
+	    base_model_id: string;
+	    adapter_id: string;
+	    checkpoint: string;
+	    system_prompt: string;
+	    prompt: string;
+	    temperature: number;
+	    max_tokens: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new CompareRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.base_model_id = source["base_model_id"];
+	        this.adapter_id = source["adapter_id"];
+	        this.checkpoint = source["checkpoint"];
+	        this.system_prompt = source["system_prompt"];
+	        this.prompt = source["prompt"];
+	        this.temperature = source["temperature"];
+	        this.max_tokens = source["max_tokens"];
+	    }
+	}
+	export class CompareResult {
+	    base_text: string;
+	    base_reasoning: string;
+	    base_duration_ms: number;
+	    base_tok_per_sec: number;
+	    adapter_text: string;
+	    adapter_reasoning: string;
+	    adapter_duration_ms: number;
+	    adapter_tok_per_sec: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new CompareResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.base_text = source["base_text"];
+	        this.base_reasoning = source["base_reasoning"];
+	        this.base_duration_ms = source["base_duration_ms"];
+	        this.base_tok_per_sec = source["base_tok_per_sec"];
+	        this.adapter_text = source["adapter_text"];
+	        this.adapter_reasoning = source["adapter_reasoning"];
+	        this.adapter_duration_ms = source["adapter_duration_ms"];
+	        this.adapter_tok_per_sec = source["adapter_tok_per_sec"];
+	    }
+	}
+	export class FuseRequest {
+	    base_model_id: string;
+	    adapter_id: string;
+	    checkpoint: string;
+	    output_dir: string;
+	    output_name: string;
+	    dequantize: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new FuseRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.base_model_id = source["base_model_id"];
+	        this.adapter_id = source["adapter_id"];
+	        this.checkpoint = source["checkpoint"];
+	        this.output_dir = source["output_dir"];
+	        this.output_name = source["output_name"];
+	        this.dequantize = source["dequantize"];
+	    }
+	}
+
+}
+
+export namespace config {
+	
+	export class Paths {
+	    app_support_dir: string;
+	    db_path: string;
+	    settings_path: string;
+	    scripts_dir: string;
+	    runtime_dir: string;
+	    mlx_venv_dir: string;
+	    gguf_venv_dir: string;
+	    default_artifacts_dir: string;
+	    default_hf_cache_dir: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Paths(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.app_support_dir = source["app_support_dir"];
+	        this.db_path = source["db_path"];
+	        this.settings_path = source["settings_path"];
+	        this.scripts_dir = source["scripts_dir"];
+	        this.runtime_dir = source["runtime_dir"];
+	        this.mlx_venv_dir = source["mlx_venv_dir"];
+	        this.gguf_venv_dir = source["gguf_venv_dir"];
+	        this.default_artifacts_dir = source["default_artifacts_dir"];
+	        this.default_hf_cache_dir = source["default_hf_cache_dir"];
+	    }
+	}
+	export class Settings {
+	    hf_endpoint: string;
+	    pypi_mirror: string;
+	    python_install_mirror: string;
+	    artifacts_root: string;
+	    hf_cache_dirs: string[];
+	    custom_llama_cpp_dir: string;
+	    custom_uv_path: string;
+	    default_port: number;
+	    onboarding_done: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new Settings(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hf_endpoint = source["hf_endpoint"];
+	        this.pypi_mirror = source["pypi_mirror"];
+	        this.python_install_mirror = source["python_install_mirror"];
+	        this.artifacts_root = source["artifacts_root"];
+	        this.hf_cache_dirs = source["hf_cache_dirs"];
+	        this.custom_llama_cpp_dir = source["custom_llama_cpp_dir"];
+	        this.custom_uv_path = source["custom_uv_path"];
+	        this.default_port = source["default_port"];
+	        this.onboarding_done = source["onboarding_done"];
+	    }
+	}
+
+}
+
+export namespace dataset {
+	
+	export class ChatTurn {
+	    role: string;
+	    content: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ChatTurn(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.role = source["role"];
+	        this.content = source["content"];
+	    }
+	}
+	export class DatasetRecord {
+	    id: string;
+	    name: string;
+	    parent_dataset_id: string;
+	    dir_path: string;
+	    format_type: string;
+	    train_count: number;
+	    valid_count: number;
+	    test_count: number;
+	    pending_count: number;
+	    token_stats_json: string;
+	    status: string;
+	    created_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new DatasetRecord(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.parent_dataset_id = source["parent_dataset_id"];
+	        this.dir_path = source["dir_path"];
+	        this.format_type = source["format_type"];
+	        this.train_count = source["train_count"];
+	        this.valid_count = source["valid_count"];
+	        this.test_count = source["test_count"];
+	        this.pending_count = source["pending_count"];
+	        this.token_stats_json = source["token_stats_json"];
+	        this.status = source["status"];
+	        this.created_at = source["created_at"];
+	    }
+	}
+	export class LineError {
+	    line: number;
+	    reason: string;
+	    raw: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new LineError(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.line = source["line"];
+	        this.reason = source["reason"];
+	        this.raw = source["raw"];
+	    }
+	}
+	export class TemplatePreview {
+	    index: number;
+	    line: number;
+	    format_type: string;
+	    rendered: string;
+	    token_count: number;
+	    used_fallback: boolean;
+	    warning?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TemplatePreview(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.index = source["index"];
+	        this.line = source["line"];
+	        this.format_type = source["format_type"];
+	        this.rendered = source["rendered"];
+	        this.token_count = source["token_count"];
+	        this.used_fallback = source["used_fallback"];
+	        this.warning = source["warning"];
+	    }
+	}
+	export class TokenStats {
+	    count: number;
+	    min: number;
+	    p50: number;
+	    p95: number;
+	    max: number;
+	    mean: number;
+	    max_seq: number;
+	    over_limit_count: number;
+	    over_limit_ratio: number;
+	    used_fallback_template: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new TokenStats(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.count = source["count"];
+	        this.min = source["min"];
+	        this.p50 = source["p50"];
+	        this.p95 = source["p95"];
+	        this.max = source["max"];
+	        this.mean = source["mean"];
+	        this.max_seq = source["max_seq"];
+	        this.over_limit_count = source["over_limit_count"];
+	        this.over_limit_ratio = source["over_limit_ratio"];
+	        this.used_fallback_template = source["used_fallback_template"];
+	    }
+	}
+	export class ValidationReport {
+	    format_type: string;
+	    total_lines: number;
+	    valid_lines: number;
+	    blank_lines: number;
+	    errors: LineError[];
+	    sample_rows: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ValidationReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.format_type = source["format_type"];
+	        this.total_lines = source["total_lines"];
+	        this.valid_lines = source["valid_lines"];
+	        this.blank_lines = source["blank_lines"];
+	        this.errors = this.convertValues(source["errors"], LineError);
+	        this.sample_rows = source["sample_rows"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+
+}
+
+export namespace env {
+	
+	export class Status {
+	    arch_supported: boolean;
+	    arch: string;
+	    chip_name: string;
+	    total_mem_gb: number;
+	    free_disk_gb: number;
+	    memory_tier: string;
+	    uv_path: string;
+	    uv_source: string;
+	    mlx_venv_ready: boolean;
+	    mlx_lm_version: string;
+	    mlx_version: string;
+	    python_version: string;
+	    llama_quantize_path: string;
+	    convert_script_path: string;
+	    gguf_venv_ready: boolean;
+	    ollama_path: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Status(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.arch_supported = source["arch_supported"];
+	        this.arch = source["arch"];
+	        this.chip_name = source["chip_name"];
+	        this.total_mem_gb = source["total_mem_gb"];
+	        this.free_disk_gb = source["free_disk_gb"];
+	        this.memory_tier = source["memory_tier"];
+	        this.uv_path = source["uv_path"];
+	        this.uv_source = source["uv_source"];
+	        this.mlx_venv_ready = source["mlx_venv_ready"];
+	        this.mlx_lm_version = source["mlx_lm_version"];
+	        this.mlx_version = source["mlx_version"];
+	        this.python_version = source["python_version"];
+	        this.llama_quantize_path = source["llama_quantize_path"];
+	        this.convert_script_path = source["convert_script_path"];
+	        this.gguf_venv_ready = source["gguf_venv_ready"];
+	        this.ollama_path = source["ollama_path"];
+	    }
+	}
+
+}
+
+export namespace main {
+	
+	export class CleanCopyResult {
+	    kept: number;
+	    dropped: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new CleanCopyResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.kept = source["kept"];
+	        this.dropped = source["dropped"];
+	    }
+	}
+	export class ExportJobRecordDTO {
+	    id: string;
+	    kind: string;
+	    source_model_id: string;
+	    adapter_id: string;
+	    checkpoint: string;
+	    target_format: string;
+	    output_path: string;
+	    status: string;
+	    error_summary: string;
+	    created_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ExportJobRecordDTO(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.kind = source["kind"];
+	        this.source_model_id = source["source_model_id"];
+	        this.adapter_id = source["adapter_id"];
+	        this.checkpoint = source["checkpoint"];
+	        this.target_format = source["target_format"];
+	        this.output_path = source["output_path"];
+	        this.status = source["status"];
+	        this.error_summary = source["error_summary"];
+	        this.created_at = source["created_at"];
+	    }
+	}
+	export class ExportPlanDTO {
+	    route: string;
+	    needs_dequantize: boolean;
+	    needs_llama_cpp: boolean;
+	    needs_gguf_venv: boolean;
+	    est_temp_bytes: number;
+	    est_final_bytes: number;
+	    peak_disk_bytes: number;
+	    warnings: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ExportPlanDTO(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.route = source["route"];
+	        this.needs_dequantize = source["needs_dequantize"];
+	        this.needs_llama_cpp = source["needs_llama_cpp"];
+	        this.needs_gguf_venv = source["needs_gguf_venv"];
+	        this.est_temp_bytes = source["est_temp_bytes"];
+	        this.est_final_bytes = source["est_final_bytes"];
+	        this.peak_disk_bytes = source["peak_disk_bytes"];
+	        this.warnings = source["warnings"];
+	    }
+	}
+	export class ExportRequestDTO {
+	    base_model_id: string;
+	    adapter_id: string;
+	    checkpoint: string;
+	    target: string;
+	    output_name: string;
+	    output_dir: string;
+	    cleanup_temp: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new ExportRequestDTO(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.base_model_id = source["base_model_id"];
+	        this.adapter_id = source["adapter_id"];
+	        this.checkpoint = source["checkpoint"];
+	        this.target = source["target"];
+	        this.output_name = source["output_name"];
+	        this.output_dir = source["output_dir"];
+	        this.cleanup_temp = source["cleanup_temp"];
+	    }
+	}
+	export class TokenStatus {
+	    configured: boolean;
+	    source: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TokenStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.configured = source["configured"];
+	        this.source = source["source"];
+	    }
+	}
+
+}
+
+export namespace model {
+	
+	export class ConvertRequest {
+	    source_path: string;
+	    output_dir: string;
+	    quantize: boolean;
+	    q_bits: number;
+	    repo_id: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ConvertRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.source_path = source["source_path"];
+	        this.output_dir = source["output_dir"];
+	        this.quantize = source["quantize"];
+	        this.q_bits = source["q_bits"];
+	        this.repo_id = source["repo_id"];
+	    }
+	}
+	export class HFModelItem {
+	    repo_id: string;
+	    author: string;
+	    downloads: number;
+	    likes: number;
+	    pipeline_tag: string;
+	    tags: string[];
+	    last_modified: string;
+	    gated: boolean;
+	    private: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new HFModelItem(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.repo_id = source["repo_id"];
+	        this.author = source["author"];
+	        this.downloads = source["downloads"];
+	        this.likes = source["likes"];
+	        this.pipeline_tag = source["pipeline_tag"];
+	        this.tags = source["tags"];
+	        this.last_modified = source["last_modified"];
+	        this.gated = source["gated"];
+	        this.private = source["private"];
+	    }
+	}
+	export class ModelRecord {
+	    id: string;
+	    repo_id: string;
+	    local_path: string;
+	    model_type: string;
+	    quant_bits: number;
+	    size_bytes: number;
+	    source: string;
+	    native_gguf: boolean;
+	    created_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ModelRecord(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.repo_id = source["repo_id"];
+	        this.local_path = source["local_path"];
+	        this.model_type = source["model_type"];
+	        this.quant_bits = source["quant_bits"];
+	        this.size_bytes = source["size_bytes"];
+	        this.source = source["source"];
+	        this.native_gguf = source["native_gguf"];
+	        this.created_at = source["created_at"];
+	    }
+	}
+	export class PresetModel {
+	    repo_id: string;
+	    title: string;
+	    family: string;
+	    params: string;
+	    quant_bits: number;
+	    min_mem_gb: number;
+	    description: string;
+	    tags: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new PresetModel(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.repo_id = source["repo_id"];
+	        this.title = source["title"];
+	        this.family = source["family"];
+	        this.params = source["params"];
+	        this.quant_bits = source["quant_bits"];
+	        this.min_mem_gb = source["min_mem_gb"];
+	        this.description = source["description"];
+	        this.tags = source["tags"];
+	    }
+	}
+
+}
+
+export namespace server {
+	
+	export class ChatMessage {
+	    id: string;
+	    session_id: string;
+	    role: string;
+	    content: string;
+	    reasoning: string;
+	    ttft_ms: number;
+	    tok_per_sec: number;
+	    model_label: string;
+	    created_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ChatMessage(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.session_id = source["session_id"];
+	        this.role = source["role"];
+	        this.content = source["content"];
+	        this.reasoning = source["reasoning"];
+	        this.ttft_ms = source["ttft_ms"];
+	        this.tok_per_sec = source["tok_per_sec"];
+	        this.model_label = source["model_label"];
+	        this.created_at = source["created_at"];
+	    }
+	}
+	export class ChatRequest {
+	    session_id: string;
+	    prompt: string;
+	    system_prompt: string;
+	    temperature: number;
+	    top_p: number;
+	    max_tokens: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ChatRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.session_id = source["session_id"];
+	        this.prompt = source["prompt"];
+	        this.system_prompt = source["system_prompt"];
+	        this.temperature = source["temperature"];
+	        this.top_p = source["top_p"];
+	        this.max_tokens = source["max_tokens"];
+	    }
+	}
+	export class ChatSession {
+	    id: string;
+	    title: string;
+	    system_prompt: string;
+	    model_label: string;
+	    created_at: number;
+	    updated_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ChatSession(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.title = source["title"];
+	        this.system_prompt = source["system_prompt"];
+	        this.model_label = source["model_label"];
+	        this.created_at = source["created_at"];
+	        this.updated_at = source["updated_at"];
+	    }
+	}
+	export class CodeSnippets {
+	    base_url: string;
+	    model: string;
+	    curl: string;
+	    python: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new CodeSnippets(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.base_url = source["base_url"];
+	        this.model = source["model"];
+	        this.curl = source["curl"];
+	        this.python = source["python"];
+	    }
+	}
+	export class ServerConfig {
+	    model_id: string;
+	    adapter_id: string;
+	    checkpoint: string;
+	    host: string;
+	    port: number;
+	    api_key: string;
+	    default_temp: number;
+	    default_top_p: number;
+	    default_max_tokens: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ServerConfig(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.model_id = source["model_id"];
+	        this.adapter_id = source["adapter_id"];
+	        this.checkpoint = source["checkpoint"];
+	        this.host = source["host"];
+	        this.port = source["port"];
+	        this.api_key = source["api_key"];
+	        this.default_temp = source["default_temp"];
+	        this.default_top_p = source["default_top_p"];
+	        this.default_max_tokens = source["default_max_tokens"];
+	    }
+	}
+	export class Status {
+	    running: boolean;
+	    state: string;
+	    host: string;
+	    port: number;
+	    model_label: string;
+	    pid: number;
+	    started_at: number;
+	    has_api_key: boolean;
+	    error_message: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Status(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.running = source["running"];
+	        this.state = source["state"];
+	        this.host = source["host"];
+	        this.port = source["port"];
+	        this.model_label = source["model_label"];
+	        this.pid = source["pid"];
+	        this.started_at = source["started_at"];
+	        this.has_api_key = source["has_api_key"];
+	        this.error_message = source["error_message"];
+	    }
+	}
+
+}
+
+export namespace sysmon {
+	
+	export class Snapshot {
+	    arch: string;
+	    total_mem_bytes: number;
+	    used_mem_bytes: number;
+	    free_disk_bytes: number;
+	    total_disk_bytes: number;
+	    chip_name: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Snapshot(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.arch = source["arch"];
+	        this.total_mem_bytes = source["total_mem_bytes"];
+	        this.used_mem_bytes = source["used_mem_bytes"];
+	        this.free_disk_bytes = source["free_disk_bytes"];
+	        this.total_disk_bytes = source["total_disk_bytes"];
+	        this.chip_name = source["chip_name"];
+	    }
+	}
+
+}
+
+export namespace task {
+	
+	export class ActiveTask {
+	    id: string;
+	    kind: string;
+	    title: string;
+	    // Go type: time
+	    started_at: any;
+	    progress: number;
+	    message: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ActiveTask(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.kind = source["kind"];
+	        this.title = source["title"];
+	        this.started_at = this.convertValues(source["started_at"], null);
+	        this.progress = source["progress"];
+	        this.message = source["message"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class LogLine {
+	    stream: string;
+	    line: string;
+	    timestamp: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new LogLine(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.stream = source["stream"];
+	        this.line = source["line"];
+	        this.timestamp = source["timestamp"];
+	    }
+	}
+
+}
+
+export namespace train {
+	
+	export class MemoryEstimate {
+	    min_gb: number;
+	    max_gb: number;
+	    usage_ratio: number;
+	    level: string;
+	    advice: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new MemoryEstimate(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.min_gb = source["min_gb"];
+	        this.max_gb = source["max_gb"];
+	        this.usage_ratio = source["usage_ratio"];
+	        this.level = source["level"];
+	        this.advice = source["advice"];
+	    }
+	}
+	export class MetricPoint {
+	    step: number;
+	    split: string;
+	    loss: number;
+	    lr: number;
+	    it_per_sec: number;
+	    tok_per_sec: number;
+	    peak_mem_gb: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new MetricPoint(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.step = source["step"];
+	        this.split = source["split"];
+	        this.loss = source["loss"];
+	        this.lr = source["lr"];
+	        this.it_per_sec = source["it_per_sec"];
+	        this.tok_per_sec = source["tok_per_sec"];
+	        this.peak_mem_gb = source["peak_mem_gb"];
+	    }
+	}
+	export class RunConfig {
+	    name: string;
+	    base_model_id: string;
+	    dataset_id: string;
+	    mode: string;
+	    iters: number;
+	    batch_size: number;
+	    learning_rate: number;
+	    max_seq_length: number;
+	    num_layers: number;
+	    lora_rank: number;
+	    lora_scale: number;
+	    lora_dropout: number;
+	    grad_checkpoint: boolean;
+	    mask_prompt: boolean;
+	    steps_per_report: number;
+	    steps_per_eval: number;
+	    save_every: number;
+	    val_batches: number;
+	    seed: number;
+	    parent_run_id: string;
+	    parent_checkpoint: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new RunConfig(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.base_model_id = source["base_model_id"];
+	        this.dataset_id = source["dataset_id"];
+	        this.mode = source["mode"];
+	        this.iters = source["iters"];
+	        this.batch_size = source["batch_size"];
+	        this.learning_rate = source["learning_rate"];
+	        this.max_seq_length = source["max_seq_length"];
+	        this.num_layers = source["num_layers"];
+	        this.lora_rank = source["lora_rank"];
+	        this.lora_scale = source["lora_scale"];
+	        this.lora_dropout = source["lora_dropout"];
+	        this.grad_checkpoint = source["grad_checkpoint"];
+	        this.mask_prompt = source["mask_prompt"];
+	        this.steps_per_report = source["steps_per_report"];
+	        this.steps_per_eval = source["steps_per_eval"];
+	        this.save_every = source["save_every"];
+	        this.val_batches = source["val_batches"];
+	        this.seed = source["seed"];
+	        this.parent_run_id = source["parent_run_id"];
+	        this.parent_checkpoint = source["parent_checkpoint"];
+	    }
+	}
+	export class TrainingRunRecord {
+	    id: string;
+	    name: string;
+	    parent_run_id: string;
+	    parent_checkpoint: string;
+	    base_model_id: string;
+	    dataset_id: string;
+	    adapter_dir: string;
+	    config_yaml: string;
+	    mode: string;
+	    status: string;
+	    best_val_loss?: number;
+	    final_train_loss?: number;
+	    started_at: number;
+	    finished_at?: number;
+	    error_summary?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TrainingRunRecord(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.parent_run_id = source["parent_run_id"];
+	        this.parent_checkpoint = source["parent_checkpoint"];
+	        this.base_model_id = source["base_model_id"];
+	        this.dataset_id = source["dataset_id"];
+	        this.adapter_dir = source["adapter_dir"];
+	        this.config_yaml = source["config_yaml"];
+	        this.mode = source["mode"];
+	        this.status = source["status"];
+	        this.best_val_loss = source["best_val_loss"];
+	        this.final_train_loss = source["final_train_loss"];
+	        this.started_at = source["started_at"];
+	        this.finished_at = source["finished_at"];
+	        this.error_summary = source["error_summary"];
+	    }
+	}
+
+}
+

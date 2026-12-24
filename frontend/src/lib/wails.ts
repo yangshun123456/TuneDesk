@@ -1,0 +1,419 @@
+import * as WailsApp from '../../wailsjs/go/main/App'
+import * as WailsRuntime from '../../wailsjs/runtime/runtime'
+import type {
+  adapter,
+  config,
+  dataset,
+  env,
+  main,
+  model,
+  server,
+  sysmon,
+  task,
+  train,
+} from '../../wailsjs/go/models'
+
+// 导出的前后端事件名称常量，与 app.go 严格对齐。
+export const EVENTS = {
+  SYS_STATS: 'sys:stats',
+  TASK_EVENT: 'task:event',
+  TASK_LOG: 'task:log',
+  DOWNLOAD_PROGRESS: 'download:progress',
+  TRAIN_METRIC: 'train:metric',
+  SERVER_STATUS: 'server:status',
+  CHAT_DELTA: 'chat:delta',
+  CHAT_DONE: 'chat:done',
+  CHAT_ERROR: 'chat:error',
+} as const
+
+export type EventName = (typeof EVENTS)[keyof typeof EVENTS]
+
+// 结构化双层错误：中文操作建议 + 可折叠原始技术详情。
+export interface AppErrorPayload {
+  code: string
+  user_message: string
+  raw_detail: string
+}
+
+export class FrontendError extends Error {
+  code: string
+  userMessage: string
+  rawDetail: string
+
+  constructor(payload: AppErrorPayload) {
+    super(payload.user_message || payload.raw_detail || '操作失败')
+    this.name = 'FrontendError'
+    this.code = payload.code || 'unknown'
+    this.userMessage = payload.user_message || this.message
+    this.rawDetail = payload.raw_detail || ''
+  }
+}
+
+export function parseAppError(err: unknown): AppErrorPayload {
+  if (err instanceof FrontendError) {
+    return {
+      code: err.code,
+      user_message: err.userMessage,
+      raw_detail: err.rawDetail,
+    }
+  }
+  if (typeof err === 'object' && err !== null) {
+    const record = err as Record<string, unknown>
+    if (typeof record.user_message === 'string' && record.user_message.length > 0) {
+      return {
+        code: typeof record.code === 'string' ? record.code : 'unknown',
+        user_message: record.user_message,
+        raw_detail: typeof record.raw_detail === 'string' ? record.raw_detail : '',
+      }
+    }
+  }
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '')
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>
+      if (typeof parsed.user_message === 'string' && parsed.user_message.length > 0) {
+        return {
+          code: typeof parsed.code === 'string' ? parsed.code : 'unknown',
+          user_message: parsed.user_message,
+          raw_detail: typeof parsed.raw_detail === 'string' ? parsed.raw_detail : trimmed,
+        }
+      }
+    } catch {
+      // 非 JSON 错误文本，按普通中文或原始错误消息兜底。
+    }
+  }
+  return {
+    code: 'unknown',
+    user_message: trimmed || '操作失败，请重试或导出诊断包排查。',
+    raw_detail: trimmed,
+  }
+}
+
+declare global {
+  interface Window {
+    go?: {
+      main?: {
+        App?: Record<string, unknown>
+      }
+    }
+    runtime?: Record<string, unknown>
+  }
+}
+
+export function isWailsAvailable(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.go?.main?.App)
+}
+
+export function isWailsRuntimeAvailable(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.runtime)
+}
+
+function wailsUnavailableError(): FrontendError {
+  return new FrontendError({
+    code: 'wails_unavailable',
+    user_message: '当前不在 Wails 桌面客户端环境中，无法调用本地后端功能。',
+    raw_detail: 'window.go.main.App is undefined',
+  })
+}
+
+async function call<T>(invoker: () => Promise<T>): Promise<T> {
+  if (!isWailsAvailable()) {
+    throw wailsUnavailableError()
+  }
+  try {
+    return await invoker()
+  } catch (err) {
+    throw new FrontendError(parseAppError(err))
+  }
+}
+
+export function onEvent<T>(eventName: EventName, handler: (payload: T) => void): () => void {
+  if (!isWailsRuntimeAvailable()) {
+    return () => {}
+  }
+  return WailsRuntime.EventsOn(eventName, (payload: T) => {
+    handler(payload)
+  })
+}
+
+export function offEvent(eventName: EventName): void {
+  if (!isWailsRuntimeAvailable()) {
+    return
+  }
+  WailsRuntime.EventsOff(eventName)
+}
+
+// 强类型 DTO 重导出（使用纯类型避免调用方手动 new Wails 生成类）。
+export type Settings = config.Settings
+export type TokenStatus = main.TokenStatus
+export type CleanCopyResult = main.CleanCopyResult
+export type SysSnapshot = sysmon.Snapshot
+export type EnvStatus = env.Status
+export type ActiveTask = task.ActiveTask
+export type LogLine = task.LogLine
+export type PresetModel = model.PresetModel
+export type HFModelItem = model.HFModelItem
+export type ModelRecord = model.ModelRecord
+export type ConvertRequest = model.ConvertRequest
+export type ChatTurn = dataset.ChatTurn
+export type LineError = dataset.LineError
+export type ValidationReport = dataset.ValidationReport
+export type DatasetRecord = dataset.DatasetRecord
+export type TokenStats = dataset.TokenStats
+export type TemplatePreview = dataset.TemplatePreview
+export type RunConfig = train.RunConfig
+export type MemoryEstimate = train.MemoryEstimate
+export type MetricPoint = train.MetricPoint
+export type TrainingRunRecord = train.TrainingRunRecord
+export type CheckpointInfo = adapter.CheckpointInfo
+export type AdapterRecord = adapter.AdapterRecord
+export type CompareRequest = adapter.CompareRequest
+export type CompareResult = adapter.CompareResult
+export type FuseRequest = adapter.FuseRequest
+export type ExportRequest = main.ExportRequestDTO
+export type ExportPlan = main.ExportPlanDTO
+export type ExportJobRecord = main.ExportJobRecordDTO
+export type ServerConfig = server.ServerConfig
+export type ServerStatus = server.Status
+export type CodeSnippets = server.CodeSnippets
+export type ChatSession = server.ChatSession
+export type ChatMessage = server.ChatMessage
+export type ChatRequest = server.ChatRequest
+
+// 事件负载类型定义。
+export interface TaskProgressPayload {
+  progress: number
+  message: string
+}
+
+export interface CompareStagePayload {
+  stage: 'base' | 'adapter' | string
+}
+
+export interface TaskEventPayload {
+  type: 'task:started' | 'task:stopped' | 'task:progress' | 'compare:stage' | string
+  task_id?: string
+  kind: string
+  payload?: ActiveTask | TaskProgressPayload | CompareStagePayload | unknown
+}
+
+export interface TaskLogEventPayload {
+  type: 'task:log'
+  task_id: string
+  kind: string
+  payload: LogLine
+}
+
+export interface DownloadProgressEventPayload {
+  type: 'task:progress'
+  task_id: string
+  kind: 'download'
+  payload: TaskProgressPayload
+}
+
+export interface TrainMetricEventPayload {
+  run_id: string
+  point: MetricPoint
+}
+
+export interface ChatDeltaPayload {
+  session_id: string
+  reasoning_delta: string
+  content_delta: string
+  reasoning: string
+  content: string
+}
+
+export interface ChatErrorPayload {
+  session_id: string
+  code: string
+  user_message: string
+  raw_detail: string
+}
+
+// 分组强类型 RPC 客户端。
+export const wailsApi = {
+  appVersion: (): Promise<string> => call(() => WailsApp.AppVersion()),
+
+  sys: {
+    snapshot: (): Promise<SysSnapshot> => call(() => WailsApp.SysSnapshot()),
+  },
+
+  env: {
+    detect: (): Promise<EnvStatus> => call(() => WailsApp.EnvDetect()),
+    installMLX: (pypiMirror: string, upgrade: boolean): Promise<void> =>
+      call(() => WailsApp.EnvInstallMLX(pypiMirror, upgrade)),
+    installGGUF: (pypiMirror: string, convertScriptPath: string): Promise<void> =>
+      call(() => WailsApp.EnvInstallGGUF(pypiMirror, convertScriptPath)),
+    exportDiagnostics: (destPath: string): Promise<void> =>
+      call(() => WailsApp.EnvExportDiagnostics(destPath)),
+  },
+
+  settings: {
+    get: (): Promise<Settings> => call(() => WailsApp.SettingsGet()),
+    save: (settings: Settings): Promise<void> => call(() => WailsApp.SettingsSave(settings)),
+    getHFTokenStatus: (): Promise<TokenStatus> => call(() => WailsApp.SettingsGetHFTokenStatus()),
+    setHFToken: (token: string): Promise<void> => call(() => WailsApp.SettingsSetHFToken(token)),
+    deleteHFToken: (): Promise<void> => call(() => WailsApp.SettingsDeleteHFToken()),
+  },
+
+  dialog: {
+    selectDirectory: (title: string): Promise<string> => call(() => WailsApp.SelectDirectory(title)),
+    selectFile: (title: string, patterns: string[] = []): Promise<string> =>
+      call(() => WailsApp.SelectFile(title, patterns)),
+    saveFile: (title: string, defaultFilename: string, patterns: string[] = []): Promise<string> =>
+      call(() => WailsApp.SaveFile(title, defaultFilename, patterns)),
+  },
+
+  revealInFinder: (path: string): Promise<void> => call(() => WailsApp.RevealInFinder(path)),
+
+  task: {
+    active: (): Promise<ActiveTask | null> => call(() => WailsApp.TaskActive()),
+    stopActive: (): Promise<void> => call(() => WailsApp.TaskStopActive()),
+    logs: (taskId: string): Promise<LogLine[]> => call(() => WailsApp.TaskLogs(taskId)),
+  },
+
+  model: {
+    presets: (): Promise<PresetModel[]> => call(() => WailsApp.ModelPresets()),
+    searchHF: (query: string, limit = 20): Promise<HFModelItem[]> =>
+      call(() => WailsApp.ModelSearchHF(query, limit)),
+    startDownload: (repoId: string): Promise<string> =>
+      call(() => WailsApp.ModelStartDownload(repoId)),
+    cancelDownload: (taskId: string): Promise<void> =>
+      call(() => WailsApp.ModelCancelDownload(taskId)),
+    scanAndList: (): Promise<ModelRecord[]> => call(() => WailsApp.ModelScanAndList()),
+    importLocal: (dirPath: string, alias: string): Promise<ModelRecord> =>
+      call(() => WailsApp.ModelImportLocal(dirPath, alias)),
+    delete: (modelId: string, deleteFiles: boolean): Promise<number> =>
+      call(() => WailsApp.ModelDelete(modelId, deleteFiles)),
+    startConvert: (req: ConvertRequest): Promise<string> =>
+      call(() => WailsApp.ModelStartConvert(req)),
+  },
+
+  dataset: {
+    list: (): Promise<DatasetRecord[]> => call(() => WailsApp.DatasetList()),
+    validateFile: (path: string): Promise<ValidationReport> =>
+      call(() => WailsApp.DatasetValidateFile(path)),
+    importSingleFile: (
+      name: string,
+      srcPath: string,
+      trainPct: number,
+      validPct: number,
+      testPct: number,
+      seed: number,
+      skipInvalid: boolean,
+    ): Promise<DatasetRecord> =>
+      call(() =>
+        WailsApp.DatasetImportSingleFile(
+          name,
+          srcPath,
+          trainPct,
+          validPct,
+          testPct,
+          seed,
+          skipInvalid,
+        ),
+      ),
+    importDirectory: (name: string, dirPath: string): Promise<DatasetRecord> =>
+      call(() => WailsApp.DatasetImportDirectory(name, dirPath)),
+    exportCleanCopy: (srcPath: string, destPath: string): Promise<CleanCopyResult> =>
+      call(() => WailsApp.DatasetExportCleanCopy(srcPath, destPath)),
+    appendPendingMessage: (datasetId: string, messages: ChatTurn[]): Promise<void> =>
+      call(() => WailsApp.DatasetAppendPendingMessage(datasetId, messages)),
+    mergePending: (
+      datasetId: string,
+      newName: string,
+      trainPct: number,
+      validPct: number,
+      testPct: number,
+      seed: number,
+    ): Promise<DatasetRecord> =>
+      call(() =>
+        WailsApp.DatasetMergePending(datasetId, newName, trainPct, validPct, testPct, seed),
+      ),
+    createMessages: (name: string, initialMessages: ChatTurn[][]): Promise<DatasetRecord> =>
+      call(() => WailsApp.DatasetCreateMessages(name, initialMessages)),
+    tokenStats: (datasetId: string, modelPath: string, maxSeq: number): Promise<TokenStats> =>
+      call(() => WailsApp.DatasetTokenStats(datasetId, modelPath, maxSeq)),
+    previewChatTemplate: (
+      datasetId: string,
+      modelPath: string,
+      limit = 5,
+    ): Promise<TemplatePreview[]> =>
+      call(() => WailsApp.DatasetPreviewChatTemplate(datasetId, modelPath, limit)),
+    delete: (id: string, deleteFiles: boolean): Promise<void> =>
+      call(() => WailsApp.DatasetDelete(id, deleteFiles)),
+  },
+
+  train: {
+    recommendPreset: (preset: string, baseModelId: string, datasetId: string): Promise<RunConfig> =>
+      call(() => WailsApp.TrainRecommendPreset(preset, baseModelId, datasetId)),
+    estimateMemory: (cfg: RunConfig): Promise<MemoryEstimate> =>
+      call(() => WailsApp.TrainEstimateMemory(cfg)),
+    start: (cfg: RunConfig): Promise<string> => call(() => WailsApp.TrainStart(cfg)),
+    stop: (): Promise<void> => call(() => WailsApp.TrainStop()),
+    listRuns: (): Promise<TrainingRunRecord[]> => call(() => WailsApp.TrainListRuns()),
+    getMetrics: (runId: string): Promise<MetricPoint[]> =>
+      call(() => WailsApp.TrainGetMetrics(runId)),
+    deleteRun: (runId: string, deleteFiles: boolean): Promise<void> =>
+      call(() => WailsApp.TrainDeleteRun(runId, deleteFiles)),
+  },
+
+  adapter: {
+    list: (): Promise<AdapterRecord[]> => call(() => WailsApp.AdapterList()),
+    importExternal: (
+      name: string,
+      baseModelId: string,
+      dirPath: string,
+      notes: string,
+    ): Promise<AdapterRecord> =>
+      call(() => WailsApp.AdapterImportExternal(name, baseModelId, dirPath, notes)),
+    updateMeta: (id: string, name: string, notes: string): Promise<void> =>
+      call(() => WailsApp.AdapterUpdateMeta(id, name, notes)),
+    deleteCheckpoint: (id: string, filename: string): Promise<void> =>
+      call(() => WailsApp.AdapterDeleteCheckpoint(id, filename)),
+    delete: (id: string, deleteFiles: boolean): Promise<void> =>
+      call(() => WailsApp.AdapterDelete(id, deleteFiles)),
+    compareBaseVsLoRA: (req: CompareRequest): Promise<CompareResult> =>
+      call(() => WailsApp.AdapterCompareBaseVsLoRA(req)),
+    startFuse: (req: FuseRequest): Promise<string> => call(() => WailsApp.AdapterStartFuse(req)),
+  },
+
+  export: {
+    previewPlan: (req: ExportRequest): Promise<ExportPlan> =>
+      call(() => WailsApp.ExportPreviewPlan(req)),
+    start: (req: ExportRequest): Promise<string> => call(() => WailsApp.ExportStart(req)),
+    writeModelfile: (ggufPath: string, modelType: string, systemPrompt: string): Promise<string> =>
+      call(() => WailsApp.ExportWriteModelfile(ggufPath, modelType, systemPrompt)),
+    importToOllama: (modelName: string, modelfilePath: string): Promise<void> =>
+      call(() => WailsApp.ExportImportToOllama(modelName, modelfilePath)),
+    listJobs: (): Promise<ExportJobRecord[]> => call(() => WailsApp.ExportListJobs()),
+  },
+
+  server: {
+    start: (cfg: ServerConfig): Promise<void> => call(() => WailsApp.ServerStart(cfg)),
+    stop: (): Promise<void> => call(() => WailsApp.ServerStop()),
+    status: (): Promise<ServerStatus> => call(() => WailsApp.ServerStatus()),
+    snippets: (): Promise<CodeSnippets> => call(() => WailsApp.ServerSnippets()),
+  },
+
+  chat: {
+    listSessions: (): Promise<ChatSession[]> => call(() => WailsApp.ChatListSessions()),
+    createSession: (
+      title: string,
+      systemPrompt: string,
+      modelLabel: string,
+    ): Promise<ChatSession> => call(() => WailsApp.ChatCreateSession(title, systemPrompt, modelLabel)),
+    renameSession: (id: string, title: string): Promise<void> =>
+      call(() => WailsApp.ChatRenameSession(id, title)),
+    deleteSession: (id: string): Promise<void> => call(() => WailsApp.ChatDeleteSession(id)),
+    listMessages: (sessionId: string): Promise<ChatMessage[]> =>
+      call(() => WailsApp.ChatListMessages(sessionId)),
+    clearSession: (sessionId: string): Promise<void> =>
+      call(() => WailsApp.ChatClearSession(sessionId)),
+    sendStream: (req: ChatRequest): Promise<ChatMessage> =>
+      call(() => WailsApp.ChatSendStream(req)),
+    stop: (): Promise<void> => call(() => WailsApp.ChatStop()),
+  },
+}
