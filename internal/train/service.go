@@ -114,20 +114,8 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 	}
 	cfg.Mode = mode
 
-	if cfg.Iters <= 0 {
-		return "", errors.New("训练步数 iters 必须大于 0")
-	}
-	if cfg.BatchSize <= 0 {
-		return "", errors.New("batch_size 必须大于 0")
-	}
-	if cfg.MaxSeqLength <= 0 {
-		return "", errors.New("max_seq_length 必须大于 0")
-	}
-	if cfg.LearningRate <= 0 {
-		return "", errors.New("learning_rate 必须大于 0")
-	}
-	if cfg.LoRARank <= 0 {
-		return "", errors.New("lora_rank 必须大于 0")
+	if err := validateHyperparams(cfg); err != nil {
+		return "", err
 	}
 
 	modelPath, modelLabel, err := s.lookupModel(baseModelID)
@@ -515,23 +503,57 @@ func (s *Service) DeleteRun(runID string, deleteFiles bool) error {
 		return errors.New("该训练任务正在运行，请先停止后再删除")
 	}
 
-	if _, err := s.db.SQL().Exec(`DELETE FROM training_runs WHERE id = ?`, trimmed); err != nil {
-		return fmt.Errorf("删除训练记录失败: %w", err)
+	var targetDir string
+	if deleteFiles && strings.TrimSpace(adapterDir) != "" {
+		targetDir = filepath.Clean(adapterDir)
+		if filepath.Base(targetDir) == "adapters" {
+			targetDir = filepath.Dir(targetDir)
+		}
+		currentRunsRoot := s.paths.RunsDir(s.artifactsRoot())
+		defaultRunsRoot := s.paths.RunsDir(s.paths.DefaultArtifactsDir)
+		if !isDirectChildOf(targetDir, currentRunsRoot) && !isDirectChildOf(targetDir, defaultRunsRoot) {
+			return errorsx.New(
+				"invalid_path",
+				"拒绝删除受管 runs 目录之外的训练输出路径。",
+				fmt.Sprintf("target=%s allowed=[%s, %s]", targetDir, currentRunsRoot, defaultRunsRoot),
+			)
+		}
+		if err := os.RemoveAll(targetDir); err != nil {
+			return fmt.Errorf("删除训练输出目录失败: %w", err)
+		}
 	}
 
+	tx, err := s.db.SQL().Begin()
+	if err != nil {
+		return fmt.Errorf("开启删除事务失败: %w", err)
+	}
 	if deleteFiles && strings.TrimSpace(adapterDir) != "" {
-		target := filepath.Clean(adapterDir)
-		if filepath.Base(target) == "adapters" {
-			target = filepath.Dir(target)
-		}
-		runsRoot := filepath.Clean(s.paths.RunsDir(s.artifactsRoot()))
-		if target != "" && target != "/" && target != "." && target != runsRoot {
-			if err := os.RemoveAll(target); err != nil {
-				return fmt.Errorf("删除训练输出目录失败: %w", err)
-			}
+		if _, err := tx.Exec(`DELETE FROM adapters WHERE adapter_path = ?`, adapterDir); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("删除关联 Adapter 记录失败: %w", err)
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM training_runs WHERE id = ?`, trimmed); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("删除训练记录失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交删除事务失败: %w", err)
+	}
 	return nil
+}
+
+func isDirectChildOf(child, parent string) bool {
+	cleanChild := filepath.Clean(child)
+	cleanParent := filepath.Clean(parent)
+	if cleanParent == "" || cleanParent == "." || cleanParent == "/" {
+		return false
+	}
+	rel, err := filepath.Rel(cleanParent, cleanChild)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.Contains(rel, string(filepath.Separator)) {
+		return false
+	}
+	return true
 }
 
 func (s *Service) lookupModel(modelID string) (localPath, label string, err error) {
@@ -663,16 +685,34 @@ func findBestCheckpoint(adapterDir string) (string, error) {
 			continue
 		}
 		name := entry.Name()
-		if name == "adapters.safetensors" {
+		isFinal := name == "adapters.safetensors"
+		var (
+			step    int
+			isCkpt  bool
+		)
+		if !isFinal {
+			if m := reStepCheckpoint.FindStringSubmatch(name); len(m) == 2 {
+				if parsed, convErr := strconv.Atoi(m[1]); convErr == nil {
+					step = parsed
+					isCkpt = true
+				}
+			}
+		}
+		if !isFinal && !isCkpt {
+			continue
+		}
+		// 跳过非常规文件与 0 字节截断文件，避免空权重遮蔽有效检查点。
+		info, statErr := os.Stat(filepath.Join(adapterDir, name))
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		if isFinal {
 			hasFinal = true
 			continue
 		}
-		if m := reStepCheckpoint.FindStringSubmatch(name); len(m) == 2 {
-			step, convErr := strconv.Atoi(m[1])
-			if convErr == nil && step > bestStep {
-				bestStep = step
-				bestFile = name
-			}
+		if step > bestStep {
+			bestStep = step
+			bestFile = name
 		}
 	}
 	if hasFinal {

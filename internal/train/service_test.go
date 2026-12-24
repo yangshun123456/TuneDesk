@@ -382,11 +382,87 @@ func TestFailureTranslatesErrorAndStopRegistersPartialCheckpoint(t *testing.T) {
 		t.Errorf("best_checkpoint=%q, want 0000020_adapters.safetensors", bestCkpt)
 	}
 
-	// 删除已停止任务及其磁盘目录。
+	// 删除已停止任务及其磁盘目录，并确认不残留悬空 adapters 记录。
 	if err := te.svc.DeleteRun(stopRec.ID, true); err != nil {
 		t.Fatalf("DeleteRun failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Dir(stopRec.AdapterDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected run dir deleted, stat err=%v", err)
+	}
+	var leftoverAdapters int
+	if err := te.database.SQL().QueryRow(`SELECT COUNT(*) FROM adapters WHERE adapter_path = ?`, stopRec.AdapterDir).Scan(&leftoverAdapters); err != nil {
+		t.Fatalf("count leftover adapters: %v", err)
+	}
+	if leftoverAdapters != 0 {
+		t.Errorf("expected dangling adapter row deleted when deleteFiles=true, got count=%d", leftoverAdapters)
+	}
+}
+
+func TestDeleteRunRefusesOutsideRunsRoot(t *testing.T) {
+	te := setupTestEnv(t)
+
+	outsideDir := filepath.Join(t.TempDir(), "important-external-data")
+	outsideAdapters := filepath.Join(outsideDir, "adapters")
+	if err := os.MkdirAll(outsideAdapters, 0o755); err != nil {
+		t.Fatalf("mkdir outsideAdapters: %v", err)
+	}
+	sentinel := filepath.Join(outsideDir, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	if _, err := te.database.SQL().Exec(
+		`INSERT INTO training_runs (id, name, base_model_id, dataset_id, adapter_dir, config_yaml, mode, status, started_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ext-run", "外部目录任务", te.modelID, te.dataID, outsideAdapters, "iters: 10\n", "lora", StatusCompleted, time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert external run: %v", err)
+	}
+
+	err := te.svc.DeleteRun("ext-run", true)
+	if err == nil {
+		t.Fatalf("expected DeleteRun to refuse deleting directory outside runs root")
+	}
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) {
+		t.Errorf("expected errorsx.AppError, got %T: %v", err, err)
+	}
+	if _, statErr := os.Stat(sentinel); statErr != nil {
+		t.Fatalf("external directory must remain untouched: %v", statErr)
+	}
+}
+
+func TestStartRejectsInvalidHyperparams(t *testing.T) {
+	te := setupTestEnv(t)
+	cfg := baseRunConfig(te.modelID, te.dataID)
+	cfg.StepsPerEval = 0
+
+	_, err := te.svc.Start(context.Background(), cfg)
+	if err == nil {
+		t.Fatalf("expected Start to reject steps_per_eval=0")
+	}
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) {
+		t.Errorf("expected errorsx.AppError, got %T: %v", err, err)
+	}
+}
+
+func TestFindBestCheckpointSkipsEmptyFiles(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "0000050_adapters.safetensors"), []byte("valid"), 0o644); err != nil {
+		t.Fatalf("write valid ckpt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "0000100_adapters.safetensors"), nil, 0o644); err != nil {
+		t.Fatalf("write empty step ckpt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "adapters.safetensors"), nil, 0o644); err != nil {
+		t.Fatalf("write empty final ckpt: %v", err)
+	}
+
+	got, err := findBestCheckpoint(dir)
+	if err != nil {
+		t.Fatalf("findBestCheckpoint: %v", err)
+	}
+	if got != "0000050_adapters.safetensors" {
+		t.Fatalf("got %q, want 0000050_adapters.safetensors", got)
 	}
 }

@@ -1,6 +1,7 @@
 package train
 
 import (
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -162,6 +163,98 @@ func TestBuildYAMLAndResumeAndQLoRAMapping(t *testing.T) {
 	}
 	if parsedResume["resume_adapter_file"] != cfg.ParentCheckpoint {
 		t.Errorf("resume_adapter_file=%v, want %q", parsedResume["resume_adapter_file"], cfg.ParentCheckpoint)
+	}
+}
+
+func TestBuildYAMLFloatFormattingYAML11(t *testing.T) {
+	cfg := RunConfig{
+		Mode:           "lora",
+		Iters:          100,
+		BatchSize:      1,
+		LearningRate:   1e-5,
+		MaxSeqLength:   1024,
+		NumLayers:      16,
+		LoRARank:       8,
+		LoRAScale:      16.0,
+		LoRADropout:    0.05,
+		StepsPerReport: 10,
+		StepsPerEval:   50,
+		SaveEvery:      50,
+		ValBatches:     10,
+	}
+	raw, err := BuildYAML("/m", "/d", "/a", cfg)
+	if err != nil {
+		t.Fatalf("BuildYAML failed: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "learning_rate: 0.00001") {
+		t.Errorf("expected explicit decimal float for learning_rate (1e-5), got YAML:\n%s", text)
+	}
+	if !strings.Contains(text, "scale: 16.0") {
+		t.Errorf("expected explicit decimal float for scale (16.0), got YAML:\n%s", text)
+	}
+
+	// 极小科学计数法浮点数也必须包含小数点，兼容 YAML 1.1。
+	cfg.LearningRate = 1e-12
+	rawTiny, err := BuildYAML("/m", "/d", "/a", cfg)
+	if err != nil {
+		t.Fatalf("BuildYAML tiny lr failed: %v", err)
+	}
+	if !strings.Contains(string(rawTiny), "learning_rate: 1.0e-12") {
+		t.Errorf("expected decimal point in scientific notation float, got YAML:\n%s", string(rawTiny))
+	}
+}
+
+func TestBuildYAMLRejectsInvalidHyperparams(t *testing.T) {
+	valid := RunConfig{
+		Mode:           "lora",
+		Iters:          100,
+		BatchSize:      1,
+		LearningRate:   1e-5,
+		MaxSeqLength:   1024,
+		NumLayers:      16,
+		LoRARank:       8,
+		LoRAScale:      16.0,
+		LoRADropout:    0.05,
+		StepsPerReport: 10,
+		StepsPerEval:   50,
+		SaveEvery:      50,
+		ValBatches:     10,
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*RunConfig)
+	}{
+		{"steps_per_report=0", func(c *RunConfig) { c.StepsPerReport = 0 }},
+		{"steps_per_eval=0", func(c *RunConfig) { c.StepsPerEval = 0 }},
+		{"save_every=0", func(c *RunConfig) { c.SaveEvery = 0 }},
+		{"num_layers=0", func(c *RunConfig) { c.NumLayers = 0 }},
+		{"num_layers=-2", func(c *RunConfig) { c.NumLayers = -2 }},
+		{"lora_scale=0", func(c *RunConfig) { c.LoRAScale = 0 }},
+		{"lora_dropout=-0.1", func(c *RunConfig) { c.LoRADropout = -0.1 }},
+		{"lora_dropout=1.0", func(c *RunConfig) { c.LoRADropout = 1.0 }},
+		{"val_batches=0", func(c *RunConfig) { c.ValBatches = 0 }},
+		{"val_batches=-2", func(c *RunConfig) { c.ValBatches = -2 }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			tc.mutate(&cfg)
+			if _, err := BuildYAML("/m", "/d", "/a", cfg); err == nil {
+				t.Fatalf("expected BuildYAML to reject %s", tc.name)
+			}
+		})
+	}
+
+	// 合法边界值：num_layers=-1、val_batches=-1、lora_dropout=0 必须放行。
+	okCfg := valid
+	okCfg.NumLayers = -1
+	okCfg.ValBatches = -1
+	okCfg.LoRADropout = 0
+	if _, err := BuildYAML("/m", "/d", "/a", okCfg); err != nil {
+		t.Fatalf("expected valid boundary config to pass, got: %v", err)
 	}
 }
 

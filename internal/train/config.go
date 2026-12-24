@@ -3,9 +3,12 @@ package train
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mlx-workbench/internal/errorsx"
 )
 
 const (
@@ -67,10 +70,35 @@ type MemoryEstimate struct {
 	Advice     string  `json:"advice"`
 }
 
+type yamlFloat float64
+
+func (f yamlFloat) MarshalYAML() (any, error) {
+	return &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Tag:   "!!float",
+		Value: formatYAMLFloat(float64(f)),
+	}, nil
+}
+
+func formatYAMLFloat(v float64) string {
+	if math.Abs(v) > 0 && (math.Abs(v) < 1e-9 || math.Abs(v) >= 1e9) {
+		s := strconv.FormatFloat(v, 'e', -1, 64)
+		if idx := strings.IndexByte(s, 'e'); idx > 0 && !strings.Contains(s[:idx], ".") {
+			s = s[:idx] + ".0" + s[idx:]
+		}
+		return s
+	}
+	s := strconv.FormatFloat(v, 'f', -1, 64)
+	if !strings.Contains(s, ".") {
+		s += ".0"
+	}
+	return s
+}
+
 type loraParametersYAML struct {
-	Rank    int     `yaml:"rank"`
-	Scale   float64 `yaml:"scale"`
-	Dropout float64 `yaml:"dropout"`
+	Rank    int       `yaml:"rank"`
+	Scale   yamlFloat `yaml:"scale"`
+	Dropout yamlFloat `yaml:"dropout"`
 }
 
 type mlxLoraConfigYAML struct {
@@ -80,7 +108,7 @@ type mlxLoraConfigYAML struct {
 	FineTuneType      string             `yaml:"fine_tune_type"`
 	Iters             int                `yaml:"iters"`
 	BatchSize         int                `yaml:"batch_size"`
-	LearningRate      float64            `yaml:"learning_rate"`
+	LearningRate      yamlFloat          `yaml:"learning_rate"`
 	MaxSeqLength      int                `yaml:"max_seq_length"`
 	NumLayers         int                `yaml:"num_layers"`
 	LoRAParameters    loraParametersYAML `yaml:"lora_parameters"`
@@ -321,6 +349,9 @@ func BuildYAML(modelPath, dataDir, adapterDir string, cfg RunConfig) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	if err := validateHyperparams(cfg); err != nil {
+		return nil, err
+	}
 
 	doc := mlxLoraConfigYAML{
 		Model:        trimmedModel,
@@ -329,13 +360,13 @@ func BuildYAML(modelPath, dataDir, adapterDir string, cfg RunConfig) ([]byte, er
 		FineTuneType: fineTuneType,
 		Iters:        cfg.Iters,
 		BatchSize:    cfg.BatchSize,
-		LearningRate: cfg.LearningRate,
+		LearningRate: yamlFloat(cfg.LearningRate),
 		MaxSeqLength: cfg.MaxSeqLength,
 		NumLayers:    cfg.NumLayers,
 		LoRAParameters: loraParametersYAML{
 			Rank:    cfg.LoRARank,
-			Scale:   cfg.LoRAScale,
-			Dropout: cfg.LoRADropout,
+			Scale:   yamlFloat(cfg.LoRAScale),
+			Dropout: yamlFloat(cfg.LoRADropout),
 		},
 		GradCheckpoint:    cfg.GradCheckpoint,
 		MaskPrompt:        cfg.MaskPrompt,
@@ -353,6 +384,49 @@ func BuildYAML(modelPath, dataDir, adapterDir string, cfg RunConfig) ([]byte, er
 		return nil, fmt.Errorf("序列化训练配置 YAML 失败: %w", err)
 	}
 	return out, nil
+}
+
+func validateHyperparams(cfg RunConfig) error {
+	invalid := func(field, msg string) error {
+		return errorsx.New("invalid_config", msg, fmt.Sprintf("invalid %s", field))
+	}
+	if cfg.Iters <= 0 {
+		return invalid("iters", "训练步数 iters 必须大于 0。")
+	}
+	if cfg.BatchSize <= 0 {
+		return invalid("batch_size", "batch_size 必须大于 0。")
+	}
+	if cfg.MaxSeqLength <= 0 {
+		return invalid("max_seq_length", "max_seq_length 必须大于 0。")
+	}
+	if math.IsNaN(cfg.LearningRate) || math.IsInf(cfg.LearningRate, 0) || cfg.LearningRate <= 0 {
+		return invalid("learning_rate", "learning_rate 必须为大于 0 的有限数值。")
+	}
+	if cfg.NumLayers == 0 || cfg.NumLayers < -1 {
+		return invalid("num_layers", "num_layers 必须为 -1（全部层）或大于 0 的整数。")
+	}
+	if cfg.LoRARank <= 0 {
+		return invalid("lora_rank", "lora_rank 必须大于 0。")
+	}
+	if math.IsNaN(cfg.LoRAScale) || math.IsInf(cfg.LoRAScale, 0) || cfg.LoRAScale <= 0 {
+		return invalid("lora_scale", "lora_scale 必须为大于 0 的有限数值。")
+	}
+	if math.IsNaN(cfg.LoRADropout) || math.IsInf(cfg.LoRADropout, 0) || cfg.LoRADropout < 0 || cfg.LoRADropout >= 1 {
+		return invalid("lora_dropout", "lora_dropout 必须在 [0, 1) 范围内。")
+	}
+	if cfg.StepsPerReport <= 0 {
+		return invalid("steps_per_report", "steps_per_report 必须大于 0（否则会触发除以零错误）。")
+	}
+	if cfg.StepsPerEval <= 0 {
+		return invalid("steps_per_eval", "steps_per_eval 必须大于 0（否则会触发除以零错误）。")
+	}
+	if cfg.SaveEvery <= 0 {
+		return invalid("save_every", "save_every 必须大于 0（否则会触发除以零错误）。")
+	}
+	if cfg.ValBatches == 0 || cfg.ValBatches < -1 {
+		return invalid("val_batches", "val_batches 必须为 -1（全部验证集）或大于 0 的整数。")
+	}
+	return nil
 }
 
 func normalizeMode(mode string) (string, error) {
