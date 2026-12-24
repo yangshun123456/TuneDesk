@@ -1,0 +1,10 @@
+.superpowers/
+build/bin/
+frontend/dist/
+frontend/node_modules/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+packaging-bin/
