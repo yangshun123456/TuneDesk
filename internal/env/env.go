@@ -87,6 +87,9 @@ type Service struct {
 	brewPrefixes []string
 	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
 
+	mlxInstallMu  sync.Mutex
+	ggufInstallMu sync.Mutex
+
 	lastStatusMu sync.RWMutex
 	lastStatus   *Status
 
@@ -166,6 +169,10 @@ func (s *Service) HFEnv() ([]string, error) {
 
 // Detect 采集硬件资源、uv 来源、llama.cpp/ollama 及双虚拟环境就绪状态。
 func (s *Service) Detect(ctx context.Context) (Status, error) {
+	if err := ctx.Err(); err != nil {
+		return Status{}, err
+	}
+
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return Status{}, err
@@ -200,14 +207,26 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 		status.OllamaPath = ollamaPath
 	}
 
-	if payload, ok := s.probeMLXVenv(ctx); ok {
+	payload, ok, err := s.probeMLXVenv(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if ok {
 		status.PythonVersion = payload.PythonVersion
 		status.MLXVersion = payload.MLXVersion
 		status.MLXLMVersion = payload.MLXLMVersion
 		status.MLXVenvReady = payload.MLXLMVersion != ""
 	}
 
-	status.GGUFVenvReady = s.probeGGUFVenv(ctx)
+	ggufReady, err := s.probeGGUFVenv(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	status.GGUFVenvReady = ggufReady
+
+	if err := ctx.Err(); err != nil {
+		return Status{}, err
+	}
 
 	cp := status
 	s.lastStatusMu.Lock()
@@ -246,11 +265,14 @@ func (s *Service) resolveUV(customUVPath string) (string, string) {
 	return "", UVSourceMissing
 }
 
-func (s *Service) probeMLXVenv(ctx context.Context) (runtimeProbePayload, bool) {
+func (s *Service) probeMLXVenv(ctx context.Context) (runtimeProbePayload, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return runtimeProbePayload{}, false, err
+	}
 	pythonPath := s.MLXPythonPath()
 	probeScript := filepath.Join(s.paths.ScriptsDir, "runtime_probe.py")
 	if !isExecutableFile(pythonPath) || !isRegularFile(probeScript) {
-		return runtimeProbePayload{}, false
+		return runtimeProbePayload{}, false, nil
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
@@ -260,27 +282,45 @@ func (s *Service) probeMLXVenv(ctx context.Context) (runtimeProbePayload, bool) 
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
-		return runtimeProbePayload{}, false
+		if ctx.Err() != nil {
+			return runtimeProbePayload{}, false, ctx.Err()
+		}
+		if probeCtx.Err() != nil {
+			return runtimeProbePayload{}, false, probeCtx.Err()
+		}
+		return runtimeProbePayload{}, false, nil
 	}
 
 	var payload runtimeProbePayload
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &payload); err != nil {
-		return runtimeProbePayload{}, false
+		return runtimeProbePayload{}, false, nil
 	}
-	return payload, true
+	return payload, true, nil
 }
 
-func (s *Service) probeGGUFVenv(ctx context.Context) bool {
+func (s *Service) probeGGUFVenv(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	pythonPath := s.GGUFPythonPath()
 	if !isExecutableFile(pythonPath) {
-		return false
+		return false, nil
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, pythonPath, "-c", ggufProbeScript)
-	return cmd.Run() == nil
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if probeCtx.Err() != nil {
+			return false, probeCtx.Err()
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 func (s *Service) cachedStatus() *Status {

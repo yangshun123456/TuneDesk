@@ -18,12 +18,17 @@ import (
 const (
 	redactedHFTokenPlaceholder = "[REDACTED_HF_TOKEN]"
 	redactedBearerReplacement  = "Bearer [REDACTED]"
-	diagnosticsDetectTimeout   = 10 * time.Second
+	redactedAPIKeyPlaceholder  = "[REDACTED_API_KEY]"
+	diagnosticsDetectTimeout   = 2*probeTimeout + 5*time.Second
 )
 
 var (
-	reHFToken = regexp.MustCompile(`hf_[A-Za-z0-9_-]{8,}`)
-	reBearer  = regexp.MustCompile(`(?i)Bearer\s+[^\s"'\\,;}\]]+`)
+	reHFTokenAssign = regexp.MustCompile(`(?i)(HF_TOKEN\s*=\s*["']?)([^\s"'\\,;}\]]+)`)
+	reAPIKeyAssign  = regexp.MustCompile(`(?i)(api[_-]?key["']?\s*[:=]\s*["']?)([^\s"'\\,;}\]]+)`)
+	reBasic         = regexp.MustCompile(`(?i)(Authorization["']?\s*[:=]\s*["']?Basic\s+)([^\s"'\\,;}\]]+)`)
+	reBearer        = regexp.MustCompile(`(?i)Bearer\s+[^\s"'\\,;}\]]+`)
+	reSKToken       = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9_-]{16,}`)
+	reHFToken       = regexp.MustCompile(`(^|[^A-Za-z0-9_])(hf_[A-Za-z0-9_-]{8,})`)
 )
 
 type redactedSettingsPayload struct {
@@ -268,9 +273,37 @@ func redactText(input string, secrets ...string) string {
 			out = strings.ReplaceAll(out, secret, redactedHFTokenPlaceholder)
 		}
 	}
-	out = reHFToken.ReplaceAllString(out, redactedHFTokenPlaceholder)
+	out = reHFTokenAssign.ReplaceAllString(out, "${1}"+redactedHFTokenPlaceholder)
+	out = reAPIKeyAssign.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reBasic.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reBearer.ReplaceAllString(out, redactedBearerReplacement)
+	out = reSKToken.ReplaceAllString(out, redactedAPIKeyPlaceholder)
+	out = reHFToken.ReplaceAllStringFunc(out, func(match string) string {
+		parts := reHFToken.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return match
+		}
+		prefix, token := parts[1], parts[2]
+		if !isLikelyHFToken(token) {
+			return match
+		}
+		return prefix + redactedHFTokenPlaceholder
+	})
 	return out
+}
+
+func isLikelyHFToken(token string) bool {
+	// 长随机值（hf_ + >=24 字符）始终按 token 处理；较短字符串需含大写字母或数字，避免误伤 hf_cache_dirs / hf_hub_download 等常见标识符。
+	if len(token) >= len("hf_")+24 {
+		return true
+	}
+	for i := len("hf_"); i < len(token); i++ {
+		c := token[i]
+		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			return true
+		}
+	}
+	return false
 }
 
 func writeZipAtomic(destPath string, files map[string][]byte) error {

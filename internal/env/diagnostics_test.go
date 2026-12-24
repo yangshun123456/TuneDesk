@@ -186,6 +186,56 @@ func TestExportDiagnosticsZipRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestRedactTextSecretsAndIdentifiers(t *testing.T) {
+	input := strings.Join([]string{
+		"HF_TOKEN=abc123SECRETtoken",
+		`api_key=xyz987654secret`,
+		`"api_key": "quoted_secret_value"`,
+		"Authorization: Basic dXNlcjpwYXNzd29yZA==",
+		"Authorization: Bearer bearer_token_xyz",
+		"key=sk-proj1234567890abcdef",
+		"raw_hf=hf_other_leaked_99999",
+		"long_lower=hf_abcdefghijklmnopqrstuvwxyz",
+		"ids: hf_cache_dirs hf_hub_download hf_transfer hf_endpoint hf_token_configured my_hf_models_dir",
+	}, "\n")
+
+	got := redactText(input)
+
+	mustNotContain := []string{
+		"abc123SECRETtoken",
+		"xyz987654secret",
+		"quoted_secret_value",
+		"dXNlcjpwYXNzd29yZA==",
+		"bearer_token_xyz",
+		"sk-proj1234567890abcdef",
+		"hf_other_leaked_99999",
+		"hf_abcdefghijklmnopqrstuvwxyz",
+	}
+	for _, secret := range mustNotContain {
+		if strings.Contains(got, secret) {
+			t.Fatalf("redactText leaked %q in output:\n%s", secret, got)
+		}
+	}
+
+	mustPreserve := []string{
+		"hf_cache_dirs",
+		"hf_hub_download",
+		"hf_transfer",
+		"hf_endpoint",
+		"hf_token_configured",
+		"my_hf_models_dir",
+	}
+	for _, ident := range mustPreserve {
+		if !strings.Contains(got, ident) {
+			t.Fatalf("redactText corrupted identifier %q in output:\n%s", ident, got)
+		}
+	}
+
+	if diagnosticsDetectTimeout != 2*probeTimeout+5*1e9 {
+		t.Fatalf("unexpected diagnosticsDetectTimeout: %v", diagnosticsDetectTimeout)
+	}
+}
+
 func keys(m map[string]string) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

@@ -510,6 +510,145 @@ func TestEnsureMLXVenvSkipsVenvCreateWhenPythonExists(t *testing.T) {
 	}
 }
 
+func TestEnsureVenvConcurrentMutexAndIndependence(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(paths)
+	cfg := config.DefaultSettings(paths)
+	cfg.CustomUVPath = writeFile(t, filepath.Join(t.TempDir(), "uv"), 0o755)
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(paths, store, config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil), task.NewManager(nil))
+	svc.exePathFn = func() (string, error) { return "", errors.New("no exe") }
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, _ func(string, string)) error {
+		if strings.Contains(strings.Join(spec.Args, " "), "mlx-venv") {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return nil
+	}
+
+	mlxDone := make(chan error, 1)
+	go func() {
+		mlxDone <- svc.EnsureMLXVenv(context.Background(), "tsinghua", false, nil)
+	}()
+
+	<-started
+
+	// Second concurrent MLX install must fail fast with busy AppError.
+	err := svc.EnsureMLXVenv(context.Background(), "tsinghua", false, nil)
+	if err == nil {
+		t.Fatal("expected busy error on concurrent EnsureMLXVenv")
+	}
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected errorsx.AppError, got %T: %v", err, err)
+	}
+	if !strings.Contains(appErr.UserMessage, "正在安装") {
+		t.Fatalf("expected Chinese busy message, got %q", appErr.UserMessage)
+	}
+
+	// GGUF install must NOT be blocked by MLX install.
+	if err := svc.EnsureGGUFVenv(context.Background(), "tsinghua", "", nil); err != nil {
+		t.Fatalf("EnsureGGUFVenv should not be blocked by EnsureMLXVenv: %v", err)
+	}
+
+	close(release)
+	if err := <-mlxDone; err != nil {
+		t.Fatalf("first EnsureMLXVenv failed: %v", err)
+	}
+}
+
+func TestDetectCanceledDoesNotOverwriteCachedStatus(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(paths)
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+
+	writeFile(t, filepath.Join(paths.ScriptsDir, "runtime_probe.py"), 0o644)
+	mlxPy := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	if err := os.MkdirAll(filepath.Dir(mlxPy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mlxPy, []byte("#!/bin/sh\necho '{\"python_version\":\"3.12.4\",\"arch\":\"arm64\",\"mlx_version\":\"0.22.0\",\"mlx_lm_version\":\"0.21.1\",\"hf_hub_version\":\"0.27.0\",\"transformers_version\":\"4.48.0\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const gib = uint64(1024 * 1024 * 1024)
+	svc := NewService(paths, store, tokens, task.NewManager(nil))
+	svc.exePathFn = func() (string, error) { return "", errors.New("no exe") }
+	svc.lookPathFn = func(string) (string, error) { return "", errors.New("not found") }
+	svc.brewPrefixes = []string{t.TempDir()}
+	svc.readSysmonFn = func(string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{
+			Arch:          "arm64",
+			ChipName:      "Apple M4",
+			TotalMemBytes: 16 * gib,
+			FreeDiskBytes: 50 * gib,
+		}, nil
+	}
+
+	first, err := svc.Detect(context.Background())
+	if err != nil {
+		t.Fatalf("initial Detect failed: %v", err)
+	}
+	if !first.MLXVenvReady {
+		t.Fatalf("expected initial MLXVenvReady=true, got %+v", first)
+	}
+
+	// Replace probe python with a slow script that signals when started so canceling mid-probe is deterministic.
+	marker := filepath.Join(t.TempDir(), "probe-started")
+	slowScript := "#!/bin/sh\n: > '" + marker + "'\nsleep 5\n"
+	if err := os.WriteFile(mlxPy, []byte(slowScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.Detect(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from pre-canceled Detect, got %v", err)
+	}
+
+	ctxMid, cancelMid := context.WithCancel(context.Background())
+	detectDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Detect(ctxMid)
+		detectDone <- err
+	}()
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-detectDone:
+			t.Fatalf("Detect returned before probe started: %v", err)
+		default:
+		}
+	}
+	cancelMid()
+	if err := <-detectDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from mid-probe Detect, got %v", err)
+	}
+
+	cached := svc.cachedStatus()
+	if cached == nil || !cached.MLXVenvReady || cached.MLXLMVersion != "0.21.1" {
+		t.Fatalf("cached status should remain MLXVenvReady=true, got %+v", cached)
+	}
+}
+
 func writeFile(t *testing.T, path string, mode os.FileMode) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

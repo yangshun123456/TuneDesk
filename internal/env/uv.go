@@ -84,6 +84,11 @@ func BuildGGUFVenvCmds(uvPath, venvDir, convertScriptPath, pypiMirror, pythonIns
 
 // EnsureMLXVenv 使用优先探测到的 uv 创建或升级 MLX 独立虚拟环境。
 func (s *Service) EnsureMLXVenv(ctx context.Context, pypiMirror string, upgrade bool, onLog func(string)) error {
+	if !s.mlxInstallMu.TryLock() {
+		return errorsx.New("env_install_busy", "MLX 环境正在安装或升级中，请等待当前任务完成后重试。", "mlx-venv install already in progress")
+	}
+	defer s.mlxInstallMu.Unlock()
+
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return err
@@ -106,6 +111,11 @@ func (s *Service) EnsureMLXVenv(ctx context.Context, pypiMirror string, upgrade 
 
 // EnsureGGUFVenv 使用优先探测到的 uv 创建独立 GGUF 转换虚拟环境，不会触碰 mlx-venv。
 func (s *Service) EnsureGGUFVenv(ctx context.Context, pypiMirror string, convertScriptPath string, onLog func(string)) error {
+	if !s.ggufInstallMu.TryLock() {
+		return errorsx.New("env_install_busy", "GGUF 转换环境正在安装中，请等待当前任务完成后重试。", "gguf-venv install already in progress")
+	}
+	defer s.ggufInstallMu.Unlock()
+
 	cfg, err := s.loadSettings()
 	if err != nil {
 		return err
