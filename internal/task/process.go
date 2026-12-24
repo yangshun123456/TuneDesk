@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -12,10 +14,13 @@ import (
 )
 
 const (
-	scannerInitBuf = 64 * 1024
-	scannerMaxBuf  = 1 << 20 // 1 MB，避免长 JSON 行被截断
-	sigintGrace    = 2 * time.Second
-	sigtermGrace   = 3 * time.Second
+	scannerInitBuf   = 64 * 1024
+	scannerMaxBuf    = 1 << 20 // 1 MB，避免长 JSON 行被截断
+	sigintGrace      = 2 * time.Second
+	sigtermGrace     = 3 * time.Second
+	postKillGrace    = 2 * time.Second
+	pipeDrainGrace   = 2 * time.Second
+	pgidPollInterval = 50 * time.Millisecond
 )
 
 // ProcessSpec 描述待启动子进程的命令与运行参数。
@@ -42,19 +47,41 @@ func RunProcess(ctx context.Context, spec ProcessSpec, onLine func(stream, line 
 	// 使用独立进程组，确保取消时可一并清理子进程及其派生的全部后代进程。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return err
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return err
 	}
+	// 父进程启动子进程后立即关闭写端，确保 EOF 仅受子进程侧控制且读端生命周期由本函数托管。
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	var closeReadsOnce sync.Once
+	closeReads := func() {
+		closeReadsOnce.Do(func() {
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+		})
+	}
+	defer closeReads()
+
 	pgid := cmd.Process.Pid
+	pw := startProcessWait(cmd)
 
 	var (
 		scanWG  sync.WaitGroup
@@ -95,8 +122,8 @@ func RunProcess(ctx context.Context, spec ProcessSpec, onLine func(stream, line 
 	}
 
 	scanWG.Add(2)
-	go readStream("stdout", stdout)
-	go readStream("stderr", stderr)
+	go readStream("stdout", stdoutR)
+	go readStream("stderr", stderrR)
 
 	allReadDone := make(chan struct{})
 	go func() {
@@ -105,35 +132,108 @@ func RunProcess(ctx context.Context, spec ProcessSpec, onLine func(stream, line 
 	}()
 
 	canceled := false
+	var termErr error
 	select {
-	case <-allReadDone:
+	case <-pw.done:
+		// 领导进程已退出，正常排空管道；若排空期间 ctx 被取消，仍需清理残留进程组并限定排空时间。
+		select {
+		case <-allReadDone:
+		case <-ctx.Done():
+			canceled = true
+			termErr = terminateProcessGroup(pgid, pw.done, allReadDone, closeReads)
+		}
 	case <-ctx.Done():
 		canceled = true
-		terminateProcessGroup(pgid, allReadDone)
+		termErr = terminateProcessGroup(pgid, pw.done, allReadDone, closeReads)
 	}
 
-	// 严格在所有管道读取完毕与信号升级结束后再 Wait，既回收僵尸进程也避免 PGID 被复用。
-	waitErr := cmd.Wait()
 	if canceled {
+		if termErr != nil {
+			return errors.Join(ctx.Err(), termErr)
+		}
 		return ctx.Err()
 	}
-	if waitErr != nil {
-		return waitErr
+	if pw.err != nil {
+		return pw.err
 	}
 	return scanErr
 }
 
-func terminateProcessGroup(pgid int, done <-chan struct{}) {
+type processWaiter struct {
+	done chan struct{}
+	err  error
+}
+
+func startProcessWait(cmd *exec.Cmd) *processWaiter {
+	pw := &processWaiter{done: make(chan struct{})}
+	go func() {
+		pw.err = cmd.Wait()
+		close(pw.done)
+	}()
+	return pw
+}
+
+func terminateProcessGroup(pgid int, leaderDone, allReadDone <-chan struct{}, closeReads func()) error {
 	_ = signalGroup(pgid, syscall.SIGINT)
-	if waitOrTimeout(done, sigintGrace) {
-		return
+	if waitGroupExit(pgid, leaderDone, sigintGrace) {
+		return drainPipes(allReadDone, closeReads, pipeDrainGrace)
 	}
 	_ = signalGroup(pgid, syscall.SIGTERM)
-	if waitOrTimeout(done, sigtermGrace) {
-		return
+	if waitGroupExit(pgid, leaderDone, sigtermGrace) {
+		return drainPipes(allReadDone, closeReads, pipeDrainGrace)
 	}
 	_ = signalGroup(pgid, syscall.SIGKILL)
-	<-done
+	var errs []error
+	if !waitGroupExit(pgid, leaderDone, postKillGrace) {
+		errs = append(errs, fmt.Errorf("进程组 %d 在 SIGKILL 后 %s 内仍未完全退出", pgid, postKillGrace))
+	}
+	if err := drainPipes(allReadDone, closeReads, pipeDrainGrace); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// waitGroupExit 先等待领导进程被 Wait 回收，再轮询负 PGID 确认同组无残留后代进程。
+func waitGroupExit(pgid int, leaderDone <-chan struct{}, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	if !waitOrTimeout(leaderDone, time.Until(deadline)) {
+		return false
+	}
+	if isProcessGroupGone(pgid) {
+		return true
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return isProcessGroupGone(pgid)
+	}
+	ticker := time.NewTicker(pgidPollInterval)
+	defer ticker.Stop()
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if isProcessGroupGone(pgid) {
+				return true
+			}
+		case <-timer.C:
+			return isProcessGroupGone(pgid)
+		}
+	}
+}
+
+func drainPipes(allReadDone <-chan struct{}, closeReads func(), timeout time.Duration) error {
+	if waitOrTimeout(allReadDone, timeout) {
+		return nil
+	}
+	// 超时说明仍有脱离进程组的后代占用管道写端，主动关闭读端解除 scanner 阻塞避免永久持锁。
+	closeReads()
+	<-allReadDone
+	return fmt.Errorf("进程终止后 %s 内输出管道仍未关闭（可能有脱离进程组的后代进程占用），已强制关闭读取端", timeout)
+}
+
+func isProcessGroupGone(pgid int) bool {
+	return errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
 }
 
 func signalGroup(pgid int, sig syscall.Signal) error {
@@ -145,6 +245,14 @@ func signalGroup(pgid int, sig syscall.Signal) error {
 }
 
 func waitOrTimeout(done <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if timeout <= 0 {
+		return false
+	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
