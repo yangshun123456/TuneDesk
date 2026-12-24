@@ -129,15 +129,26 @@ func toExportRequest(req ExportRequestDTO) export.ExportRequest {
 	}
 }
 
+// rpcErrorPayload 定义经 Wails RPC 错误边界序列化的结构化错误负载。
+type rpcErrorPayload struct {
+	Code        string           `json:"code"`
+	UserMessage string           `json:"user_message"`
+	RawDetail   string           `json:"raw_detail"`
+	ActiveTask  *task.ActiveTask `json:"active_task,omitempty"`
+}
+
 type rpcAppError struct {
-	payload errorsx.AppError
+	payload rpcErrorPayload
 	cause   error
 }
 
 func (e rpcAppError) Error() string {
 	data, err := json.Marshal(e.payload)
 	if err != nil {
-		return e.payload.Error()
+		if e.payload.UserMessage != "" {
+			return e.payload.UserMessage
+		}
+		return e.payload.RawDetail
 	}
 	return string(data)
 }
@@ -150,15 +161,38 @@ func rpcError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, context.Canceled) {
+		return rpcAppError{
+			payload: rpcErrorPayload{
+				Code:        "canceled",
+				UserMessage: "已停止生成。",
+				RawDetail:   err.Error(),
+			},
+			cause: err,
+		}
+	}
 	var appErr errorsx.AppError
 	if errors.As(err, &appErr) {
-		return rpcAppError{payload: appErr, cause: err}
+		return rpcAppError{
+			payload: rpcErrorPayload{
+				Code:        appErr.Code,
+				UserMessage: appErr.UserMessage,
+				RawDetail:   appErr.RawDetail,
+			},
+			cause: err,
+		}
 	}
 	var conflictErr *task.ConflictError
 	if errors.As(err, &conflictErr) {
+		active := conflictErr.Active
 		return rpcAppError{
-			payload: errorsx.New("task_conflict", conflictErr.Error(), fmt.Sprintf("active_task_id=%s kind=%s", conflictErr.Active.ID, conflictErr.Active.Kind)),
-			cause:   err,
+			payload: rpcErrorPayload{
+				Code:        "task_conflict",
+				UserMessage: conflictErr.Error(),
+				RawDetail:   fmt.Sprintf("active_task_id=%s kind=%s", active.ID, active.Kind),
+				ActiveTask:  &active,
+			},
+			cause: err,
 		}
 	}
 	return err
@@ -168,6 +202,7 @@ func rpcError(err error) error {
 type App struct {
 	mu           sync.Mutex
 	initialized  bool
+	closing      bool
 	ctx          context.Context
 	baseCtx      context.Context
 	baseCancel   context.CancelFunc
@@ -262,6 +297,7 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	a.server = serverSvc
 	a.baseCtx = baseCtx
 	a.baseCancel = baseCancel
+	a.closing = false
 	a.initialized = true
 	return nil
 }
@@ -323,6 +359,7 @@ func (a *App) shutdown(_ context.Context) {
 		serverSvc  *server.Service
 		taskMgr    *task.Manager
 	)
+	a.closing = true
 	if a.sysRunning {
 		sysStopCh = a.sysStopCh
 		sysDoneCh = a.sysDoneCh
@@ -359,12 +396,25 @@ func (a *App) shutdown(_ context.Context) {
 	database := a.db
 	a.db = nil
 	a.initialized = false
+	a.closing = false
 	a.ctx = nil
 	a.mu.Unlock()
 
 	if database != nil {
 		_ = database.Close()
 	}
+}
+
+func (a *App) acquireDB() (*db.DB, func(), error) {
+	a.mu.Lock()
+	if !a.initialized || a.closing || a.db == nil {
+		a.mu.Unlock()
+		return nil, func() {}, errors.New("应用尚未完成初始化或正在关闭，请稍后重试。")
+	}
+	database := a.db
+	a.wg.Add(1)
+	a.mu.Unlock()
+	return database, a.wg.Done, nil
 }
 
 func (a *App) startSysmonLoop() {
@@ -528,10 +578,12 @@ func (a *App) EnvInstallGGUF(pypiMirror string, convertScriptPath string) error 
 
 // EnvExportDiagnostics 将脱敏后的诊断信息导出为 ZIP 文件。
 func (a *App) EnvExportDiagnostics(destPath string) error {
-	if err := a.requireReady(); err != nil {
+	database, release, err := a.acquireDB()
+	if err != nil {
 		return err
 	}
-	return rpcError(a.env.ExportDiagnosticsZip(destPath, a.db))
+	defer release()
+	return rpcError(a.env.ExportDiagnosticsZip(destPath, database))
 }
 
 // ---------- 设置与 HF Token ----------
@@ -895,8 +947,13 @@ func (a *App) lookupModelMeta(modelID string) (sizeBytes int64, quantBits int, e
 	if trimmed == "" {
 		return 0, 0, nil
 	}
+	database, release, err := a.acquireDB()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer release()
 	var qb sql.NullInt64
-	err = a.db.SQL().QueryRow(`SELECT size_bytes, quant_bits FROM models WHERE id = ?`, trimmed).Scan(&sizeBytes, &qb)
+	err = database.SQL().QueryRow(`SELECT size_bytes, quant_bits FROM models WHERE id = ?`, trimmed).Scan(&sizeBytes, &qb)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, 0, fmt.Errorf("未找到模型记录: %s", trimmed)
@@ -914,8 +971,13 @@ func (a *App) lookupDatasetTrainCount(datasetID string) (int, error) {
 	if trimmed == "" {
 		return 0, nil
 	}
+	database, release, err := a.acquireDB()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	var count int
-	err := a.db.SQL().QueryRow(`SELECT train_count FROM datasets WHERE id = ?`, trimmed).Scan(&count)
+	err = database.SQL().QueryRow(`SELECT train_count FROM datasets WHERE id = ?`, trimmed).Scan(&count)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, fmt.Errorf("未找到数据集记录: %s", trimmed)

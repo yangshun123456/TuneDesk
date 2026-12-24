@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"mlx-workbench/internal/config"
+	"mlx-workbench/internal/task"
 )
 
 type fakeKeychain struct {
@@ -157,4 +161,74 @@ func TestAppInitWithPaths(t *testing.T) {
 	// shutdown 幂等调用不 panic
 	app.shutdown(context.Background())
 	app.shutdown(context.Background())
+}
+
+func TestRPCErrorWrapping(t *testing.T) {
+	// context.Canceled 应编码为 code:"canceled" 且保留 Unwrap()
+	canceledErr := rpcError(context.Canceled)
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Fatalf("expected wrapped error to match context.Canceled via errors.Is")
+	}
+	var canceledPayload rpcErrorPayload
+	if err := json.Unmarshal([]byte(canceledErr.Error()), &canceledPayload); err != nil {
+		t.Fatalf("expected JSON payload for canceled error, got %q: %v", canceledErr.Error(), err)
+	}
+	if canceledPayload.Code != "canceled" || canceledPayload.UserMessage != "已停止生成。" {
+		t.Fatalf("unexpected canceled payload: %+v", canceledPayload)
+	}
+
+	// *task.ConflictError 应包含结构化 active_task 且保留 errors.As 匹配
+	startedAt := time.Unix(1700000000, 0).UTC()
+	origConflict := &task.ConflictError{
+		Active: task.ActiveTask{
+			ID:        "train-42",
+			Kind:      task.KindTrain,
+			Title:     "训练 Qwen2.5",
+			StartedAt: startedAt,
+			Progress:  0.35,
+			Message:   "Iter 35/100",
+		},
+	}
+	wrappedConflict := rpcError(origConflict)
+	var asConflict *task.ConflictError
+	if !errors.As(wrappedConflict, &asConflict) || asConflict.Active.ID != "train-42" {
+		t.Fatalf("expected wrapped conflict error to match *task.ConflictError via errors.As")
+	}
+	var conflictPayload rpcErrorPayload
+	if err := json.Unmarshal([]byte(wrappedConflict.Error()), &conflictPayload); err != nil {
+		t.Fatalf("expected JSON payload for conflict error, got %q: %v", wrappedConflict.Error(), err)
+	}
+	if conflictPayload.Code != "task_conflict" {
+		t.Fatalf("conflict code = %q, want %q", conflictPayload.Code, "task_conflict")
+	}
+	if conflictPayload.ActiveTask == nil {
+		t.Fatalf("expected active_task in conflict payload, got %+v", conflictPayload)
+	}
+	if conflictPayload.ActiveTask.ID != "train-42" || conflictPayload.ActiveTask.Kind != task.KindTrain || conflictPayload.ActiveTask.Title != "训练 Qwen2.5" {
+		t.Fatalf("unexpected active_task payload: %+v", conflictPayload.ActiveTask)
+	}
+}
+
+func TestDBAccessAfterShutdown(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+
+	app := NewApp()
+	app.tokenBackend = newFakeKeychain()
+	if err := app.InitWithPaths(paths); err != nil {
+		t.Fatalf("InitWithPaths() error = %v", err)
+	}
+
+	app.shutdown(context.Background())
+
+	diagPath := filepath.Join(home, "diag.zip")
+	if err := app.EnvExportDiagnostics(diagPath); err == nil {
+		t.Fatalf("expected EnvExportDiagnostics() after shutdown to return error")
+	}
+	if _, _, err := app.lookupModelMeta("model-1"); err == nil {
+		t.Fatalf("expected lookupModelMeta() after shutdown to return error")
+	}
+	if _, err := app.lookupDatasetTrainCount("ds-1"); err == nil {
+		t.Fatalf("expected lookupDatasetTrainCount() after shutdown to return error")
+	}
 }

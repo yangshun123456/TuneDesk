@@ -28,17 +28,46 @@ export const EVENTS = {
 
 export type EventName = (typeof EVENTS)[keyof typeof EVENTS]
 
-// 结构化双层错误：中文操作建议 + 可折叠原始技术详情。
+// 互斥冲突时携带的活跃任务快照（与后端 task.ActiveTask 字段对齐）。
+export interface ActiveTaskInfo {
+  id: string
+  kind: string
+  title: string
+  started_at?: string | number
+  progress: number
+  message: string
+}
+
+// 结构化双层错误：中文操作建议 + 可折叠原始技术详情 + 可选重任务冲突上下文。
 export interface AppErrorPayload {
   code: string
   user_message: string
   raw_detail: string
+  active_task?: ActiveTaskInfo
+}
+
+function asActiveTaskInfo(value: unknown): ActiveTaskInfo | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.id !== 'string' || typeof record.kind !== 'string') return undefined
+  return {
+    id: record.id,
+    kind: record.kind,
+    title: typeof record.title === 'string' ? record.title : '',
+    started_at:
+      typeof record.started_at === 'string' || typeof record.started_at === 'number'
+        ? record.started_at
+        : undefined,
+    progress: typeof record.progress === 'number' ? record.progress : 0,
+    message: typeof record.message === 'string' ? record.message : '',
+  }
 }
 
 export class FrontendError extends Error {
   code: string
   userMessage: string
   rawDetail: string
+  active_task?: ActiveTaskInfo
 
   constructor(payload: AppErrorPayload) {
     super(payload.user_message || payload.raw_detail || '操作失败')
@@ -46,6 +75,9 @@ export class FrontendError extends Error {
     this.code = payload.code || 'unknown'
     this.userMessage = payload.user_message || this.message
     this.rawDetail = payload.raw_detail || ''
+    if (payload.active_task) {
+      this.active_task = payload.active_task
+    }
   }
 }
 
@@ -55,15 +87,18 @@ export function parseAppError(err: unknown): AppErrorPayload {
       code: err.code,
       user_message: err.userMessage,
       raw_detail: err.rawDetail,
+      ...(err.active_task ? { active_task: err.active_task } : {}),
     }
   }
   if (typeof err === 'object' && err !== null) {
     const record = err as Record<string, unknown>
     if (typeof record.user_message === 'string' && record.user_message.length > 0) {
+      const activeTask = asActiveTaskInfo(record.active_task)
       return {
         code: typeof record.code === 'string' ? record.code : 'unknown',
         user_message: record.user_message,
         raw_detail: typeof record.raw_detail === 'string' ? record.raw_detail : '',
+        ...(activeTask ? { active_task: activeTask } : {}),
       }
     }
   }
@@ -73,10 +108,12 @@ export function parseAppError(err: unknown): AppErrorPayload {
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>
       if (typeof parsed.user_message === 'string' && parsed.user_message.length > 0) {
+        const activeTask = asActiveTaskInfo(parsed.active_task)
         return {
           code: typeof parsed.code === 'string' ? parsed.code : 'unknown',
           user_message: parsed.user_message,
           raw_detail: typeof parsed.raw_detail === 'string' ? parsed.raw_detail : trimmed,
+          ...(activeTask ? { active_task: activeTask } : {}),
         }
       }
     } catch {
@@ -88,6 +125,14 @@ export function parseAppError(err: unknown): AppErrorPayload {
     user_message: trimmed || '操作失败，请重试或导出诊断包排查。',
     raw_detail: trimmed,
   }
+}
+
+export function parseTaskConflict(err: unknown): ActiveTaskInfo | null {
+  const parsed = parseAppError(err)
+  if (parsed.code !== 'task_conflict' || !parsed.active_task) {
+    return null
+  }
+  return parsed.active_task
 }
 
 declare global {
