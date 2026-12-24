@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"mlx-workbench/internal/config"
+	"mlx-workbench/internal/db"
 	"mlx-workbench/internal/task"
+	"mlx-workbench/internal/train"
 )
 
 type fakeKeychain struct {
@@ -173,7 +175,7 @@ func TestRPCErrorWrapping(t *testing.T) {
 	if err := json.Unmarshal([]byte(canceledErr.Error()), &canceledPayload); err != nil {
 		t.Fatalf("expected JSON payload for canceled error, got %q: %v", canceledErr.Error(), err)
 	}
-	if canceledPayload.Code != "canceled" || canceledPayload.UserMessage != "已停止生成。" {
+	if canceledPayload.Code != "canceled" || canceledPayload.UserMessage != "操作已取消。" {
 		t.Fatalf("unexpected canceled payload: %+v", canceledPayload)
 	}
 
@@ -230,5 +232,116 @@ func TestDBAccessAfterShutdown(t *testing.T) {
 	}
 	if _, err := app.lookupDatasetTrainCount("ds-1"); err == nil {
 		t.Fatalf("expected lookupDatasetTrainCount() after shutdown to return error")
+	}
+	if _, err := app.EnvDetect(); err == nil {
+		t.Fatalf("expected EnvDetect() after shutdown to return error")
+	}
+	if _, err := app.SettingsGet(); err == nil {
+		t.Fatalf("expected SettingsGet() after shutdown to return error")
+	}
+	if _, err := app.ModelScanAndList(); err == nil {
+		t.Fatalf("expected ModelScanAndList() after shutdown to return error")
+	}
+	if _, err := app.DatasetList(); err == nil {
+		t.Fatalf("expected DatasetList() after shutdown to return error")
+	}
+	if _, err := app.TrainListRuns(); err == nil {
+		t.Fatalf("expected TrainListRuns() after shutdown to return error")
+	}
+	if _, err := app.AdapterList(); err == nil {
+		t.Fatalf("expected AdapterList() after shutdown to return error")
+	}
+	if _, err := app.ExportListJobs(); err == nil {
+		t.Fatalf("expected ExportListJobs() after shutdown to return error")
+	}
+	if _, err := app.ChatListSessions(); err == nil {
+		t.Fatalf("expected ChatListSessions() after shutdown to return error")
+	}
+}
+
+func TestInitWithPathsRecoversStaleRunningRows(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatalf("EnsureDirs() error = %v", err)
+	}
+
+	seedDB, err := db.Open(paths.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open() error = %v", err)
+	}
+	const oldTS = int64(1700000000)
+	if _, err := seedDB.SQL().Exec(
+		`INSERT INTO training_runs (id, name, adapter_dir, config_yaml, mode, status, started_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)`,
+		"run-running", "stale-run", "/tmp/a", "iters: 1", "lora", train.StatusRunning, oldTS,
+		"run-done", "done-run", "/tmp/b", "iters: 1", "lora", train.StatusCompleted, oldTS,
+	); err != nil {
+		t.Fatalf("seed training_runs error = %v", err)
+	}
+	if _, err := seedDB.SQL().Exec(
+		`INSERT INTO export_jobs (id, kind, target_format, output_path, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)`,
+		"job-running", "fuse", "mlx", "/tmp/out1", "running", oldTS,
+		"job-done", "export_gguf", "q4_k_m", "/tmp/out2.gguf", "completed", oldTS,
+	); err != nil {
+		t.Fatalf("seed export_jobs error = %v", err)
+	}
+	_ = seedDB.Close()
+
+	app := NewApp()
+	app.tokenBackend = newFakeKeychain()
+	if err := app.InitWithPaths(paths); err != nil {
+		t.Fatalf("InitWithPaths() error = %v", err)
+	}
+	defer app.shutdown(context.Background())
+
+	var runStatus, runErrSummary string
+	var runFinishedAt *int64
+	if err := app.db.SQL().QueryRow(
+		`SELECT status, COALESCE(error_summary, ''), finished_at FROM training_runs WHERE id = 'run-running'`,
+	).Scan(&runStatus, &runErrSummary, &runFinishedAt); err != nil {
+		t.Fatalf("query stale training run: %v", err)
+	}
+	if runStatus != train.StatusStopped || runErrSummary != "上次应用异常退出，任务已中断" || runFinishedAt == nil || *runFinishedAt <= 0 {
+		t.Fatalf("unexpected recovered training_run: status=%q err=%q finished_at=%v", runStatus, runErrSummary, runFinishedAt)
+	}
+
+	var doneRunStatus string
+	if err := app.db.SQL().QueryRow(`SELECT status FROM training_runs WHERE id = 'run-done'`).Scan(&doneRunStatus); err != nil {
+		t.Fatalf("query completed training run: %v", err)
+	}
+	if doneRunStatus != train.StatusCompleted {
+		t.Fatalf("completed training_run mutated to %q", doneRunStatus)
+	}
+
+	var jobStatus, jobErrSummary string
+	if err := app.db.SQL().QueryRow(
+		`SELECT status, COALESCE(error_summary, '') FROM export_jobs WHERE id = 'job-running'`,
+	).Scan(&jobStatus, &jobErrSummary); err != nil {
+		t.Fatalf("query stale export job: %v", err)
+	}
+	if jobStatus != "stopped" || jobErrSummary != "上次应用异常退出，任务已中断" {
+		t.Fatalf("unexpected recovered export_job: status=%q err=%q", jobStatus, jobErrSummary)
+	}
+
+	var doneJobStatus string
+	if err := app.db.SQL().QueryRow(`SELECT status FROM export_jobs WHERE id = 'job-done'`).Scan(&doneJobStatus); err != nil {
+		t.Fatalf("query completed export job: %v", err)
+	}
+	if doneJobStatus != "completed" {
+		t.Fatalf("completed export_job mutated to %q", doneJobStatus)
+	}
+
+	// 再次初始化应幂等且不报错
+	app.shutdown(context.Background())
+	app2 := NewApp()
+	app2.tokenBackend = newFakeKeychain()
+	if err := app2.InitWithPaths(paths); err != nil {
+		t.Fatalf("second InitWithPaths() error = %v", err)
+	}
+	defer app2.shutdown(context.Background())
+	if app2.InitError() != "" {
+		t.Fatalf("expected empty InitError after successful init, got %q", app2.InitError())
 	}
 }

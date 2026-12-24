@@ -204,6 +204,10 @@ function handleOnboardingSkip(): void {
 onMounted(async () => {
   appStore.setRoute('models')
   await appStore.init()
+  if (appStore.error?.code === 'init_failed') {
+    bootstrapped.value = true
+    return
+  }
   await Promise.all([
     envStore.detect(),
     tasksStore.init(),
@@ -267,6 +271,13 @@ onUnmounted(() => {
             当前未连接 Wails 桌面后端，仅用于界面预览。请通过桌面客户端启动以调用本地模型与训练功能。
           </div>
         </div>
+
+        <ErrorCard
+          v-if="appStore.error"
+          :error="appStore.error"
+          class="canvas-alert"
+          @dismiss="appStore.clearError()"
+        />
 
         <ErrorCard
           v-if="tasksStore.error"

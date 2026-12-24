@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	datasetStatusReady = "ready"
-	defaultMaxSeq      = 2048
-	defaultPreviewRows = 5
-	maxPreviewRows     = 50
+	datasetStatusReady            = "ready"
+	datasetStatusNeedsMoreSamples = "needs_more_samples"
+	defaultMaxSeq                 = 2048
+	defaultPreviewRows            = 5
+	maxPreviewRows                = 50
 )
 
 // DatasetRecord 描述持久化到 SQLite 的训练数据集版本记录。
@@ -248,6 +249,9 @@ func (s *Service) ImportDirectory(name, dirPath string) (DatasetRecord, error) {
 			fmt.Sprintf("valid.jsonl 校验未通过：第 %d 行：%s", first.Line, first.Reason),
 			formatLineErrors(validRep.Errors),
 		)
+	}
+	if validRep.ValidLines == 0 {
+		return DatasetRecord{}, errorsx.New(errorsx.CodeJSONLFormat, "valid.jsonl 不能为空，至少需要 1 条验证样本。", "")
 	}
 	if validRep.FormatType != "" && validRep.FormatType != trainRep.FormatType {
 		return DatasetRecord{}, errorsx.New(
@@ -678,6 +682,11 @@ func (s *Service) CreateMessagesDataset(name string, initialMessages [][]ChatTur
 	}
 	_ = os.Remove(stagingPath)
 
+	status := datasetStatusReady
+	if len(initialMessages) == 1 {
+		status = datasetStatusNeedsMoreSamples
+	}
+
 	rec := DatasetRecord{
 		ID:           id,
 		Name:         trimmedName,
@@ -687,7 +696,7 @@ func (s *Service) CreateMessagesDataset(name string, initialMessages [][]ChatTur
 		ValidCount:   validCount,
 		TestCount:    testCount,
 		PendingCount: 0,
-		Status:       datasetStatusReady,
+		Status:       status,
 		CreatedAt:    time.Now().Unix(),
 	}
 	if err := s.insertDataset(rec); err != nil {

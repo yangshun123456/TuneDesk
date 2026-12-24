@@ -83,12 +83,12 @@ type CodeSnippets struct {
 
 // ChatRequest 描述一次流式聊天请求。
 type ChatRequest struct {
-	SessionID    string  `json:"session_id"`
-	Prompt       string  `json:"prompt"`
-	SystemPrompt string  `json:"system_prompt"`
-	Temperature  float64 `json:"temperature"`
-	TopP         float64 `json:"top_p"`
-	MaxTokens    int     `json:"max_tokens"`
+	SessionID    string   `json:"session_id"`
+	Prompt       string   `json:"prompt"`
+	SystemPrompt string   `json:"system_prompt"`
+	Temperature  *float64 `json:"temperature"`
+	TopP         float64  `json:"top_p"`
+	MaxTokens    int      `json:"max_tokens"`
 }
 
 // ChatDelta 描述流式输出过程中向前端推送的增量与当前累计文本。
@@ -561,9 +561,19 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 	}
 	messages = append(messages, openAIMessage{Role: "user", Content: prompt})
 
-	temp := req.Temperature
-	if temp <= 0 {
+	var (
+		temp    float64
+		hasTemp bool
+	)
+	if req.Temperature != nil {
+		temp = *req.Temperature
+		if temp < 0 {
+			temp = 0
+		}
+		hasTemp = true
+	} else if cfg.DefaultTemp > 0 {
 		temp = cfg.DefaultTemp
+		hasTemp = true
 	}
 	topP := req.TopP
 	if topP <= 0 {
@@ -580,7 +590,7 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
 	}
-	if temp > 0 {
+	if hasTemp {
 		bodyMap["temperature"] = temp
 	}
 	if topP > 0 {

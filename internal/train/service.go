@@ -122,8 +122,11 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dataDir, _, err := s.lookupDataset(datasetID)
+	dataDir, _, validCount, err := s.lookupDataset(datasetID)
 	if err != nil {
+		return "", err
+	}
+	if err := ensureValidSplitReady(datasetID, dataDir, validCount); err != nil {
 		return "", err
 	}
 	pythonPath, err := s.requireMLXPython()
@@ -575,18 +578,38 @@ func (s *Service) lookupModel(modelID string) (localPath, label string, err erro
 	return localPath, label, nil
 }
 
-func (s *Service) lookupDataset(datasetID string) (dirPath, name string, err error) {
+func (s *Service) lookupDataset(datasetID string) (dirPath, name string, validCount int, err error) {
 	err = s.db.SQL().QueryRow(
-		`SELECT dir_path, name FROM datasets WHERE id = ?`,
+		`SELECT dir_path, name, valid_count FROM datasets WHERE id = ?`,
 		datasetID,
-	).Scan(&dirPath, &name)
+	).Scan(&dirPath, &name, &validCount)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", fmt.Errorf("未找到数据集记录: %s", datasetID)
+			return "", "", 0, fmt.Errorf("未找到数据集记录: %s", datasetID)
 		}
-		return "", "", fmt.Errorf("查询数据集失败: %w", err)
+		return "", "", 0, fmt.Errorf("查询数据集失败: %w", err)
 	}
-	return dirPath, name, nil
+	return dirPath, name, validCount, nil
+}
+
+func ensureValidSplitReady(datasetID, dataDir string, validCount int) error {
+	const msg = "当前数据集没有验证样本（valid.jsonl 为空），请至少再补充 1 条样本并生成新版本数据集后再开始训练。"
+	if validCount <= 0 {
+		return errorsx.New("dataset_no_valid_samples", msg, fmt.Sprintf("dataset=%s valid_count=%d", datasetID, validCount))
+	}
+	validPath := filepath.Join(dataDir, "valid.jsonl")
+	info, err := os.Stat(validPath)
+	if err != nil || info.IsDir() {
+		return nil
+	}
+	raw, err := os.ReadFile(validPath)
+	if err != nil {
+		return nil
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return errorsx.New("dataset_no_valid_samples", msg, fmt.Sprintf("dataset=%s path=%s empty", datasetID, validPath))
+	}
+	return nil
 }
 
 func (s *Service) lookupRunAdapterDir(runID string) (string, error) {

@@ -73,7 +73,7 @@ EOF
 fi
 
 if command -v file >/dev/null 2>&1; then
-  UV_FILE_INFO="$(file "${UV_BIN}")"
+  UV_FILE_INFO="$(file -L "${UV_BIN}")"
   if [[ "${UV_FILE_INFO}" != *"Mach-O"* || "${UV_FILE_INFO}" != *"arm64"* ]]; then
     echo "错误：${UV_BIN} 不是有效的 macOS arm64 Mach-O 可执行文件：${UV_FILE_INFO}" >&2
     exit 1
@@ -116,6 +116,8 @@ else
     codesign --force --sign - "${RESOURCES_DIR}/bin/uv"
     codesign --force --sign - "${APP_BUNDLE}"
     codesign --verify --strict --verbose=2 "${APP_BUNDLE}"
+  else
+    echo "警告：未找到 codesign 工具，跳过本地 ad-hoc 签名，生成的应用包签名可能无效。" >&2
   fi
 fi
 

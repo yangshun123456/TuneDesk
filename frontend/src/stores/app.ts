@@ -153,13 +153,24 @@ export const useAppStore = defineStore('app', () => {
     loading.value = true
     clearError()
     try {
-      const [ver, snap, cfg, tok] = await Promise.all([
+      const [ver, initErr] = await Promise.all([
         wailsApi.appVersion(),
+        wailsApi.initError(),
+      ])
+      version.value = ver
+      if (initErr) {
+        error.value = new FrontendError({
+          code: 'init_failed',
+          user_message: initErr,
+          raw_detail: initErr,
+        })
+        return
+      }
+      const [snap, cfg, tok] = await Promise.all([
         wailsApi.sys.snapshot(),
         wailsApi.settings.get(),
         wailsApi.settings.getHFTokenStatus(),
       ])
-      version.value = ver
       sysStats.value = snap
       settings.value = cfg
       tokenStatus.value = tok

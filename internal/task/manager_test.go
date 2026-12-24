@@ -230,3 +230,60 @@ func TestManager_LogsRingBufferAndCopySafety(t *testing.T) {
 		t.Fatalf("Logs must return a copy, got %q", logsAgain[0].Line)
 	}
 }
+
+func TestManager_RecentTaskIDsAndPruning(t *testing.T) {
+	m := NewManager(nil)
+
+	activeID, err := m.AcquireHeavy(KindTrain, "active-train", func() {})
+	if err != nil {
+		t.Fatalf("AcquireHeavy failed: %v", err)
+	}
+	m.AppendLog(activeID, "stdout", "active line")
+
+	lightID := m.StartLight(KindDownload, "active-download")
+	m.AppendLog(lightID, "stdout", "light line")
+
+	const finishedTotal = 55
+	finishedIDs := make([]string, 0, finishedTotal)
+	for i := 0; i < finishedTotal; i++ {
+		id := m.StartLight(KindEnvInstall, fmt.Sprintf("done-%d", i))
+		m.AppendLog(id, "stderr", fmt.Sprintf("err-%d", i))
+		m.FinishLight(id)
+		finishedIDs = append(finishedIDs, id)
+	}
+
+	recent := m.RecentTaskIDs(30)
+	if len(recent) != 30 {
+		t.Fatalf("len(RecentTaskIDs(30)) = %d, want 30", len(recent))
+	}
+	if recent[0] != activeID {
+		t.Fatalf("expected active task %q first, got %q", activeID, recent[0])
+	}
+	newestFinished := finishedIDs[len(finishedIDs)-1]
+	if recent[1] != newestFinished {
+		t.Fatalf("expected newest finished task %q second, got %q", newestFinished, recent[1])
+	}
+
+	// 已结束任务日志应被裁剪，避免无限增长；活跃重任务与运行中轻任务日志保留。
+	if logs := m.Logs(activeID); len(logs) != 1 {
+		t.Fatalf("expected active task logs retained, got %v", logs)
+	}
+	if logs := m.Logs(lightID); len(logs) != 1 {
+		t.Fatalf("expected running light task logs retained, got %v", logs)
+	}
+	if logs := m.Logs(finishedIDs[0]); len(logs) != 0 {
+		t.Fatalf("expected oldest finished task %q logs pruned, got %v", finishedIDs[0], logs)
+	}
+	if logs := m.Logs(newestFinished); len(logs) != 1 {
+		t.Fatalf("expected newest finished task %q logs retained, got %v", newestFinished, logs)
+	}
+	m.mu.Lock()
+	retainedCount := len(m.logs)
+	m.mu.Unlock()
+	if retainedCount != maxRetainedLogTasks {
+		t.Fatalf("retained log buffers = %d, want %d", retainedCount, maxRetainedLogTasks)
+	}
+
+	m.FinishLight(lightID)
+	m.ReleaseHeavy(activeID)
+}

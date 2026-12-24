@@ -83,6 +83,8 @@ export function ExportStart(arg1:main.ExportRequestDTO):Promise<string>;
 
 export function ExportWriteModelfile(arg1:string,arg2:string,arg3:string):Promise<string>;
 
+export function InitError():Promise<string>;
+
 export function InitWithPaths(arg1:config.Paths):Promise<void>;
 
 export function ModelCancelDownload(arg1:string):Promise<void>;

@@ -205,13 +205,16 @@ async function pickLlamaDirAndSave(): Promise<void> {
   try {
     const dir = await wailsApi.dialog.selectDirectory('选择 llama.cpp 安装或源码目录')
     if (!dir) return
-    customLlamaDir.value = dir
     if (appStore.settings) {
-      await appStore.saveSettings({
+      const ok = await appStore.saveSettings({
         ...appStore.settings,
         custom_llama_cpp_dir: dir,
       })
+      if (!ok) {
+        return
+      }
     }
+    customLlamaDir.value = dir
     await envStore.detect()
     schedulePlan()
     workbench.notify('已更新 llama.cpp 路径并重新检测', 'ok')
@@ -313,6 +316,7 @@ async function handleImportOllama(): Promise<void> {
 
 <template>
   <div class="page-stack">
+    <ErrorCard :error="appStore.error" @dismiss="appStore.clearError()" />
     <ErrorCard :error="trainStore.error" @dismiss="trainStore.clearError()" />
     <ErrorCard :error="envStore.error" @dismiss="envStore.clearError()" />
 

@@ -75,6 +75,15 @@ func SplitIndices(total, trainPct, validPct, testPct int, seed int64) (trainIdx,
 		}
 	}
 	trainCount := total - validCount - testCount
+	if validPct > 0 && total >= 2 && validCount == 0 {
+		if trainCount > 1 {
+			validCount = 1
+			trainCount--
+		} else if testCount > 0 {
+			validCount = 1
+			testCount--
+		}
+	}
 
 	trainIdx = append([]int(nil), perm[:trainCount]...)
 	validIdx = append([]int(nil), perm[trainCount:trainCount+validCount]...)

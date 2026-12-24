@@ -497,6 +497,14 @@ func (s *Service) Delete(modelID string, deleteFiles bool) (int, error) {
 		return 0, fmt.Errorf("查询模型记录失败: %w", err)
 	}
 
+	var target string
+	if deleteFiles && strings.TrimSpace(localPath) != "" {
+		target = filepath.Clean(removeTargetForModel(localPath, source))
+		if s.isProtectedPath(target) {
+			return 0, errorsx.New("invalid_path", "拒绝删除系统或应用关键目录。", target)
+		}
+	}
+
 	var affectedAdapters int
 	if err := s.db.SQL().QueryRow(
 		`SELECT COUNT(*) FROM adapters WHERE base_model_id = ?`,
@@ -509,12 +517,9 @@ func (s *Service) Delete(modelID string, deleteFiles bool) (int, error) {
 		return affectedAdapters, fmt.Errorf("删除模型记录失败: %w", err)
 	}
 
-	if deleteFiles && strings.TrimSpace(localPath) != "" {
-		target := removeTargetForModel(localPath, source)
-		if target != "" && target != "/" {
-			if err := os.RemoveAll(target); err != nil {
-				return affectedAdapters, fmt.Errorf("删除模型文件失败: %w", err)
-			}
+	if target != "" {
+		if err := os.RemoveAll(target); err != nil {
+			return affectedAdapters, fmt.Errorf("删除模型文件失败: %w", err)
 		}
 	}
 
@@ -827,6 +832,26 @@ func (s *Service) buildHFEnv() ([]string, error) {
 		envList = append(envList, "HF_TOKEN="+strings.TrimSpace(token))
 	}
 	return envList, nil
+}
+
+func (s *Service) isProtectedPath(cleanPath string) bool {
+	var artifactsRoot string
+	var extras []string
+	if s.settings != nil {
+		if cfg, err := s.settings.Load(); err == nil {
+			artifactsRoot = cfg.ArtifactsRoot
+			extras = append(extras, cfg.ArtifactsRoot)
+			extras = append(extras, cfg.HFCacheDirs...)
+		}
+	}
+	extras = append(
+		extras,
+		s.paths.RunsDir(artifactsRoot),
+		s.paths.AdaptersDir(artifactsRoot),
+		s.paths.ExportsDir(artifactsRoot),
+		s.paths.DatasetsDir(artifactsRoot),
+	)
+	return s.paths.IsProtectedPath(cleanPath, extras...)
 }
 
 func (s *Service) hfCacheDirs() []string {

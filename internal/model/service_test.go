@@ -627,3 +627,41 @@ func TestStartConvert_ConflictAndInvalidQBits(t *testing.T) {
 		t.Fatalf("expected *task.ConflictError when heavy lock is busy, got %T: %v", err, err)
 	}
 }
+
+func TestDelete_RejectsProtectedPaths(t *testing.T) {
+	svc, paths, _, database, _, _ := newTestFixture(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	protectedPaths := []string{
+		"/",
+		home,
+		filepath.Dir(home),
+		paths.AppSupportDir,
+		filepath.Dir(paths.AppSupportDir),
+		paths.DefaultArtifactsDir,
+	}
+	for i, p := range protectedPaths {
+		id := "protected-model-" + string(rune('a'+i))
+		if _, err := database.SQL().Exec(
+			`INSERT INTO models (id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at)
+			 VALUES (?, ?, ?, 'qwen2', 4, 1, 'manual', ?)`,
+			id, "org/protected", p, time.Now().Unix(),
+		); err != nil {
+			t.Fatalf("insert protected model %q: %v", p, err)
+		}
+		_, err := svc.Delete(id, true)
+		var appErr errorsx.AppError
+		if !errors.As(err, &appErr) {
+			t.Fatalf("expected errorsx.AppError rejecting protected delete of %q, got %T: %v", p, err, err)
+		}
+		var count int
+		if err := database.SQL().QueryRow(`SELECT COUNT(*) FROM models WHERE id = ?`, id).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("expected model row %q preserved when deletion rejected", id)
+		}
+	}
+}

@@ -234,10 +234,8 @@ func (s *Service) buildRedactedTaskLogs(secrets []string) string {
 
 	if s.tasks != nil {
 		seen := make(map[string]struct{})
-		taskIDs := s.snapshotTaskIDs()
-		if active := s.tasks.Active(); active != nil {
-			taskIDs = append(taskIDs, active.ID)
-		}
+		taskIDs := s.tasks.RecentTaskIDs(30)
+		taskIDs = append(taskIDs, s.snapshotTaskIDs()...)
 		for _, id := range taskIDs {
 			if _, dup := seen[id]; dup {
 				continue

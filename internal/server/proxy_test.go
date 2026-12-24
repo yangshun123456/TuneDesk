@@ -515,6 +515,27 @@ func TestServiceLifecycle_StartChatStreamStopAndSnippets(t *testing.T) {
 		t.Fatalf("second request missing conversation history: %s", secondBody)
 	}
 
+	// 显式 temperature: 0.0 必须原样发送到后端，不得被 DefaultTemp(0.6) 覆盖。
+	zeroTemp := 0.0
+	if _, err := svc.SendChatStream(context.Background(), ChatRequest{
+		SessionID:   sess.ID,
+		Prompt:      "确定性输出测试",
+		Temperature: &zeroTemp,
+	}, nil); err != nil {
+		t.Fatalf("zero-temp SendChatStream failed: %v", err)
+	}
+	mu.Lock()
+	thirdBody := reqBodies[2]
+	mu.Unlock()
+	var parsedThird map[string]any
+	if err := json.Unmarshal([]byte(thirdBody), &parsedThird); err != nil {
+		t.Fatalf("unmarshal third request body: %v (%s)", err, thirdBody)
+	}
+	gotTemp, hasTemp := parsedThird["temperature"]
+	if !hasTemp || gotTemp != 0.0 {
+		t.Fatalf("expected explicit temperature=0 in payload, got hasTemp=%v val=%v body=%s", hasTemp, gotTemp, thirdBody)
+	}
+
 	// 停止服务后验证状态、重任务锁释放与临时 checkpoint 目录已清理。
 	if err := svc.Stop(); err != nil {
 		t.Fatalf("Stop failed: %v", err)

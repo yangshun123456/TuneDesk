@@ -466,3 +466,46 @@ func TestFindBestCheckpointSkipsEmptyFiles(t *testing.T) {
 		t.Fatalf("got %q, want 0000050_adapters.safetensors", got)
 	}
 }
+
+func TestStartRejectsEmptyValidDataset(t *testing.T) {
+	te := setupTestEnv(t)
+	now := time.Now().Unix()
+
+	emptyDir := filepath.Join(te.paths.DatasetsDir(""), "ds-zero-valid")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.database.SQL().Exec(
+		`INSERT INTO datasets (id, name, dir_path, format_type, train_count, valid_count, test_count, pending_count, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ds-zero-valid", "无验证集", emptyDir, "messages", 1, 0, 0, 0, "needs_more_samples", now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseRunConfig(te.modelID, "ds-zero-valid")
+	_, err := te.svc.Start(context.Background(), cfg)
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) || !strings.Contains(appErr.UserMessage, "valid.jsonl 为空") {
+		t.Fatalf("expected AppError mentioning valid.jsonl 为空, got %T: %v", err, err)
+	}
+
+	emptyFileDir := filepath.Join(te.paths.DatasetsDir(""), "ds-empty-valid-file")
+	if err := os.MkdirAll(emptyFileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyFileDir, "valid.jsonl"), []byte("  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.database.SQL().Exec(
+		`INSERT INTO datasets (id, name, dir_path, format_type, train_count, valid_count, test_count, pending_count, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ds-empty-valid-file", "空验证文件", emptyFileDir, "messages", 5, 1, 0, 0, "ready", now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := baseRunConfig(te.modelID, "ds-empty-valid-file")
+	_, err = te.svc.Start(context.Background(), cfg2)
+	if !errors.As(err, &appErr) || !strings.Contains(appErr.UserMessage, "valid.jsonl 为空") {
+		t.Fatalf("expected AppError for empty valid.jsonl file, got %T: %v", err, err)
+	}
+}

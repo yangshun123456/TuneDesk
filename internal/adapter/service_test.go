@@ -779,3 +779,82 @@ func TestCompareBaseVsLoRA_DashPrefixedPromptUsesEqualsForm(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteAdapter_RejectsProtectedPaths(t *testing.T) {
+	te := setupTestEnv(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	protectedPaths := []string{
+		"/",
+		home,
+		filepath.Dir(home),
+		te.paths.AppSupportDir,
+		filepath.Dir(te.paths.AppSupportDir),
+		te.paths.DefaultArtifactsDir,
+	}
+	for i, p := range protectedPaths {
+		id := "protected-ad-" + string(rune('a'+i))
+		if _, err := te.database.SQL().Exec(
+			`INSERT INTO adapters (id, name, base_model_id, adapter_path, best_checkpoint, created_at)
+			 VALUES (?, ?, ?, ?, '', ?)`,
+			id, "protected", te.baseID, p, time.Now().Unix(),
+		); err != nil {
+			t.Fatalf("insert protected adapter %q: %v", p, err)
+		}
+		if err := te.svc.DeleteAdapter(id, true); err == nil {
+			t.Fatalf("expected DeleteAdapter(%q, true) to fail", p)
+		}
+		var count int
+		if err := te.database.SQL().QueryRow(`SELECT COUNT(*) FROM adapters WHERE id = ?`, id).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("expected adapter row %q kept when deletion rejected", id)
+		}
+	}
+}
+
+func TestStartFuse_OutputDirSafetyGuards(t *testing.T) {
+	te := setupTestEnv(t)
+	adapterDir := makeAdapterDir(t, t.TempDir(), "fuse-guard", map[string]string{
+		"adapter_config.json":  `{"lora_layers": 8}`,
+		"adapters.safetensors": "final",
+	})
+	rec, err := te.svc.ImportExternal("融合守卫", te.baseID, adapterDir, "")
+	if err != nil {
+		t.Fatalf("ImportExternal failed: %v", err)
+	}
+
+	nonEmptyDir := t.TempDir()
+	writeFile(t, filepath.Join(nonEmptyDir, "existing.txt"), "keep-me")
+
+	badOutputs := []struct {
+		name string
+		dir  string
+	}{
+		{name: "root", dir: "/"},
+		{name: "app_support_ancestor", dir: filepath.Dir(te.paths.AppSupportDir)},
+		{name: "artifacts_root", dir: te.paths.DefaultArtifactsDir},
+		{name: "base_model_dir", dir: te.baseDir},
+		{name: "adapter_dir", dir: adapterDir},
+		{name: "adapter_child", dir: filepath.Join(adapterDir, "nested")},
+		{name: "non_empty_dir", dir: nonEmptyDir},
+	}
+
+	for _, tc := range badOutputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := te.svc.StartFuse(context.Background(), FuseRequest{
+				BaseModelID: te.baseID,
+				AdapterID:   rec.ID,
+				OutputDir:   tc.dir,
+			}); err == nil {
+				t.Fatalf("expected StartFuse to reject OutputDir %q", tc.dir)
+			}
+		})
+	}
+	if te.tasks.Active() != nil {
+		t.Fatalf("heavy task lock must not be acquired on rejected OutputDir: %+v", te.tasks.Active())
+	}
+}

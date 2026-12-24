@@ -102,6 +102,14 @@ func TestExportDiagnosticsZipRedactsSecrets(t *testing.T) {
 	// Trigger a failing env install so task_logs.txt contains a real captured log line with the secret.
 	_ = svc.EnsureMLXVenv(context.Background(), "tsinghua", false, nil)
 
+	// Record a finished failed heavy task to confirm its logs are included and redacted.
+	finishedID, err := mgr.AcquireHeavy(task.KindExportGGUF, "export-finished-fail", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.AppendLog(finishedID, "stderr", "finished export failed with "+otherHFToken)
+	mgr.ReleaseHeavy(finishedID)
+
 	// Also populate an active task with a secret log line.
 	activeID, err := mgr.AcquireHeavy(task.KindTrain, "train-secret", nil)
 	if err != nil {
@@ -183,6 +191,9 @@ func TestExportDiagnosticsZipRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(files["task_logs.txt"], "active task leaked") {
 		t.Fatalf("expected active task log in task_logs.txt, got: %s", files["task_logs.txt"])
+	}
+	if !strings.Contains(files["task_logs.txt"], "finished export failed with [REDACTED_HF_TOKEN]") {
+		t.Fatalf("expected finished failed task log redacted in task_logs.txt, got: %s", files["task_logs.txt"])
 	}
 }
 

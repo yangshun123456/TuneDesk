@@ -165,7 +165,7 @@ func rpcError(err error) error {
 		return rpcAppError{
 			payload: rpcErrorPayload{
 				Code:        "canceled",
-				UserMessage: "已停止生成。",
+				UserMessage: "操作已取消。",
 				RawDetail:   err.Error(),
 			},
 			cause: err,
@@ -203,6 +203,7 @@ type App struct {
 	mu           sync.Mutex
 	initialized  bool
 	closing      bool
+	initErr      string
 	ctx          context.Context
 	baseCtx      context.Context
 	baseCancel   context.CancelFunc
@@ -257,6 +258,10 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	if err != nil {
 		return fmt.Errorf("打开数据库失败: %w", err)
 	}
+	if err := recoverStaleRunningRows(database); err != nil {
+		_ = database.Close()
+		return fmt.Errorf("恢复中断任务状态失败: %w", err)
+	}
 
 	if err := python.SyncScripts(paths.ScriptsDir); err != nil {
 		_ = database.Close()
@@ -298,8 +303,34 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	a.baseCtx = baseCtx
 	a.baseCancel = baseCancel
 	a.closing = false
+	a.initErr = ""
 	a.initialized = true
 	return nil
+}
+
+func recoverStaleRunningRows(database *db.DB) error {
+	const interruptedMsg = "上次应用异常退出，任务已中断"
+	now := time.Now().Unix()
+	if _, err := database.SQL().Exec(
+		`UPDATE training_runs SET status = ?, error_summary = ?, finished_at = ? WHERE status = ?`,
+		train.StatusStopped, interruptedMsg, now, train.StatusRunning,
+	); err != nil {
+		return err
+	}
+	if _, err := database.SQL().Exec(
+		`UPDATE export_jobs SET status = ?, error_summary = ? WHERE status = ?`,
+		"stopped", interruptedMsg, "running",
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+// InitError 返回启动初始化失败的错误信息；正常初始化时返回空字符串。
+func (a *App) InitError() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.initErr
 }
 
 // startup 在 Wails 启动时初始化后端服务、保存运行时上下文并启动 2 秒系统监控推送协程。
@@ -312,16 +343,28 @@ func (a *App) startup(ctx context.Context) {
 	if !initialized {
 		paths, err := config.ResolvePaths()
 		if err != nil {
-			runtime.LogErrorf(ctx, "解析应用路径失败: %v", err)
+			a.recordStartupError(ctx, fmt.Sprintf("解析应用路径失败: %v", err))
 			return
 		}
 		if err := a.InitWithPaths(paths); err != nil {
-			runtime.LogErrorf(ctx, "初始化应用失败: %v", err)
+			a.recordStartupError(ctx, fmt.Sprintf("初始化应用失败: %v", err))
 			return
 		}
 	}
 
 	a.startSysmonLoop()
+}
+
+func (a *App) recordStartupError(ctx context.Context, msg string) {
+	a.mu.Lock()
+	a.initErr = msg
+	a.mu.Unlock()
+	runtime.LogErrorf(ctx, "%s", msg)
+	_, _ = runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
+		Type:    runtime.ErrorDialog,
+		Title:   "MLX 工作台初始化失败",
+		Message: msg,
+	})
 }
 
 // beforeClose 在仍有互斥重任务运行时弹出原生确认框，避免误关窗口中断长时间训练或导出。
@@ -405,6 +448,17 @@ func (a *App) shutdown(_ context.Context) {
 	}
 }
 
+func (a *App) beginOp() (func(), error) {
+	a.mu.Lock()
+	if !a.initialized || a.closing || a.db == nil {
+		a.mu.Unlock()
+		return func() {}, errors.New("应用尚未完成初始化或正在关闭，请稍后重试。")
+	}
+	a.wg.Add(1)
+	a.mu.Unlock()
+	return a.wg.Done, nil
+}
+
 func (a *App) acquireDB() (*db.DB, func(), error) {
 	a.mu.Lock()
 	if !a.initialized || a.closing || a.db == nil {
@@ -480,15 +534,6 @@ func (a *App) opContext() context.Context {
 	return context.Background()
 }
 
-func (a *App) requireReady() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.initialized {
-		return errors.New("应用尚未完成初始化，请稍后重试。")
-	}
-	return nil
-}
-
 func (a *App) requireRuntimeCtx() (context.Context, error) {
 	a.mu.Lock()
 	ctx := a.ctx
@@ -549,30 +594,32 @@ func (a *App) SysSnapshot() (sysmon.Snapshot, error) {
 
 // EnvDetect 检测硬件架构、统一内存档位、uv 来源及双虚拟环境/工具就绪状态。
 func (a *App) EnvDetect() (env.Status, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return env.Status{}, err
 	}
+	defer done()
 	st, err := a.env.Detect(a.opContext())
 	return st, rpcError(err)
 }
 
 // EnvInstallMLX 创建或升级独立 MLX 虚拟环境（可并行轻任务）。
 func (a *App) EnvInstallMLX(pypiMirror string, upgrade bool) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	defer done()
 	return rpcError(a.env.EnsureMLXVenv(a.opContext(), pypiMirror, upgrade, nil))
 }
 
 // EnvInstallGGUF 创建独立 GGUF 转换虚拟环境（不影响 mlx-venv）。
 func (a *App) EnvInstallGGUF(pypiMirror string, convertScriptPath string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	defer done()
 	return rpcError(a.env.EnsureGGUFVenv(a.opContext(), pypiMirror, convertScriptPath, nil))
 }
 
@@ -590,26 +637,32 @@ func (a *App) EnvExportDiagnostics(destPath string) error {
 
 // SettingsGet 读取当前应用设置。
 func (a *App) SettingsGet() (config.Settings, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return config.Settings{}, err
 	}
+	defer done()
 	cfg, err := a.settings.Load()
 	return cfg, rpcError(err)
 }
 
 // SettingsSave 校验并原子保存应用设置。
 func (a *App) SettingsSave(s config.Settings) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.settings.Save(s))
 }
 
 // SettingsGetHFTokenStatus 返回 HF Token 是否已配置及其存储来源（绝不返回明文）。
 func (a *App) SettingsGetHFTokenStatus() (TokenStatus, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return TokenStatus{}, err
 	}
+	defer done()
 	tok, source, err := a.tokens.GetHFTokenWithSource()
 	if err != nil {
 		return TokenStatus{}, rpcError(err)
@@ -622,17 +675,21 @@ func (a *App) SettingsGetHFTokenStatus() (TokenStatus, error) {
 
 // SettingsSetHFToken 保存 HF Token（优先写入 macOS Keychain，失败时回退 0600 文件）。
 func (a *App) SettingsSetHFToken(token string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.tokens.SetHFToken(token))
 }
 
 // SettingsDeleteHFToken 清理已保存的 HF Token。
 func (a *App) SettingsDeleteHFToken() error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.tokens.DeleteHFToken())
 }
 
@@ -704,7 +761,7 @@ func (a *App) RevealInFinder(path string) error {
 	if _, err := os.Stat(cleanPath); err != nil {
 		return fmt.Errorf("目标路径不存在或不可访问: %s", cleanPath)
 	}
-	if err := exec.Command("open", "-R", cleanPath).Run(); err != nil {
+	if err := exec.Command("open", "-R", "--", cleanPath).Run(); err != nil {
 		return fmt.Errorf("在 Finder 中打开失败: %w", err)
 	}
 	return nil
@@ -725,9 +782,11 @@ func (a *App) TaskActive() *task.ActiveTask {
 
 // TaskStopActive 停止当前活跃的互斥重任务。
 func (a *App) TaskStopActive() error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.tasks.StopActive(shutdownStopTimeout))
 }
 
@@ -761,9 +820,11 @@ func (a *App) ModelPresets() []model.PresetModel {
 
 // ModelSearchHF 通过 Hugging Face Hub 搜索模型。
 func (a *App) ModelSearchHF(query string, limit int) ([]model.HFModelItem, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	items, err := a.models.SearchHF(a.opContext(), query, limit)
 	if items == nil {
 		items = []model.HFModelItem{}
@@ -773,26 +834,32 @@ func (a *App) ModelSearchHF(query string, limit int) ([]model.HFModelItem, error
 
 // ModelStartDownload 启动可并行的模型下载任务并返回任务 ID。
 func (a *App) ModelStartDownload(repoID string) (string, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return "", err
 	}
+	defer done()
 	id, err := a.models.StartDownload(a.opContext(), repoID)
 	return id, rpcError(err)
 }
 
 // ModelCancelDownload 取消指定 ID 的下载任务。
 func (a *App) ModelCancelDownload(taskID string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.models.CancelDownload(taskID))
 }
 
 // ModelScanAndList 扫描全部 HF 缓存目录并返回合并后的本地模型列表。
 func (a *App) ModelScanAndList() ([]model.ModelRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.models.ScanAndList(a.opContext())
 	if list == nil {
 		list = []model.ModelRecord{}
@@ -802,27 +869,33 @@ func (a *App) ModelScanAndList() ([]model.ModelRecord, error) {
 
 // ModelImportLocal 校验并导入本地模型目录。
 func (a *App) ModelImportLocal(dirPath, alias string) (model.ModelRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return model.ModelRecord{}, err
 	}
+	defer done()
 	rec, err := a.models.ImportLocal(dirPath, alias)
 	return rec, rpcError(err)
 }
 
 // ModelDelete 删除模型记录并可选删除本地文件，返回曾关联的 Adapter 数量。
 func (a *App) ModelDelete(modelID string, deleteFiles bool) (int, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return 0, err
 	}
+	defer done()
 	affected, err := a.models.Delete(modelID, deleteFiles)
 	return affected, rpcError(err)
 }
 
 // ModelStartConvert 启动 mlx_lm.convert 模型转换重任务。
 func (a *App) ModelStartConvert(req model.ConvertRequest) (string, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return "", err
 	}
+	defer done()
 	id, err := a.models.StartConvert(a.opContext(), req)
 	return id, rpcError(err)
 }
@@ -831,9 +904,11 @@ func (a *App) ModelStartConvert(req model.ConvertRequest) (string, error) {
 
 // DatasetList 返回全部数据集记录。
 func (a *App) DatasetList() ([]dataset.DatasetRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.datasets.List()
 	if list == nil {
 		list = []dataset.DatasetRecord{}
@@ -843,80 +918,98 @@ func (a *App) DatasetList() ([]dataset.DatasetRecord, error) {
 
 // DatasetValidateFile 校验本地 JSONL 文件并返回结构化报告。
 func (a *App) DatasetValidateFile(path string) (dataset.ValidationReport, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return dataset.ValidationReport{}, err
 	}
+	defer done()
 	rep, err := a.datasets.ValidateFile(path)
 	return rep, rpcError(err)
 }
 
 // DatasetImportSingleFile 校验并切分单个 JSONL 文件为新的不可变数据集版本。
 func (a *App) DatasetImportSingleFile(name, srcPath string, trainPct, validPct, testPct int, seed int64, skipInvalid bool) (dataset.DatasetRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return dataset.DatasetRecord{}, err
 	}
+	defer done()
 	rec, err := a.datasets.ImportSingleFile(name, srcPath, trainPct, validPct, testPct, seed, skipInvalid)
 	return rec, rpcError(err)
 }
 
 // DatasetImportDirectory 校验并导入包含 train/valid(/test).jsonl 的目录。
 func (a *App) DatasetImportDirectory(name, dirPath string) (dataset.DatasetRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return dataset.DatasetRecord{}, err
 	}
+	defer done()
 	rec, err := a.datasets.ImportDirectory(name, dirPath)
 	return rec, rpcError(err)
 }
 
 // DatasetExportCleanCopy 导出清洗后的 JSONL 副本并返回保留/丢弃行数。
 func (a *App) DatasetExportCleanCopy(srcPath, destPath string) (CleanCopyResult, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return CleanCopyResult{}, err
 	}
+	defer done()
 	kept, dropped, err := a.datasets.ExportCleanCopy(srcPath, destPath)
 	return CleanCopyResult{Kept: kept, Dropped: dropped}, rpcError(err)
 }
 
 // DatasetAppendPendingMessage 将单组对话追加到指定 messages 数据集的回流暂存区。
 func (a *App) DatasetAppendPendingMessage(datasetID string, messages []dataset.ChatTurn) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.datasets.AppendPendingMessage(datasetID, messages))
 }
 
 // DatasetMergePending 将 pending.jsonl 与原数据集融合生成新的不可变版本。
 func (a *App) DatasetMergePending(datasetID, newName string, trainPct, validPct, testPct int, seed int64) (dataset.DatasetRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return dataset.DatasetRecord{}, err
 	}
+	defer done()
 	rec, err := a.datasets.MergePendingAsNewVersion(datasetID, newName, trainPct, validPct, testPct, seed)
 	return rec, rpcError(err)
 }
 
 // DatasetCreateMessages 从多组对话快速创建 messages 格式数据集。
 func (a *App) DatasetCreateMessages(name string, initialMessages [][]dataset.ChatTurn) (dataset.DatasetRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return dataset.DatasetRecord{}, err
 	}
+	defer done()
 	rec, err := a.datasets.CreateMessagesDataset(name, initialMessages)
 	return rec, rpcError(err)
 }
 
 // DatasetTokenStats 使用目标模型分词器统计训练集 token 长度分布。
 func (a *App) DatasetTokenStats(datasetID, modelPath string, maxSeq int) (dataset.TokenStats, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return dataset.TokenStats{}, err
 	}
+	defer done()
 	stats, err := a.datasets.TokenStats(a.opContext(), datasetID, modelPath, maxSeq)
 	return stats, rpcError(err)
 }
 
 // DatasetPreviewChatTemplate 预览前 limit 条样本经 chat_template 渲染后的结果。
 func (a *App) DatasetPreviewChatTemplate(datasetID, modelPath string, limit int) ([]dataset.TemplatePreview, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	items, err := a.datasets.PreviewChatTemplate(a.opContext(), datasetID, modelPath, limit)
 	if items == nil {
 		items = []dataset.TemplatePreview{}
@@ -926,9 +1019,11 @@ func (a *App) DatasetPreviewChatTemplate(datasetID, modelPath string, limit int)
 
 // DatasetDelete 删除数据集记录并可选移除目录文件。
 func (a *App) DatasetDelete(id string, deleteFiles bool) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.datasets.Delete(id, deleteFiles))
 }
 
@@ -989,9 +1084,11 @@ func (a *App) lookupDatasetTrainCount(datasetID string) (int, error) {
 
 // TrainRecommendPreset 基于当前统一内存、所选模型量化/体积与数据集样本数生成推荐超参。
 func (a *App) TrainRecommendPreset(preset, baseModelID, datasetID string) (train.RunConfig, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return train.RunConfig{}, err
 	}
+	defer done()
 	sizeBytes, quantBits, err := a.lookupModelMeta(baseModelID)
 	if err != nil {
 		return train.RunConfig{}, rpcError(err)
@@ -1008,9 +1105,11 @@ func (a *App) TrainRecommendPreset(preset, baseModelID, datasetID string) (train
 
 // TrainEstimateMemory 基于训练超参与模型元数据估算峰值统一内存区间与风险等级。
 func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return train.MemoryEstimate{}, err
 	}
+	defer done()
 	sizeBytes, quantBits, err := a.lookupModelMeta(cfg.BaseModelID)
 	if err != nil {
 		return train.MemoryEstimate{}, rpcError(err)
@@ -1020,26 +1119,32 @@ func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, er
 
 // TrainStart 启动 LoRA/DoRA/QLoRA 微调任务并返回 runID。
 func (a *App) TrainStart(cfg train.RunConfig) (string, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return "", err
 	}
+	defer done()
 	id, err := a.train.Start(a.opContext(), cfg)
 	return id, rpcError(err)
 }
 
 // TrainStop 停止当前正在运行的训练任务。
 func (a *App) TrainStop() error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.train.Stop())
 }
 
 // TrainListRuns 返回全部训练历史记录。
 func (a *App) TrainListRuns() ([]train.TrainingRunRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.train.ListRuns()
 	if list == nil {
 		list = []train.TrainingRunRecord{}
@@ -1049,9 +1154,11 @@ func (a *App) TrainListRuns() ([]train.TrainingRunRecord, error) {
 
 // TrainGetMetrics 返回指定训练任务的全部 Loss 与性能指标点。
 func (a *App) TrainGetMetrics(runID string) ([]train.MetricPoint, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.train.GetMetrics(runID)
 	if list == nil {
 		list = []train.MetricPoint{}
@@ -1061,9 +1168,11 @@ func (a *App) TrainGetMetrics(runID string) ([]train.MetricPoint, error) {
 
 // TrainDeleteRun 删除训练任务记录并可选删除受管运行目录。
 func (a *App) TrainDeleteRun(runID string, deleteFiles bool) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.train.DeleteRun(runID, deleteFiles))
 }
 
@@ -1071,9 +1180,11 @@ func (a *App) TrainDeleteRun(runID string, deleteFiles bool) error {
 
 // AdapterList 返回全部 Adapter 记录及检查点列表。
 func (a *App) AdapterList() ([]adapter.AdapterRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.adapters.List()
 	if list == nil {
 		list = []adapter.AdapterRecord{}
@@ -1083,44 +1194,52 @@ func (a *App) AdapterList() ([]adapter.AdapterRecord, error) {
 
 // AdapterImportExternal 导入外部 LoRA Adapter 目录。
 func (a *App) AdapterImportExternal(name, baseModelID, dirPath, notes string) (adapter.AdapterRecord, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return adapter.AdapterRecord{}, err
 	}
+	defer done()
 	rec, err := a.adapters.ImportExternal(name, baseModelID, dirPath, notes)
 	return rec, rpcError(err)
 }
 
 // AdapterUpdateMeta 更新 Adapter 名称与备注。
 func (a *App) AdapterUpdateMeta(id, name, notes string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.adapters.UpdateMeta(id, name, notes))
 }
 
 // AdapterDeleteCheckpoint 删除指定 Adapter 下的单个检查点文件。
 func (a *App) AdapterDeleteCheckpoint(id, filename string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.adapters.DeleteCheckpoint(id, filename))
 }
 
 // AdapterDelete 删除 Adapter 记录并可选清理磁盘文件。
 func (a *App) AdapterDelete(id string, deleteFiles bool) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.adapters.DeleteAdapter(id, deleteFiles))
 }
 
 // AdapterCompareBaseVsLoRA 顺序执行基座与基座+LoRA 对比评测，避免同时驻留两份模型。
 func (a *App) AdapterCompareBaseVsLoRA(req adapter.CompareRequest) (adapter.CompareResult, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return adapter.CompareResult{}, err
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	defer done()
 	res, err := a.adapters.CompareBaseVsLoRA(a.opContext(), req, func(stage string) {
 		a.emit(eventTaskEvent, task.Event{
 			Type:    "compare:stage",
@@ -1133,9 +1252,11 @@ func (a *App) AdapterCompareBaseVsLoRA(req adapter.CompareRequest) (adapter.Comp
 
 // AdapterStartFuse 启动 mlx_lm.fuse 权重融合任务并返回 jobID。
 func (a *App) AdapterStartFuse(req adapter.FuseRequest) (string, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return "", err
 	}
+	defer done()
 	id, err := a.adapters.StartFuse(a.opContext(), req)
 	return id, rpcError(err)
 }
@@ -1144,9 +1265,11 @@ func (a *App) AdapterStartFuse(req adapter.FuseRequest) (string, error) {
 
 // ExportPreviewPlan 预览导出路由、依赖要求、峰值磁盘空间与风险提示。
 func (a *App) ExportPreviewPlan(req ExportRequestDTO) (ExportPlanDTO, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return ExportPlanDTO{}, err
 	}
+	defer done()
 	plan, err := a.exports.PreviewPlan(toExportRequest(req))
 	if err != nil {
 		return ExportPlanDTO{}, rpcError(err)
@@ -1169,37 +1292,43 @@ func (a *App) ExportPreviewPlan(req ExportRequestDTO) (ExportPlanDTO, error) {
 
 // ExportStart 启动 GGUF 导出任务并返回 jobID。
 func (a *App) ExportStart(req ExportRequestDTO) (string, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return "", err
 	}
+	defer done()
 	id, err := a.exports.StartExport(a.opContext(), toExportRequest(req))
 	return id, rpcError(err)
 }
 
 // ExportWriteModelfile 生成 Ollama Modelfile 并返回文件路径。
 func (a *App) ExportWriteModelfile(ggufPath, modelType, systemPrompt string) (string, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return "", err
 	}
+	defer done()
 	outPath, err := a.exports.WriteModelfile(ggufPath, modelType, systemPrompt)
 	return outPath, rpcError(err)
 }
 
 // ExportImportToOllama 调用 `ollama create` 将模型导入本地 Ollama。
 func (a *App) ExportImportToOllama(modelName, modelfilePath string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	defer done()
 	return rpcError(a.exports.ImportToOllama(a.opContext(), modelName, modelfilePath))
 }
 
 // ExportListJobs 返回全部 GGUF 导出历史记录。
 func (a *App) ExportListJobs() ([]ExportJobRecordDTO, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.exports.ListJobs()
 	if err != nil {
 		return nil, rpcError(err)
@@ -1226,19 +1355,21 @@ func (a *App) ExportListJobs() ([]ExportJobRecordDTO, error) {
 
 // ServerStart 启动托管 mlx_lm.server 与本地鉴权代理。
 func (a *App) ServerStart(cfg server.ServerConfig) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	defer done()
 	return rpcError(a.server.Start(a.opContext(), cfg))
 }
 
 // ServerStop 幂等停止本地 API 服务。
 func (a *App) ServerStop() error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.server.Stop())
 }
 
@@ -1268,9 +1399,11 @@ func (a *App) ServerSnippets() server.CodeSnippets {
 
 // ChatListSessions 返回全部聊天会话。
 func (a *App) ChatListSessions() ([]server.ChatSession, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.server.ListSessions()
 	if list == nil {
 		list = []server.ChatSession{}
@@ -1280,34 +1413,42 @@ func (a *App) ChatListSessions() ([]server.ChatSession, error) {
 
 // ChatCreateSession 新建聊天会话。
 func (a *App) ChatCreateSession(title, systemPrompt, modelLabel string) (server.ChatSession, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return server.ChatSession{}, err
 	}
+	defer done()
 	sess, err := a.server.CreateSession(title, systemPrompt, modelLabel)
 	return sess, rpcError(err)
 }
 
 // ChatRenameSession 重命名指定会话。
 func (a *App) ChatRenameSession(id, title string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.server.RenameSession(id, title))
 }
 
 // ChatDeleteSession 删除指定会话及其消息。
 func (a *App) ChatDeleteSession(id string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.server.DeleteSession(id))
 }
 
 // ChatListMessages 返回指定会话的全部消息记录。
 func (a *App) ChatListMessages(sessionID string) ([]server.ChatMessage, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	list, err := a.server.ListMessages(sessionID)
 	if list == nil {
 		list = []server.ChatMessage{}
@@ -1317,19 +1458,21 @@ func (a *App) ChatListMessages(sessionID string) ([]server.ChatMessage, error) {
 
 // ChatClearSession 清空指定会话下的全部消息。
 func (a *App) ChatClearSession(sessionID string) error {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return err
 	}
+	defer done()
 	return rpcError(a.server.ClearSession(sessionID))
 }
 
 // ChatSendStream 发送流式对话请求并实时推送 chat:delta，完成时推送 chat:done，异常或取消时推送 chat:error。
 func (a *App) ChatSendStream(req server.ChatRequest) (server.ChatMessage, error) {
-	if err := a.requireReady(); err != nil {
+	done, err := a.beginOp()
+	if err != nil {
 		return server.ChatMessage{}, err
 	}
-	a.wg.Add(1)
-	defer a.wg.Done()
+	defer done()
 
 	msg, err := a.server.SendChatStream(a.opContext(), req, func(delta server.ChatDelta) {
 		a.emit(eventChatDelta, delta)
@@ -1341,11 +1484,21 @@ func (a *App) ChatSendStream(req server.ChatRequest) (server.ChatMessage, error)
 			UserMessage: err.Error(),
 			RawDetail:   err.Error(),
 		}
-		var appErr errorsx.AppError
 		if errors.Is(err, context.Canceled) {
 			errEv.Code = "canceled"
 			errEv.UserMessage = "已停止生成。"
-		} else if errors.As(err, &appErr) {
+			a.emit(eventChatError, errEv)
+			return msg, rpcAppError{
+				payload: rpcErrorPayload{
+					Code:        "canceled",
+					UserMessage: "已停止生成。",
+					RawDetail:   err.Error(),
+				},
+				cause: err,
+			}
+		}
+		var appErr errorsx.AppError
+		if errors.As(err, &appErr) {
 			errEv.Code = appErr.Code
 			errEv.UserMessage = appErr.UserMessage
 			errEv.RawDetail = appErr.RawDetail

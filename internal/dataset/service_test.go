@@ -171,6 +171,19 @@ func TestImportDirectory_AndExportCleanCopy(t *testing.T) {
 		t.Fatalf("expected error when valid.jsonl is missing")
 	}
 
+	emptyValidDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyValidDir, "train.jsonl"), []byte(`{"text":"a"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyValidDir, "valid.jsonl"), []byte("   \n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportDirectory("空验证集", emptyValidDir); err == nil {
+		t.Fatalf("expected error when valid.jsonl is empty")
+	} else if !strings.Contains(err.Error(), "valid.jsonl 不能为空") {
+		t.Fatalf("expected Chinese empty valid.jsonl error, got %q", err.Error())
+	}
+
 	goodDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(goodDir, "train.jsonl"), []byte("\xEF\xBB\xBF"+`{"text":"t1"}`+"\r\n"+`{"text":"t2"}`+"\r\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -539,5 +552,52 @@ sys.exit(1)
 		if strings.Contains(appErr.UserMessage, "未识别") {
 			t.Fatalf("%s: must not fall back to generic 未识别 error, got %q", tc.name, appErr.UserMessage)
 		}
+	}
+}
+
+func TestSplitIndices_ForcesValidWhenPossible(t *testing.T) {
+	cases := []struct {
+		name     string
+		total    int
+		trainPct int
+		validPct int
+		testPct  int
+		wantTr   int
+		wantVa   int
+		wantTe   int
+	}{
+		{name: "two_samples_90_10_0", total: 2, trainPct: 90, validPct: 10, testPct: 0, wantTr: 1, wantVa: 1, wantTe: 0},
+		{name: "three_samples_90_10_0", total: 3, trainPct: 90, validPct: 10, testPct: 0, wantTr: 2, wantVa: 1, wantTe: 0},
+		{name: "two_samples_40_10_50", total: 2, trainPct: 40, validPct: 10, testPct: 50, wantTr: 1, wantVa: 1, wantTe: 0},
+		{name: "one_sample_90_10_0", total: 1, trainPct: 90, validPct: 10, testPct: 0, wantTr: 1, wantVa: 0, wantTe: 0},
+		{name: "two_samples_100_0_0", total: 2, trainPct: 100, validPct: 0, testPct: 0, wantTr: 2, wantVa: 0, wantTe: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, va, te, err := SplitIndices(tc.total, tc.trainPct, tc.validPct, tc.testPct, 42)
+			if err != nil {
+				t.Fatalf("SplitIndices() error = %v", err)
+			}
+			if len(tr) != tc.wantTr || len(va) != tc.wantVa || len(te) != tc.wantTe {
+				t.Fatalf("got %d/%d/%d, want %d/%d/%d", len(tr), len(va), len(te), tc.wantTr, tc.wantVa, tc.wantTe)
+			}
+		})
+	}
+}
+
+func TestCreateMessagesDataset_SingleSampleNeedsMoreSamples(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	convs := [][]ChatTurn{
+		{{Role: "user", Content: "唯一问题"}, {Role: "assistant", Content: "唯一回答"}},
+	}
+	rec, err := svc.CreateMessagesDataset("单样本数据集", convs)
+	if err != nil {
+		t.Fatalf("CreateMessagesDataset failed: %v", err)
+	}
+	if rec.Status != datasetStatusNeedsMoreSamples {
+		t.Fatalf("Status = %q, want %q", rec.Status, datasetStatusNeedsMoreSamples)
+	}
+	if rec.TrainCount != 1 || rec.ValidCount != 0 {
+		t.Fatalf("expected 1/0 split for single sample, got %d/%d", rec.TrainCount, rec.ValidCount)
 	}
 }

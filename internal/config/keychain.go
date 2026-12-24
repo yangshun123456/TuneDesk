@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 	defaultKeychainService = "mlx-workbench.hf-token"
 	defaultKeychainAccount = "default"
 	fallbackTokenFileName  = "hf_token.json"
+	keychainTimeout        = 5 * time.Second
 )
 
 // ErrTokenNotFound 表示 Keychain 中不存在目标条目。
@@ -148,11 +151,16 @@ func (t TokenStore) DeleteHFToken() error {
 type macOSKeychainBackend struct{}
 
 func (macOSKeychainBackend) Get(service, account string) (string, error) {
-	cmd := exec.Command("security", "find-generic-password", "-s", service, "-a", account, "-w")
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account, "-w")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("security find-generic-password timeout: %w", ctx.Err())
+		}
 		if isKeychainItemNotFound(err, stderr.String()) {
 			return "", ErrTokenNotFound
 		}
@@ -162,20 +170,30 @@ func (macOSKeychainBackend) Get(service, account string) (string, error) {
 }
 
 func (macOSKeychainBackend) Set(service, account, value string) error {
-	cmd := exec.Command("security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", value)
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", value)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("security add-generic-password timeout: %w", ctx.Err())
+		}
 		return fmt.Errorf("security add-generic-password: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }
 
 func (macOSKeychainBackend) Delete(service, account string) error {
-	cmd := exec.Command("security", "delete-generic-password", "-s", service, "-a", account)
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "security", "delete-generic-password", "-s", service, "-a", account)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("security delete-generic-password timeout: %w", ctx.Err())
+		}
 		if isKeychainItemNotFound(err, stderr.String()) {
 			return nil
 		}

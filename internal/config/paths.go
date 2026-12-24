@@ -78,6 +78,71 @@ func (p Paths) ExportsDir(artifactsRoot string) string {
 	return filepath.Join(p.resolveArtifactsRoot(artifactsRoot), "exports")
 }
 
+// IsProtectedPath 判断 target 是否命中系统关键目录、用户主目录、应用支持目录、产物根目录或其祖先目录。
+// extraPaths 可传入调用方动态配置的受保护目录（如 runs / adapters / exports）。
+func (p Paths) IsProtectedPath(target string, extraPaths ...string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || trimmed == "." {
+		return true
+	}
+	cleanTarget := filepath.Clean(trimmed)
+	if cleanTarget == "." || cleanTarget == "/" {
+		return true
+	}
+
+	protected := []string{
+		"/",
+		"/System",
+		"/Applications",
+		"/Library",
+		"/Users",
+		"/bin",
+		"/usr",
+		"/etc",
+		"/var",
+		"/private/etc",
+		"/private/var",
+		p.AppSupportDir,
+		p.DefaultArtifactsDir,
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		protected = append(protected, home)
+	}
+	protected = append(protected, extraPaths...)
+
+	for _, root := range protected {
+		trimmedRoot := strings.TrimSpace(root)
+		if trimmedRoot == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(trimmedRoot)
+		if cleanRoot == "" || cleanRoot == "." {
+			continue
+		}
+		if IsSameOrAncestor(cleanTarget, cleanRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSameOrAncestor 判断 candidate 是否等于 target 或为其祖先目录。
+func IsSameOrAncestor(candidate, target string) bool {
+	cleanCand := filepath.Clean(candidate)
+	cleanTarget := filepath.Clean(target)
+	if cleanCand == cleanTarget {
+		return true
+	}
+	if cleanCand == "/" {
+		return strings.HasPrefix(cleanTarget, "/")
+	}
+	rel, err := filepath.Rel(cleanCand, cleanTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
+
 // EnsureDirs 创建应用运行所需的基础目录。
 // 不预先创建 mlx-venv 与 gguf-venv 空目录，避免干扰 uv venv 创建与就绪检测。
 func EnsureDirs(p Paths) error {

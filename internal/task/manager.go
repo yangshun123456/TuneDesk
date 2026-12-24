@@ -32,7 +32,10 @@ const (
 	EventLog      = "task:log"
 )
 
-const maxLogLines = 2000
+const (
+	maxLogLines         = 2000
+	maxRetainedLogTasks = 50
+)
 
 // IsHeavy 判断任务类型是否属于互斥重任务。
 func (k Kind) IsHeavy() bool {
@@ -161,6 +164,7 @@ type Manager struct {
 	lightTasks map[string]Kind
 	taskKinds  map[string]Kind
 	logs       map[string]*logRing
+	logOrder   []string // 按最近写入时间从旧到新排列，末尾为最新
 	emit       func(Event)
 }
 
@@ -327,6 +331,9 @@ func (m *Manager) UpdateProgress(taskID string, progress float64, msg string) {
 		m.active.Progress = progress
 		m.active.Message = msg
 	}
+	if _, hasLogs := m.logs[taskID]; hasLogs {
+		m.touchLogOrderLocked(taskID)
+	}
 	m.mu.Unlock()
 
 	m.safeEmit(Event{
@@ -355,6 +362,8 @@ func (m *Manager) AppendLog(taskID string, stream, line string) {
 		m.logs[taskID] = ring
 	}
 	ring.append(entry)
+	m.touchLogOrderLocked(taskID)
+	m.pruneFinishedLogsLocked()
 	kind := m.taskKinds[taskID]
 	m.mu.Unlock()
 
@@ -375,6 +384,67 @@ func (m *Manager) Logs(taskID string) []LogLine {
 		return nil
 	}
 	return ring.snapshot()
+}
+
+// RecentTaskIDs 返回活跃任务 ID 以及最近写入日志或更新进度的任务 ID（去重，最多 limit 条）。
+func (m *Manager) RecentTaskIDs(limit int) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 {
+		return nil
+	}
+
+	out := make([]string, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	if m.active != nil {
+		out = append(out, m.active.ID)
+		seen[m.active.ID] = struct{}{}
+	}
+	for i := len(m.logOrder) - 1; i >= 0 && len(out) < limit; i-- {
+		id := m.logOrder[i]
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (m *Manager) touchLogOrderLocked(taskID string) {
+	for i := len(m.logOrder) - 1; i >= 0; i-- {
+		if m.logOrder[i] == taskID {
+			if i == len(m.logOrder)-1 {
+				return
+			}
+			copy(m.logOrder[i:], m.logOrder[i+1:])
+			m.logOrder[len(m.logOrder)-1] = taskID
+			return
+		}
+	}
+	m.logOrder = append(m.logOrder, taskID)
+}
+
+func (m *Manager) pruneFinishedLogsLocked() {
+	for len(m.logs) > maxRetainedLogTasks {
+		pruned := false
+		for i, id := range m.logOrder {
+			if m.active != nil && m.active.ID == id {
+				continue
+			}
+			if _, isLight := m.lightTasks[id]; isLight {
+				continue
+			}
+			delete(m.logs, id)
+			delete(m.taskKinds, id)
+			m.logOrder = append(m.logOrder[:i], m.logOrder[i+1:]...)
+			pruned = true
+			break
+		}
+		if !pruned {
+			return
+		}
+	}
 }
 
 func (m *Manager) safeEmit(ev Event) {

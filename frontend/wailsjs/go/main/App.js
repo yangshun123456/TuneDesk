@@ -146,6 +146,10 @@ export function ExportWriteModelfile(arg1, arg2, arg3) {
   return window['go']['main']['App']['ExportWriteModelfile'](arg1, arg2, arg3);
 }
 
+export function InitError() {
+  return window['go']['main']['App']['InitError']();
+}
+
 export function InitWithPaths(arg1) {
   return window['go']['main']['App']['InitWithPaths'](arg1);
 }

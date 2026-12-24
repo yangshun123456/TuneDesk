@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,6 +89,14 @@ func (s *Store) Save(cfg Settings) error {
 	if normalized.PyPIMirror != "default" && normalized.PyPIMirror != "tsinghua" {
 		return fmt.Errorf("invalid pypi_mirror %q: must be \"default\" or \"tsinghua\"", normalized.PyPIMirror)
 	}
+	if err := validateEndpointURL("hf_endpoint", normalized.HFEndpoint); err != nil {
+		return err
+	}
+	if normalized.PythonInstallMirror != "" {
+		if err := validateEndpointURL("python_install_mirror", normalized.PythonInstallMirror); err != nil {
+			return err
+		}
+	}
 	if normalized.DefaultPort < 1 || normalized.DefaultPort > 65535 {
 		return fmt.Errorf("invalid default_port %d: must be between 1 and 65535", normalized.DefaultPort)
 	}
@@ -98,6 +107,14 @@ func (s *Store) Save(cfg Settings) error {
 	}
 	data = append(data, '\n')
 	return writeFileAtomic(s.paths.SettingsPath, data, 0o644)
+}
+
+func validateEndpointURL(fieldName, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid %s %q: must be a valid http or https URL", fieldName, raw)
+	}
+	return nil
 }
 
 func normalizeSettings(cfg Settings, defaults Settings) Settings {

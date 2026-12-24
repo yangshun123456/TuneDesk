@@ -671,7 +671,7 @@ export namespace server {
 	    session_id: string;
 	    prompt: string;
 	    system_prompt: string;
-	    temperature: number;
+	    temperature?: number;
 	    top_p: number;
 	    max_tokens: number;
 	

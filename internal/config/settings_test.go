@@ -194,6 +194,26 @@ func TestSettingsSaveValidation(t *testing.T) {
 	if err := store.Save(badMirror); err == nil {
 		t.Fatalf("expected error for invalid pypi mirror")
 	}
+
+	for _, badURL := range []string{"ftp://example.com", "file:///etc/passwd", "not-a-url", "https://", "http://"} {
+		cfg := DefaultSettings(paths)
+		cfg.HFEndpoint = badURL
+		if err := store.Save(cfg); err == nil {
+			t.Fatalf("expected error for invalid hf_endpoint %q", badURL)
+		}
+		cfg2 := DefaultSettings(paths)
+		cfg2.PythonInstallMirror = badURL
+		if err := store.Save(cfg2); err == nil {
+			t.Fatalf("expected error for invalid python_install_mirror %q", badURL)
+		}
+	}
+
+	goodHTTP := DefaultSettings(paths)
+	goodHTTP.HFEndpoint = "http://127.0.0.1:8000"
+	goodHTTP.PythonInstallMirror = "https://mirrors.example.com/python"
+	if err := store.Save(goodHTTP); err != nil {
+		t.Fatalf("expected valid http/https URLs to save, got: %v", err)
+	}
 }
 
 type fakeKeychain struct {

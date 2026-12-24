@@ -637,6 +637,9 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 			return "", fmt.Errorf("解析融合输出目录失败: %w", err)
 		}
 		absOut = filepath.Clean(absOut)
+		if err := s.validateFuseOutputDir(absOut, baseModelPath, rec.AdapterPath); err != nil {
+			return "", err
+		}
 	} else {
 		exportsDir := s.paths.ExportsDir(s.artifactsRoot())
 		if err := os.MkdirAll(exportsDir, 0o755); err != nil {
@@ -977,25 +980,50 @@ func (s *Service) artifactsRoot() string {
 }
 
 func (s *Service) isProtectedPath(cleanPath string) bool {
-	if cleanPath == "" || cleanPath == "." || cleanPath == "/" {
-		return true
+	root := s.artifactsRoot()
+	return s.paths.IsProtectedPath(
+		cleanPath,
+		root,
+		s.paths.RunsDir(root),
+		s.paths.AdaptersDir(root),
+		s.paths.ExportsDir(root),
+	)
+}
+
+func (s *Service) validateFuseOutputDir(absOut, baseModelPath, adapterPath string) error {
+	if s.isProtectedPath(absOut) {
+		return errorsx.New("invalid_path", "拒绝将融合模型写入系统或应用关键目录，请重新选择空目录。", absOut)
 	}
-	protected := []string{
-		filepath.Clean(s.paths.AppSupportDir),
-		filepath.Clean(s.paths.DefaultArtifactsDir),
-		filepath.Clean(s.paths.RunsDir(s.artifactsRoot())),
-		filepath.Clean(s.paths.AdaptersDir(s.artifactsRoot())),
-		filepath.Clean(s.paths.ExportsDir(s.artifactsRoot())),
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		protected = append(protected, filepath.Clean(home))
-	}
-	for _, p := range protected {
-		if p != "" && p != "." && cleanPath == p {
-			return true
+	if base := strings.TrimSpace(baseModelPath); base != "" {
+		absBase := filepath.Clean(base)
+		if config.IsSameOrAncestor(absOut, absBase) || config.IsSameOrAncestor(absBase, absOut) {
+			return errorsx.New("invalid_path", "融合输出目录不能与底座模型目录重合或互相包含。", absOut)
 		}
 	}
-	return false
+	if ad := strings.TrimSpace(adapterPath); ad != "" {
+		absAd := filepath.Clean(ad)
+		if config.IsSameOrAncestor(absOut, absAd) || config.IsSameOrAncestor(absAd, absOut) {
+			return errorsx.New("invalid_path", "融合输出目录不能与 Adapter 目录重合或互相包含。", absOut)
+		}
+	}
+	info, err := os.Stat(absOut)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("检查融合输出目录失败: %w", err)
+	}
+	if !info.IsDir() {
+		return errorsx.New("invalid_path", "融合输出路径已存在且不是目录，请选择其他路径。", absOut)
+	}
+	entries, err := os.ReadDir(absOut)
+	if err != nil {
+		return fmt.Errorf("读取融合输出目录失败: %w", err)
+	}
+	if len(entries) > 0 {
+		return errorsx.New("invalid_path", "融合输出目录非空，请选择空目录或新建目录以避免覆盖已有文件。", absOut)
+	}
+	return nil
 }
 
 func (s *Service) processRunner() func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {

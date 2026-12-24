@@ -297,6 +297,7 @@ export interface ChatErrorPayload {
 // 分组强类型 RPC 客户端。
 export const wailsApi = {
   appVersion: (): Promise<string> => call(() => WailsApp.AppVersion()),
+  initError: (): Promise<string> => call(() => WailsApp.InitError()),
 
   sys: {
     snapshot: (): Promise<SysSnapshot> => call(() => WailsApp.SysSnapshot()),
