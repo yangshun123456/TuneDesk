@@ -42,15 +42,15 @@ func New(code, userMsg, raw string) AppError {
 }
 
 var (
-	reLineNumber = regexp.MustCompile(`(?i)(?:line|lineno|第)\s*(\d+)`)
-	reMetalOOM   = regexp.MustCompile(`(?i)(out of memory|kiorreturnoutofmemory|kiogpucommandbuffercallbackerroroutofmemory|insufficient memory|cannot allocate memory|memoryerror|working_set_size|\[metal\].*(?:memory|alloc|buffer|oom)|gpu.*out of memory|\boom\b)`)
-	reGGUFArch   = regexp.MustCompile(`(?i)(export[-_]gguf|gguf).*(not support|unsupported|does not support|only supports|not implemented)|(not support|unsupported|does not support).*(export[-_]gguf|gguf)`)
+	reLineNumber   = regexp.MustCompile(`(?i)(?:line|lineno|第)\s*(\d+)`)
+	reMetalOOM     = regexp.MustCompile(`(?i)(out of memory|kiorreturnoutofmemory|kiogpucommandbuffercallbackerroroutofmemory|insufficient memory|cannot allocate memory|memoryerror|working_set_size|\[metal\].*(?:memory|alloc|buffer|oom)|gpu.*out of memory|\boom\b)`)
+	reGGUFArch     = regexp.MustCompile(`(?i)(export[-_]gguf|gguf).*(not support|unsupported|does not support|only supports|not implemented)|(not support|unsupported|does not support).*(export[-_]gguf|gguf)`)
 	reLlamaMissing = regexp.MustCompile(`(?i)(llama-quantize|convert_hf_to_gguf(?:\.py)?).*(not found|no such file|missing|cannot find|找不到|不存在)|(not found|no such file|missing|cannot find|找不到|不存在).*(llama-quantize|convert_hf_to_gguf(?:\.py)?)`)
-	reHFGated    = regexp.MustCompile(`(?i)(gatedrepoerror|gated repo|cannot access gated|access to model.*restricted|\b401\b.*(?:unauthorized|client error|huggingface|hf|repo|model)|\b403\b.*(?:forbidden|client error|restricted|huggingface|hf|repo|model)|unauthorized.*huggingface|forbidden.*model)`)
-	reArchBad    = regexp.MustCompile(`(?i)(only supports apple silicon|not apple silicon|incompatible architecture|x86_64|intel mac|unsupported arch|非\s*apple\s*silicon)`)
-	reJSONLBad   = regexp.MustCompile(`(?i)(jsondecodeerror|unicodedecodeerror|invalid json|expecting value|expecting property name|unterminated string|missing required field|missing field|field missing|缺少必填|字段缺失|jsonl)`)
-	reNetTimeout = regexp.MustCompile(`(?i)(timed out|readtimeout|connecttimeout|connectionerror|connection reset|max retries exceeded|failed to establish a new connection|could not resolve host|name or service not known|network is unreachable|unexpected eof|sslerror|failed to download|uv.*(?:timeout|failed to fetch))`)
-	rePortInUse  = regexp.MustCompile(`(?i)(address already in use|errno 48|eaddrinuse|port is already in use|端口已被占用)`)
+	reHFGated      = regexp.MustCompile(`(?i)(gatedrepoerror|gated repo|cannot access gated|access to model.*restricted|\b401\b.*(?:unauthorized|client error|huggingface|hf|repo|model)|\b403\b.*(?:forbidden|client error|restricted|huggingface|hf|repo|model)|unauthorized.*huggingface|forbidden.*model)`)
+	reArchBad      = regexp.MustCompile(`(?i)(only supports apple silicon|not apple silicon|apple silicon required|arm64 required|incompatible architecture|intel mac|unsupported arch|非\s*apple\s*silicon|(?:detected|running on|unsupported|incompatible).*x86_64|x86_64.*(?:not support|unsupported|incompatible))`)
+	reJSONLBad     = regexp.MustCompile(`(?i)(jsondecodeerror|unicodedecodeerror|invalid json|expecting value|expecting property name|unterminated string|missing required field|missing field|field missing|invalid messages|缺少必填|字段缺失|jsonl.*(?:invalid|error|decode|missing|format|格式|错误|解析))`)
+	reNetTimeout   = regexp.MustCompile(`(?i)(timed out|readtimeout|connecttimeout|connectionerror|connection reset|max retries exceeded|failed to establish a new connection|could not resolve host|name or service not known|network is unreachable|unexpected eof|sslerror|failed to download|uv.*(?:timeout|failed to fetch))`)
+	rePortInUse    = regexp.MustCompile(`(?i)(address already in use|errno 48|eaddrinuse|port is already in use|端口已被占用)`)
 )
 
 // Translate 将底层 stderr/traceback 或错误文本翻译为中文用户提示并保留原始详情。
@@ -98,8 +98,8 @@ func Translate(raw string) AppError {
 		)
 	case reJSONLBad.MatchString(raw):
 		msg := "JSONL 数据格式或编码错误：请确认文件为 UTF-8 编码、每行是合法 JSON，并包含 messages / text / prompt+completion 必填字段。"
-		if m := reLineNumber.FindStringSubmatch(raw); len(m) == 2 {
-			msg = fmt.Sprintf("JSONL 数据格式或编码错误（第 %s 行）：请确认该行是合法 UTF-8 JSON 且包含 messages / text / prompt+completion 必填字段。", m[1])
+		if lineNum := extractJSONLLineNumber(raw); lineNum != "" {
+			msg = fmt.Sprintf("JSONL 数据格式或编码错误（第 %s 行）：请确认该行是合法 UTF-8 JSON 且包含 messages / text / prompt+completion 必填字段。", lineNum)
 		}
 		return New(CodeJSONLFormat, msg, raw)
 	case reNetTimeout.MatchString(raw):
@@ -115,4 +115,32 @@ func Translate(raw string) AppError {
 			raw,
 		)
 	}
+}
+
+func extractJSONLLineNumber(raw string) string {
+	lines := strings.Split(raw, "\n")
+	// 优先从包含 JSONDecodeError 的行提取（自底向上），避免误取 Python traceback 源码行号。
+	for i := len(lines) - 1; i >= 0; i-- {
+		lower := strings.ToLower(lines[i])
+		if strings.Contains(lower, "jsondecodeerror") {
+			if m := reLineNumber.FindStringSubmatch(lines[i]); len(m) == 2 {
+				return m[1]
+			}
+		}
+	}
+	// 其次从包含 json / jsonl 的行提取（自底向上）。
+	for i := len(lines) - 1; i >= 0; i-- {
+		lower := strings.ToLower(lines[i])
+		if strings.Contains(lower, "json") || strings.Contains(lower, "jsonl") {
+			if m := reLineNumber.FindStringSubmatch(lines[i]); len(m) == 2 {
+				return m[1]
+			}
+		}
+	}
+	// 兜底取最后一次匹配的 line <N>。
+	matches := reLineNumber.FindAllStringSubmatch(raw, -1)
+	if len(matches) > 0 && len(matches[len(matches)-1]) == 2 {
+		return matches[len(matches)-1][1]
+	}
+	return ""
 }

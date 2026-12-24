@@ -113,3 +113,53 @@ func TestTranslateJSONLIncludesLineNumber(t *testing.T) {
 		t.Fatalf("expected line number 27 in UserMessage: %q", got.UserMessage)
 	}
 }
+
+func TestTranslateDisambiguatesJSONLAndX86InTimeouts(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantCode string
+	}{
+		{
+			name:     "timeout downloading train.jsonl",
+			raw:      "Connection timed out downloading train.jsonl",
+			wantCode: CodeNetworkTimeout,
+		},
+		{
+			name:     "file not found train.jsonl is not jsonl format error",
+			raw:      "FileNotFoundError: [Errno 2] No such file or directory: 'train.jsonl'",
+			wantCode: CodeUnknown,
+		},
+		{
+			name:     "timeout downloading x86_64 wheel",
+			raw:      "error: Failed to download foo-macosx_10_9_x86_64.whl: Connection timed out after 30s",
+			wantCode: CodeNetworkTimeout,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Translate(tc.raw)
+			if got.Code != tc.wantCode {
+				t.Fatalf("Code = %q, want %q (raw=%q)", got.Code, tc.wantCode, tc.raw)
+			}
+		})
+	}
+}
+
+func TestTranslateJSONLTracebackPrefersDecodeErrorLine(t *testing.T) {
+	raw := `Traceback (most recent call last):
+  File "/app/loader.py", line 183, in load_jsonl
+    row = json.loads(line)
+json.decoder.JSONDecodeError: Expecting value: line 27 column 1 (char 512)`
+	got := Translate(raw)
+	if got.Code != CodeJSONLFormat {
+		t.Fatalf("Code = %q, want %q", got.Code, CodeJSONLFormat)
+	}
+	if !strings.Contains(got.UserMessage, "第 27 行") {
+		t.Fatalf("expected line 27 in UserMessage, got %q", got.UserMessage)
+	}
+	if strings.Contains(got.UserMessage, "183") {
+		t.Fatalf("should not pick traceback source line 183, got %q", got.UserMessage)
+	}
+}

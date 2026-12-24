@@ -131,15 +131,18 @@ func (t TokenStore) SetHFTokenWithSource(token string) (string, error) {
 	return TokenSourceFile, nil
 }
 
-// DeleteHFToken 同时清理 Keychain 与回退文件中的 HF Token。
+// DeleteHFToken 同时清理 Keychain 与回退文件中的 HF Token，并透传实际删除错误。
 func (t TokenStore) DeleteHFToken() error {
+	var errs []error
 	if t.keychain != nil {
-		_ = t.keychain.Delete(t.service, t.account)
+		if err := t.keychain.Delete(t.service, t.account); err != nil && !errors.Is(err, ErrTokenNotFound) {
+			errs = append(errs, fmt.Errorf("delete keychain token: %w", err))
+		}
 	}
 	if err := os.Remove(t.filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove fallback token file: %w", err)
+		errs = append(errs, fmt.Errorf("remove fallback token file: %w", err))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 type macOSKeychainBackend struct{}

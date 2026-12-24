@@ -239,7 +239,7 @@ func TestTokenStoreFileFallbackMode0600(t *testing.T) {
 	kc := &fakeKeychain{
 		getErr: errors.New("keychain unavailable"),
 		setErr: errors.New("keychain unavailable"),
-		delErr: errors.New("keychain unavailable"),
+		delErr: ErrTokenNotFound,
 	}
 	ts := NewTokenStoreWithBackend(fallbackPath, kc)
 
@@ -327,5 +327,28 @@ func TestTokenStorePrefersKeychainAndClearsFallback(t *testing.T) {
 	token, gotSource, err = ts.GetHFTokenWithSource()
 	if err != nil || token != "" || gotSource != "" {
 		t.Fatalf("after delete got (%q, %q, %v), want empty", token, gotSource, err)
+	}
+}
+
+func TestTokenStoreDeletePropagatesKeychainError(t *testing.T) {
+	dir := t.TempDir()
+	fallbackPath := filepath.Join(dir, "hf_token.json")
+	if err := os.WriteFile(fallbackPath, []byte(`{"hf_token":"stale"}`), 0o600); err != nil {
+		t.Fatalf("seed fallback file: %v", err)
+	}
+
+	delBoom := errors.New("keychain delete denied")
+	kc := &fakeKeychain{
+		data:   map[string]string{defaultKeychainService + ":" + defaultKeychainAccount: "hf_old"},
+		delErr: delBoom,
+	}
+	ts := NewTokenStoreWithBackend(fallbackPath, kc)
+
+	err := ts.DeleteHFToken()
+	if !errors.Is(err, delBoom) {
+		t.Fatalf("DeleteHFToken err = %v, want wrapping %v", err, delBoom)
+	}
+	if _, statErr := os.Stat(fallbackPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected fallback file still removed even when keychain delete fails, err=%v", statErr)
 	}
 }
