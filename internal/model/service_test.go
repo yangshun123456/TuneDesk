@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"mlx-workbench/internal/config"
 	"mlx-workbench/internal/db"
 	"mlx-workbench/internal/env"
+	"mlx-workbench/internal/errorsx"
 	"mlx-workbench/internal/sysmon"
 	"mlx-workbench/internal/task"
 )
@@ -383,5 +385,245 @@ func TestStartConvert_HeavyLockArgsAndRegister(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].Source != SourceConverted || list[0].RepoID != "converted/qwen2-4bit" || list[0].QuantBits != 4 {
 		t.Fatalf("expected converted model registered, got %+v", list)
+	}
+}
+
+func TestScanAndList_FiltersStaleHFCacheWithoutDeletingSQLiteRow(t *testing.T) {
+	svc, _, _, database, _, cacheDir := newTestFixture(t)
+
+	// 准备一个会消失的 hf_cache 模型和一个常驻的 manual 模型
+	hfRepoDir := filepath.Join(cacheDir, "models--mlx-community--Ephemeral-4bit")
+	hfSnapDir := filepath.Join(hfRepoDir, "snapshots", "rev-1")
+	makeFakeValidModelDir(t, hfSnapDir, "qwen2", 4, true)
+
+	manualDir := filepath.Join(t.TempDir(), "persistent-manual")
+	makeFakeValidModelDir(t, manualDir, "llama", 0, true)
+	if _, err := svc.ImportLocal(manualDir, "custom/persistent"); err != nil {
+		t.Fatalf("ImportLocal: %v", err)
+	}
+
+	firstList, err := svc.ScanAndList(context.Background())
+	if err != nil {
+		t.Fatalf("first ScanAndList: %v", err)
+	}
+	if len(firstList) != 2 {
+		t.Fatalf("expected 2 models initially, got %d: %+v", len(firstList), firstList)
+	}
+
+	var hfID string
+	for _, m := range firstList {
+		if m.Source == SourceHFCache {
+			hfID = m.ID
+		}
+	}
+	if hfID == "" {
+		t.Fatal("expected hf_cache model ID")
+	}
+	// 关联一条 adapter，验证外键不会被 ON DELETE SET NULL 清空
+	if _, err := database.SQL().Exec(
+		`INSERT INTO adapters (id, name, base_model_id, adapter_path, created_at) VALUES (?, ?, ?, ?, ?)`,
+		"ad-stale-check", "adapter-1", hfID, filepath.Join(t.TempDir(), "ad1"), time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert adapter: %v", err)
+	}
+
+	// 模拟外接盘拔出 / 缓存目录被移除
+	if err := os.RemoveAll(hfRepoDir); err != nil {
+		t.Fatalf("remove hfRepoDir: %v", err)
+	}
+
+	secondList, err := svc.ScanAndList(context.Background())
+	if err != nil {
+		t.Fatalf("second ScanAndList: %v", err)
+	}
+	if len(secondList) != 1 || secondList[0].Source != SourceManual {
+		t.Fatalf("expected stale hf_cache model filtered out while keeping manual row, got %+v", secondList)
+	}
+
+	// SQLite 中的 hf_cache 记录与 adapter 外键必须保持完整
+	var modelCount int
+	if err := database.SQL().QueryRow(`SELECT COUNT(*) FROM models WHERE id = ?`, hfID).Scan(&modelCount); err != nil {
+		t.Fatalf("query stale model row: %v", err)
+	}
+	if modelCount != 1 {
+		t.Fatalf("expected stale hf_cache row to remain in SQLite, count=%d", modelCount)
+	}
+	var linkedModelID string
+	if err := database.SQL().QueryRow(`SELECT base_model_id FROM adapters WHERE id = ?`, "ad-stale-check").Scan(&linkedModelID); err != nil {
+		t.Fatalf("query adapter base_model_id: %v", err)
+	}
+	if linkedModelID != hfID {
+		t.Fatalf("expected adapter base_model_id to stay %q, got %q", hfID, linkedModelID)
+	}
+}
+
+func TestDelete_HFCacheSingleVsMultiSnapshot(t *testing.T) {
+	svc, _, _, _, _, cacheDir := newTestFixture(t)
+
+	// 1) 单快照 HF 缓存模型：deleteFiles=true 应删除整个 models--* 目录（回收 blobs/）
+	singleRepoDir := filepath.Join(cacheDir, "models--org--single-snap")
+	singleBlobsDir := filepath.Join(singleRepoDir, "blobs")
+	singleSnapDir := filepath.Join(singleRepoDir, "snapshots", "rev-1")
+	makeFakeValidModelDir(t, singleSnapDir, "qwen2", 4, true)
+	mustMkdirAll(t, singleBlobsDir)
+	mustWriteFile(t, filepath.Join(singleBlobsDir, "blob-1"), make([]byte, 512))
+
+	list1, err := svc.ScanAndList(context.Background())
+	if err != nil || len(list1) != 1 {
+		t.Fatalf("expected 1 single-snap model, got list=%+v err=%v", list1, err)
+	}
+	if _, err := svc.Delete(list1[0].ID, true); err != nil {
+		t.Fatalf("Delete single-snap hf_cache: %v", err)
+	}
+	if _, err := os.Stat(singleRepoDir); !os.IsNotExist(err) {
+		t.Fatalf("expected entire models--* dir removed for single snapshot, err=%v", err)
+	}
+
+	// 2) 多快照 HF 缓存模型：deleteFiles=true 仅删除当前快照，保留 models--* 与 blobs/
+	multiRepoDir := filepath.Join(cacheDir, "models--org--multi-snap")
+	multiBlobsDir := filepath.Join(multiRepoDir, "blobs")
+	multiSnap1 := filepath.Join(multiRepoDir, "snapshots", "rev-1")
+	multiSnap2 := filepath.Join(multiRepoDir, "snapshots", "rev-2")
+	makeFakeValidModelDir(t, multiSnap1, "qwen2", 4, true)
+	makeFakeValidModelDir(t, multiSnap2, "qwen2", 4, true)
+	mustMkdirAll(t, multiBlobsDir)
+	mustWriteFile(t, filepath.Join(multiBlobsDir, "blob-shared"), make([]byte, 512))
+	mustMkdirAll(t, filepath.Join(multiRepoDir, "refs"))
+	mustWriteFile(t, filepath.Join(multiRepoDir, "refs", "main"), []byte("rev-1\n"))
+
+	list2, err := svc.ScanAndList(context.Background())
+	if err != nil || len(list2) != 1 {
+		t.Fatalf("expected 1 multi-snap model, got list=%+v err=%v", list2, err)
+	}
+	if list2[0].LocalPath != multiSnap1 {
+		t.Fatalf("expected refs/main snapshot %q, got %q", multiSnap1, list2[0].LocalPath)
+	}
+	if _, err := svc.Delete(list2[0].ID, true); err != nil {
+		t.Fatalf("Delete multi-snap hf_cache: %v", err)
+	}
+	if _, err := os.Stat(multiSnap1); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted snapshot %q removed, err=%v", multiSnap1, err)
+	}
+	if _, err := os.Stat(multiSnap2); err != nil {
+		t.Fatalf("expected sibling snapshot %q preserved, err=%v", multiSnap2, err)
+	}
+	if _, err := os.Stat(multiBlobsDir); err != nil {
+		t.Fatalf("expected blobs dir %q preserved for sibling snapshot, err=%v", multiBlobsDir, err)
+	}
+}
+
+func TestStartDownload_InsufficientDiskCodeAndResumeSubtractsExistingBlobs(t *testing.T) {
+	svc, paths, _, _, _, cacheDir := newTestFixture(t)
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatalf("chmod python: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(paths.ScriptsDir, "hf_helper.py"), []byte("# stub\n"))
+
+	repoID := "mlx-community/Resume-Test-4bit"
+	// 总大小 10000 字节，可用空间 4000 字节：无已有 blobs 时应报 insufficient_disk
+	svc.readSysmonFn = func(diskPath string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{FreeDiskBytes: 4000}, nil
+	}
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		if len(spec.Args) >= 2 && spec.Args[1] == "info" {
+			onLine("stdout", `{"event":"done","total_bytes":10000}`)
+			return nil
+		}
+		return nil
+	}
+
+	_, err := svc.StartDownload(context.Background(), repoID)
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "insufficient_disk" {
+		t.Fatalf("expected insufficient_disk AppError, got %T: %v", err, err)
+	}
+
+	// 写入 7500 字节已下载 blob（含 .incomplete），剩余仅需 2500 <= 4000，应允许续传
+	blobsDir := filepath.Join(cacheDir, "models--mlx-community--Resume-Test-4bit", "blobs")
+	mustMkdirAll(t, blobsDir)
+	mustWriteFile(t, filepath.Join(blobsDir, "sha-partial.incomplete"), make([]byte, 7500))
+
+	if got := estimateRemainingDownloadBytes(cacheDir, repoID, 10000); got != 2500 {
+		t.Fatalf("estimateRemainingDownloadBytes = %d, want 2500", got)
+	}
+	if got := estimateRemainingDownloadBytes(cacheDir, repoID, 5000); got != 0 {
+		t.Fatalf("estimateRemainingDownloadBytes clamp = %d, want 0", got)
+	}
+
+	done := make(chan struct{})
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		if len(spec.Args) >= 2 && spec.Args[1] == "info" {
+			onLine("stdout", `{"event":"done","total_bytes":10000}`)
+			return nil
+		}
+		close(done)
+		return nil
+	}
+	taskID, err := svc.StartDownload(context.Background(), repoID)
+	if err != nil {
+		t.Fatalf("expected resumed StartDownload to pass disk check after subtracting blobs, got: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for resumed download runner")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.dlMu.Lock()
+		_, running := svc.dlCancels[taskID]
+		svc.dlMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStartConvert_ConflictAndInvalidQBits(t *testing.T) {
+	svc, paths, _, _, tasks, _ := newTestFixture(t)
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatalf("chmod python: %v", err)
+	}
+
+	srcDir := filepath.Join(t.TempDir(), "hf-src")
+	dstDir := filepath.Join(t.TempDir(), "mlx-dst")
+	makeFakeValidModelDir(t, srcDir, "qwen2", 0, true)
+
+	// 1) 非法 QBits 应在占锁前拒绝
+	if _, err := svc.StartConvert(context.Background(), ConvertRequest{
+		SourcePath: srcDir,
+		OutputDir:  dstDir,
+		Quantize:   true,
+		QBits:      7,
+	}); err == nil {
+		t.Fatal("expected StartConvert to reject invalid QBits=7")
+	}
+	if tasks.Active() != nil {
+		t.Fatal("heavy lock must not be acquired on invalid QBits")
+	}
+
+	// 2) 已有重任务运行时应返回 *task.ConflictError
+	activeID, err := tasks.AcquireHeavy(task.KindTrain, "active train", func() {})
+	if err != nil {
+		t.Fatalf("AcquireHeavy: %v", err)
+	}
+	defer tasks.ReleaseHeavy(activeID)
+
+	_, err = svc.StartConvert(context.Background(), ConvertRequest{
+		SourcePath: srcDir,
+		OutputDir:  dstDir,
+		Quantize:   true,
+		QBits:      4,
+	})
+	var conflictErr *task.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected *task.ConflictError when heavy lock is busy, got %T: %v", err, err)
 	}
 }

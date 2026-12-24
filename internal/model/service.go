@@ -229,13 +229,16 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 		}
 	}
 	if infoBytes > 0 {
-		diskTarget := existingAncestor(cacheDir)
-		snap, statErr := sysmonFn(diskTarget)
-		if statErr == nil && snap.FreeDiskBytes < uint64(infoBytes) {
-			needGB := float64(infoBytes) / gibBytes
-			freeGB := float64(snap.FreeDiskBytes) / gibBytes
-			msg := fmt.Sprintf("磁盘空间不足：下载「%s」预计需要 %.2f GB，当前磁盘可用空间仅 %.2f GB，请清理磁盘或更换缓存目录后重试。", trimmedRepo, needGB, freeGB)
-			return "", errorsx.New("insufficient_disk", msg, fmt.Sprintf("need=%d free=%d path=%s", infoBytes, snap.FreeDiskBytes, diskTarget))
+		neededBytes := estimateRemainingDownloadBytes(cacheDir, trimmedRepo, infoBytes)
+		if neededBytes > 0 {
+			diskTarget := existingAncestor(cacheDir)
+			snap, statErr := sysmonFn(diskTarget)
+			if statErr == nil && snap.FreeDiskBytes < uint64(neededBytes) {
+				needGB := float64(neededBytes) / gibBytes
+				freeGB := float64(snap.FreeDiskBytes) / gibBytes
+				msg := fmt.Sprintf("磁盘空间不足：下载「%s」预计还需 %.2f GB，当前磁盘可用空间仅 %.2f GB，请清理磁盘或更换缓存目录后重试。", trimmedRepo, needGB, freeGB)
+				return "", errorsx.New("insufficient_disk", msg, fmt.Sprintf("need=%d total=%d free=%d path=%s", neededBytes, infoBytes, snap.FreeDiskBytes, diskTarget))
+			}
 		}
 	}
 
@@ -391,9 +394,11 @@ func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
 		byCanon[canonicalPath(rec.LocalPath)] = rec
 	}
 
+	scannedCanons := make(map[string]struct{}, len(scanned))
 	now := time.Now().Unix()
 	for _, rec := range scanned {
 		canon := canonicalPath(rec.LocalPath)
+		scannedCanons[canon] = struct{}{}
 		if prev, exists := byCanon[canon]; exists {
 			repoID := rec.RepoID
 			if repoID == "" {
@@ -430,7 +435,22 @@ func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
 		byCanon[canon] = ModelRecord{ID: id, LocalPath: rec.LocalPath, Source: SourceHFCache}
 	}
 
-	return s.listDBModels(ctx)
+	allRows, err := s.listDBModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 不从 SQLite 删除缺失的 hf_cache 行，避免外接盘暂时拔出触发 ON DELETE SET NULL 清空 adapters.base_model_id；
+	// 仅在返回列表中过滤本次扫描未命中的 hf_cache 记录，保留 manual/converted/fused 记录。
+	result := make([]ModelRecord, 0, len(allRows))
+	for _, row := range allRows {
+		if row.Source == SourceHFCache {
+			if _, ok := scannedCanons[canonicalPath(row.LocalPath)]; !ok {
+				continue
+			}
+		}
+		result = append(result, row)
+	}
+	return result, nil
 }
 
 // ImportLocal 校验本地模型目录（config.json + tokenizer + *.safetensors）并写入 SQLite 模型库。
@@ -853,6 +873,39 @@ func (s *Service) logLine(taskID, stream, line string) {
 	if s.tasks != nil {
 		s.tasks.AppendLog(taskID, stream, line)
 	}
+}
+
+func estimateRemainingDownloadBytes(cacheDir, repoID string, totalBytes int64) int64 {
+	if totalBytes <= 0 {
+		return 0
+	}
+	remaining := totalBytes - existingBlobBytes(cacheDir, repoID)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func existingBlobBytes(cacheDir, repoID string) int64 {
+	trimmedRepo := strings.TrimSpace(repoID)
+	if trimmedRepo == "" || strings.TrimSpace(cacheDir) == "" {
+		return 0
+	}
+	repoFolder := "models--" + strings.ReplaceAll(trimmedRepo, "/", "--")
+	blobsDir := filepath.Join(cacheDir, repoFolder, "blobs")
+	entries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, entry := range entries {
+		info, err := os.Stat(filepath.Join(blobsDir, entry.Name()))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		total += info.Size()
+	}
+	return total
 }
 
 func removeTargetForModel(localPath, source string) string {

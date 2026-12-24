@@ -147,6 +147,27 @@ func TestScanHFCacheDirs_SymlinksIncompleteAndMetadata(t *testing.T) {
 	}
 }
 
+func TestScanHFCacheDirs_MultiRootDeduplication(t *testing.T) {
+	rootReal := t.TempDir()
+	snapDir := filepath.Join(rootReal, "models--mlx-community--Qwen2.5-0.5B-Instruct-4bit", "snapshots", "rev-1")
+	mustMkdirAll(t, snapDir)
+	mustWriteFile(t, filepath.Join(snapDir, "config.json"), []byte(`{"model_type":"qwen2","quantization":{"bits":4}}`))
+	mustWriteFile(t, filepath.Join(snapDir, "model.safetensors"), make([]byte, 1024))
+
+	// 第二个缓存根目录通过符号链接指向同一个物理目录
+	aliasParent := t.TempDir()
+	rootAlias := filepath.Join(aliasParent, "cache-alias")
+	mustSymlink(t, rootReal, rootAlias)
+
+	records := ScanHFCacheDirs([]string{rootReal, rootAlias, rootReal})
+	if len(records) != 1 {
+		t.Fatalf("expected 1 deduplicated record across overlapping/symlinked cache roots, got %d: %+v", len(records), records)
+	}
+	if records[0].RepoID != "mlx-community/Qwen2.5-0.5B-Instruct-4bit" {
+		t.Fatalf("unexpected RepoID: %+v", records[0])
+	}
+}
+
 func mustMkdirAll(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
