@@ -1,0 +1,70 @@
+:root {
+  /* 色彩 Token — macOS 原生雾白 */
+  --bg-sidebar: #f0f2f6;
+  --bg-canvas: #ffffff;
+  --bg-topbar: #fbfcfd;
+  --bg-surface: #f6f8fb;
+  --border-default: #e1e5ec;
+  --text-primary: #1c232d;
+  --text-secondary: #626d7d;
+  --accent: #0a66d6;
+  --accent-soft: #e2ecfb;
+  --accent-text: #0a58b8;
+  --status-ok: #137a47;
+  --status-ok-bg: #e6f5ed;
+  --status-warn: #b45309;
+  --status-warn-bg: #fef3c7;
+  --status-err: #c0262d;
+  --status-err-bg: #feecec;
+
+  /* 布局与圆角 */
+  --sidebar-width: 216px;
+  --radius-panel: 8px;
+  --radius-control: 6px;
+
+  /* 字体栈 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+/*
+ * 深色模式扩展预留位
+[data-theme="dark"] {
+  --bg-sidebar: #161a20;
+  --bg-canvas: #1d222a;
+  --bg-topbar: #1a1f27;
+  --bg-surface: #242b35;
+  --border-default: #313a46;
+  --text-primary: #e8edf4;
+  --text-secondary: #9aa6b8;
+}
+*/
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
