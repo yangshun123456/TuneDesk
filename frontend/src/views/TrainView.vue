@@ -94,17 +94,16 @@ const latestValPoint = computed(() => {
 
 const lastTrainTaskId = ref('')
 const runTaskIdMap = ref<Record<string, string>>({})
+const isStartingTrain = ref(false)
+let pendingTrainTaskId = ''
 
 watch(
   () => tasksStore.activeTask,
   (active) => {
     if (active?.kind === 'train') {
       lastTrainTaskId.value = active.id
-      if (trainStore.activeRunId) {
-        runTaskIdMap.value = {
-          ...runTaskIdMap.value,
-          [trainStore.activeRunId]: active.id,
-        }
+      if (isStartingTrain.value) {
+        pendingTrainTaskId = active.id
       }
     }
   },
@@ -118,10 +117,12 @@ const displayLogs = computed(() => {
       return tasksStore.logsByTask[mappedTaskId] ?? []
     }
     if (
+      !isStartingTrain.value &&
       tasksStore.activeTask?.kind === 'train' &&
-      selectedRunId.value === trainStore.activeRunId
+      selectedRunId.value === trainStore.activeRunId &&
+      lastTrainTaskId.value
     ) {
-      return tasksStore.logsByTask[tasksStore.activeTask.id] ?? []
+      return tasksStore.logsByTask[lastTrainTaskId.value] ?? []
     }
     return []
   }
@@ -248,23 +249,35 @@ async function handleStartTrain(): Promise<void> {
     ...form.value,
     name: form.value.name.trim() || `训练-${new Date().toLocaleTimeString('zh-CN', { hour12: false }).replace(/:/g, '')}`,
   }
-  const runId = await trainStore.startTrain(payload)
-  if (runId) {
-    selectedRunId.value = runId
-    if (tasksStore.activeTask?.kind === 'train') {
-      lastTrainTaskId.value = tasksStore.activeTask.id
-      runTaskIdMap.value = {
-        ...runTaskIdMap.value,
-        [runId]: tasksStore.activeTask.id,
+  isStartingTrain.value = true
+  pendingTrainTaskId = ''
+  try {
+    const runId = await trainStore.startTrain(payload)
+    if (runId) {
+      selectedRunId.value = runId
+      const tid =
+        pendingTrainTaskId ||
+        (tasksStore.activeTask?.kind === 'train' ? tasksStore.activeTask.id : '')
+      if (tid) {
+        lastTrainTaskId.value = tid
+        if (!runTaskIdMap.value[runId]) {
+          runTaskIdMap.value = {
+            ...runTaskIdMap.value,
+            [runId]: tid,
+          }
+        }
       }
+      workbench.notify('微调训练已启动', 'ok')
+      return
     }
-    workbench.notify('微调训练已启动', 'ok')
-    return
-  }
-  const conflict = parseTaskConflict(trainStore.error)
-  if (conflict) {
-    trainStore.clearError()
-    workbench.resolveConflict(conflict, () => handleStartTrain())
+    const conflict = parseTaskConflict(trainStore.error)
+    if (conflict) {
+      trainStore.clearError()
+      workbench.resolveConflict(conflict, () => handleStartTrain())
+    }
+  } finally {
+    isStartingTrain.value = false
+    pendingTrainTaskId = ''
   }
 }
 
