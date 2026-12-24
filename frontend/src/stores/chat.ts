@@ -47,6 +47,8 @@ export const useChatStore = defineStore('chat', () => {
 
   let unsubs: Array<() => void> = []
   let initialized = false
+  let streamToken = 0
+  let activeStreamToken = 0
 
   const currentSession = computed<ChatSession | null>(
     () => sessions.value.find((s) => s.id === currentSessionId.value) ?? null,
@@ -60,7 +62,10 @@ export const useChatStore = defineStore('chat', () => {
     error.value = new FrontendError(parseAppError(err))
   }
 
-  function resetStreaming(): void {
+  function resetStreaming(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== activeStreamToken) {
+      return
+    }
     streaming.value = false
     streamingSessionId.value = ''
     streamingReasoning.value = ''
@@ -233,6 +238,8 @@ export const useChatStore = defineStore('chat', () => {
 
   async function sendMessage(req: ChatRequest): Promise<ChatMessage | null> {
     clearError()
+    const myToken = ++streamToken
+    activeStreamToken = myToken
     currentSessionId.value = req.session_id
     streaming.value = true
     streamingSessionId.value = req.session_id
@@ -240,7 +247,7 @@ export const useChatStore = defineStore('chat', () => {
     streamingContent.value = ''
 
     const optimisticUser: ChatMessage = {
-      id: `local-user-${Date.now()}`,
+      id: `local-user-${Date.now()}-${myToken}`,
       session_id: req.session_id,
       role: 'user',
       content: req.prompt,
@@ -254,17 +261,19 @@ export const useChatStore = defineStore('chat', () => {
 
     try {
       const doneMsg = await wailsApi.chat.sendStream(req)
-      if (streamingSessionId.value === req.session_id) {
-        resetStreaming()
+      if (activeStreamToken !== myToken) {
+        return null
       }
+      resetStreaming(myToken)
       await loadMessages(req.session_id)
       await loadSessions()
       return doneMsg
     } catch (err) {
-      const parsed = parseAppError(err)
-      if (streamingSessionId.value === req.session_id) {
-        resetStreaming()
+      if (activeStreamToken !== myToken) {
+        return null
       }
+      const parsed = parseAppError(err)
+      resetStreaming(myToken)
       if (parsed.code !== 'canceled') {
         error.value = new FrontendError(parsed)
       }
@@ -308,12 +317,14 @@ export const useChatStore = defineStore('chat', () => {
           }
         }),
         onEvent<ChatErrorPayload>(EVENTS.CHAT_ERROR, (errEv) => {
+          // 取消事件由对应 sendMessage 的单调 token 路径统一复位，防止旧流误清同会话新流状态。
+          if (errEv.code === 'canceled') {
+            return
+          }
           if (errEv.session_id === streamingSessionId.value) {
             resetStreaming()
           }
-          if (errEv.code !== 'canceled') {
-            error.value = new FrontendError(errEv)
-          }
+          error.value = new FrontendError(errEv)
         }),
       )
     }

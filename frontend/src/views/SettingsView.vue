@@ -1,0 +1,671 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from 'vue'
+import {
+  Download,
+  FileArchive,
+  FolderPlus,
+  KeyRound,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import ErrorCard from '@/components/ErrorCard.vue'
+import LogPanel from '@/components/LogPanel.vue'
+import { formatMemoryTier, formatTokenSource, formatUVSource } from '@/lib/format'
+import {
+  EVENTS,
+  onEvent,
+  wailsApi,
+  type LogLine,
+  type Settings,
+  type TaskLogEventPayload,
+} from '@/lib/wails'
+import { useWorkbench } from '@/lib/workbench'
+import { useAppStore } from '@/stores/app'
+import { useEnvStore } from '@/stores/env'
+
+const appStore = useAppStore()
+const envStore = useEnvStore()
+const workbench = useWorkbench()
+
+const form = ref<Settings>({
+  hf_endpoint: 'https://hf-mirror.com',
+  pypi_mirror: '',
+  python_install_mirror: '',
+  artifacts_root: '',
+  hf_cache_dirs: [],
+  custom_llama_cpp_dir: '',
+  custom_uv_path: '',
+  default_port: 8080,
+  onboarding_done: true,
+})
+const saving = ref(false)
+const newToken = ref('')
+const savingToken = ref(false)
+const deleteTokenOpen = ref(false)
+const installLogs = ref<LogLine[]>([])
+
+let unsubEnvLog: (() => void) | null = null
+
+function syncFromStore(): void {
+  const cfg = appStore.settings
+  if (!cfg) return
+  form.value = {
+    hf_endpoint: cfg.hf_endpoint || 'https://hf-mirror.com',
+    pypi_mirror: cfg.pypi_mirror || '',
+    python_install_mirror: cfg.python_install_mirror || '',
+    artifacts_root: cfg.artifacts_root || '',
+    hf_cache_dirs: Array.isArray(cfg.hf_cache_dirs) ? [...cfg.hf_cache_dirs] : [],
+    custom_llama_cpp_dir: cfg.custom_llama_cpp_dir || '',
+    custom_uv_path: cfg.custom_uv_path || '',
+    default_port: cfg.default_port || 8080,
+    onboarding_done: cfg.onboarding_done,
+  }
+}
+
+onMounted(async () => {
+  unsubEnvLog = onEvent<TaskLogEventPayload>(EVENTS.TASK_LOG, (ev) => {
+    if (ev.kind === 'env_install' && ev.payload) {
+      installLogs.value = [...installLogs.value.slice(-1999), ev.payload]
+    }
+  })
+
+  await Promise.all([appStore.loadSettings(), appStore.refreshTokenStatus(), envStore.detect()])
+  syncFromStore()
+})
+
+onUnmounted(() => {
+  if (unsubEnvLog) {
+    unsubEnvLog()
+    unsubEnvLog = null
+  }
+})
+
+async function handleSaveSettings(): Promise<void> {
+  saving.value = true
+  try {
+    const ok = await appStore.saveSettings({
+      ...form.value,
+      hf_endpoint: form.value.hf_endpoint.trim() || 'https://hf-mirror.com',
+      pypi_mirror: form.value.pypi_mirror.trim(),
+      python_install_mirror: form.value.python_install_mirror.trim(),
+      artifacts_root: form.value.artifacts_root.trim(),
+      hf_cache_dirs: form.value.hf_cache_dirs.map((d) => d.trim()).filter(Boolean),
+      custom_llama_cpp_dir: form.value.custom_llama_cpp_dir.trim(),
+      custom_uv_path: form.value.custom_uv_path.trim(),
+      default_port: Number(form.value.default_port) || 8080,
+    })
+    if (ok) {
+      syncFromStore()
+      await envStore.detect()
+      workbench.notify('设置已保存并生效', 'ok')
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+async function handleInstallMLX(upgrade: boolean): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installMLX(form.value.pypi_mirror.trim(), upgrade)
+  if (ok) {
+    workbench.notify(upgrade ? 'mlx-lm 升级完成' : 'mlx-venv 安装/修复完成', 'ok')
+  }
+}
+
+async function handleInstallGGUF(): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installGGUF(
+    form.value.pypi_mirror.trim(),
+    envStore.status?.convert_script_path || '',
+  )
+  if (ok) workbench.notify('gguf-venv 安装/修复完成', 'ok')
+}
+
+async function handleSaveToken(): Promise<void> {
+  if (!newToken.value.trim()) {
+    workbench.notify('请先输入 Hugging Face Token', 'warn')
+    return
+  }
+  savingToken.value = true
+  try {
+    const ok = await appStore.setHFToken(newToken.value.trim())
+    if (ok) {
+      newToken.value = ''
+      workbench.notify('HF Token 已安全保存', 'ok')
+    }
+  } finally {
+    savingToken.value = false
+  }
+}
+
+async function confirmDeleteToken(): Promise<void> {
+  const ok = await appStore.deleteHFToken()
+  if (ok) {
+    deleteTokenOpen.value = false
+    workbench.notify('已清除保存的 HF Token', 'ok')
+  }
+}
+
+async function pickLlamaDir(): Promise<void> {
+  try {
+    const dir = await wailsApi.dialog.selectDirectory('选择 llama.cpp 目录')
+    if (dir) form.value.custom_llama_cpp_dir = dir
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '选择目录失败', 'err')
+  }
+}
+
+async function pickUvPath(): Promise<void> {
+  try {
+    const file = await wailsApi.dialog.selectFile('选择 uv 可执行文件')
+    if (file) form.value.custom_uv_path = file
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '选择文件失败', 'err')
+  }
+}
+
+async function pickArtifactsRoot(): Promise<void> {
+  try {
+    const dir = await wailsApi.dialog.selectDirectory('选择产物根目录')
+    if (dir) form.value.artifacts_root = dir
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '选择目录失败', 'err')
+  }
+}
+
+async function addHFCacheDir(): Promise<void> {
+  try {
+    const dir = await wailsApi.dialog.selectDirectory('添加额外的 Hugging Face 缓存目录')
+    if (dir && !form.value.hf_cache_dirs.includes(dir)) {
+      form.value.hf_cache_dirs = [...form.value.hf_cache_dirs, dir]
+    }
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '添加缓存目录失败', 'err')
+  }
+}
+
+function removeHFCacheDir(idx: number): void {
+  form.value.hf_cache_dirs = form.value.hf_cache_dirs.filter((_, i) => i !== idx)
+}
+
+async function handleExportDiagnostics(): Promise<void> {
+  try {
+    const dest = await wailsApi.dialog.saveFile(
+      '导出脱敏诊断包',
+      `mlx-workbench-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`,
+      ['*.zip'],
+    )
+    if (!dest) return
+    const ok = await envStore.exportDiagnostics(dest)
+    if (ok) workbench.notify('已导出脱敏诊断包（不含任何密钥与 Token）', 'ok')
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '导出诊断包失败', 'err')
+  }
+}
+</script>
+
+<template>
+  <div class="page-stack">
+    <ErrorCard :error="envStore.error" @dismiss="envStore.clearError()" />
+    <ErrorCard :error="appStore.error" @dismiss="appStore.clearError()" />
+
+    <!-- 硬件概览 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">硬件与系统概览</h3>
+          <p class="section-sub">Apple Silicon 统一内存与磁盘空间状态</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          :disabled="envStore.detecting"
+          @click="envStore.detect()"
+        >
+          <RefreshCw :size="13" :class="{ spin: envStore.detecting }" />
+          <span>重新检测</span>
+        </button>
+      </div>
+      <div class="panel-body">
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <div class="kpi-label">芯片与架构</div>
+            <div class="kpi-value kpi-sm">{{ envStore.status?.chip_name || '—' }}</div>
+            <div class="kpi-sub">
+              {{ envStore.status?.arch || '—' }} ·
+              {{ envStore.archSupported ? '受支持' : '不受支持' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">统一内存</div>
+            <div class="kpi-value">
+              {{ envStore.status ? `${envStore.status.total_mem_gb.toFixed(0)} GB` : '—' }}
+            </div>
+            <div class="kpi-sub">
+              {{ envStore.status ? formatMemoryTier(envStore.status.memory_tier) : '—' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">产物盘剩余空间</div>
+            <div class="kpi-value">
+              {{ envStore.status ? `${envStore.status.free_disk_gb.toFixed(1)} GB` : '—' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">uv 管理器来源</div>
+            <div class="kpi-value kpi-sm">
+              {{ envStore.status ? formatUVSource(envStore.status.uv_source) : '—' }}
+            </div>
+            <div class="path-text">{{ envStore.status?.uv_path || '未检测到' }}</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 双虚拟环境 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">双隔离 Python 运行环境</h3>
+          <p class="section-sub">mlx-venv 用于微调与推理，gguf-venv 专用于 GGUF 转换，互不干扰</p>
+        </div>
+      </div>
+      <div class="panel-body form-stack">
+        <div class="venv-grid">
+          <div class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>mlx-venv（训练与服务）</strong>
+                <div class="field-hint tabular-nums">
+                  <template v-if="envStore.mlxReady">
+                    Python {{ envStore.status?.python_version }} · mlx {{ envStore.status?.mlx_version }} · mlx-lm
+                    {{ envStore.status?.mlx_lm_version }}
+                  </template>
+                  <template v-else>尚未就绪，请点击右侧按钮安装</template>
+                </div>
+              </div>
+              <span class="badge" :class="envStore.mlxReady ? 'badge-ok' : 'badge-warn'">
+                {{ envStore.mlxReady ? '已就绪' : '待安装' }}
+              </span>
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="envStore.installingMLX || !envStore.archSupported"
+                @click="handleInstallMLX(false)"
+              >
+                <Loader2 v-if="envStore.installingMLX" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.mlxReady ? '修复/重检环境' : '安装 mlx-venv' }}</span>
+              </button>
+              <button
+                v-if="envStore.mlxReady"
+                type="button"
+                class="btn btn-sm btn-secondary"
+                :disabled="envStore.installingMLX"
+                @click="handleInstallMLX(true)"
+              >
+                升级 mlx-lm
+              </button>
+            </div>
+          </div>
+
+          <div class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>gguf-venv（模型转换）</strong>
+                <div class="field-hint">
+                  {{ envStore.ggufReady ? '转换依赖已安装完成' : '仅在需要通用 llama.cpp 转换 GGUF 时使用' }}
+                </div>
+              </div>
+              <span class="badge" :class="envStore.ggufReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.ggufReady ? '已就绪' : '未安装' }}
+              </span>
+            </div>
+            <div class="path-text">
+              llama-quantize：{{ envStore.status?.llama_quantize_path || '未检测到' }}
+            </div>
+            <div class="path-text">
+              convert_hf_to_gguf.py：{{ envStore.status?.convert_script_path || '未检测到' }}
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                :disabled="envStore.installingGGUF"
+                @click="handleInstallGGUF"
+              >
+                <Loader2 v-if="envStore.installingGGUF" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.ggufReady ? '修复 gguf-venv' : '安装 gguf-venv' }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <LogPanel
+          v-if="envStore.installingMLX || envStore.installingGGUF || installLogs.length > 0"
+          :logs="installLogs"
+          title="环境安装与升级日志"
+          max-height="210px"
+          show-clear
+          @clear="installLogs = []"
+        />
+      </div>
+    </section>
+
+    <!-- HF Token 安全设置（绝不回显明文） -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="header-with-icon">
+          <KeyRound :size="15" />
+          <div>
+            <h3 class="section-title">Hugging Face 访问令牌（Token）</h3>
+            <p class="section-sub">仅用于访问受限或私有仓库；客户端绝不会读取回显明文 Token</p>
+          </div>
+        </div>
+        <span class="badge" :class="appStore.tokenStatus.configured ? 'badge-ok' : 'badge-neutral'">
+          {{
+            appStore.tokenStatus.configured
+              ? `已配置 · ${formatTokenSource(appStore.tokenStatus.source)}`
+              : '未配置'
+          }}
+        </span>
+      </div>
+      <div class="panel-body">
+        <div class="input-row">
+          <input
+            v-model="newToken"
+            type="password"
+            class="input font-mono"
+            placeholder="输入新的 HF Token（保存后仅显示配置状态与存储来源）"
+          />
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingToken || !newToken.trim()"
+            @click="handleSaveToken"
+          >
+            {{ savingToken ? '保存中…' : '保存 Token' }}
+          </button>
+          <button
+            v-if="appStore.tokenStatus.configured"
+            type="button"
+            class="btn btn-danger"
+            @click="deleteTokenOpen = true"
+          >
+            <Trash2 :size="13" />
+            <span>删除 Token</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 镜像源、路径与存储设置 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">网络镜像、工具路径与存储目录</h3>
+          <p class="section-sub">修改后请点击右侧「保存设置」使配置生效</p>
+        </div>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="handleSaveSettings">
+          <Loader2 v-if="saving" :size="14" class="spin" />
+          <Save v-else :size="14" />
+          <span>{{ saving ? '保存中…' : '保存设置' }}</span>
+        </button>
+      </div>
+      <div class="panel-body form-stack">
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label">Hugging Face 镜像端点</label>
+            <input v-model="form.hf_endpoint" type="text" class="input font-mono" placeholder="https://hf-mirror.com" />
+            <div class="quick-links">
+              <button type="button" class="link-btn" @click="form.hf_endpoint = 'https://hf-mirror.com'">设为国内镜像</button>
+              <button type="button" class="link-btn" @click="form.hf_endpoint = 'https://huggingface.co'">设为官方源</button>
+            </div>
+          </div>
+          <div class="form-field">
+            <label class="field-label">PyPI 依赖镜像（留空使用官方源）</label>
+            <input v-model="form.pypi_mirror" type="text" class="input font-mono" placeholder="https://pypi.tuna.tsinghua.edu.cn/simple" />
+            <div class="quick-links">
+              <button type="button" class="link-btn" @click="form.pypi_mirror = 'https://pypi.tuna.tsinghua.edu.cn/simple'">设为清华镜像</button>
+              <button type="button" class="link-btn" @click="form.pypi_mirror = ''">使用官方源</button>
+            </div>
+          </div>
+          <div class="form-field">
+            <label class="field-label">Python 下载镜像（可选）</label>
+            <input v-model="form.python_install_mirror" type="text" class="input font-mono" placeholder="留空使用 uv 默认源" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">默认本地 API 端口</label>
+            <input v-model.number="form.default_port" type="number" min="1024" max="65535" class="input tabular-nums" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label">自定义 llama.cpp 目录（可选）</label>
+            <div class="input-row">
+              <input v-model="form.custom_llama_cpp_dir" type="text" class="input font-mono" placeholder="留空自动从系统路径检测" />
+              <button type="button" class="btn btn-secondary" @click="pickLlamaDir">浏览</button>
+              <button
+                v-if="form.custom_llama_cpp_dir"
+                type="button"
+                class="btn btn-ghost btn-icon"
+                title="清空"
+                @click="form.custom_llama_cpp_dir = ''"
+              >
+                <X :size="14" />
+              </button>
+            </div>
+          </div>
+          <div class="form-field">
+            <label class="field-label">自定义 uv 可执行文件路径（可选）</label>
+            <div class="input-row">
+              <input v-model="form.custom_uv_path" type="text" class="input font-mono" placeholder="留空优先使用内置或系统 uv" />
+              <button type="button" class="btn btn-secondary" @click="pickUvPath">浏览</button>
+              <button
+                v-if="form.custom_uv_path"
+                type="button"
+                class="btn btn-ghost btn-icon"
+                title="清空"
+                @click="form.custom_uv_path = ''"
+              >
+                <X :size="14" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="storage-divider" />
+
+        <div class="form-field">
+          <label class="field-label">
+            <span>产物根目录（ArtifactsRoot）</span>
+            <span class="badge badge-warn">仅对新项生效</span>
+          </label>
+          <div class="input-row">
+            <input v-model="form.artifacts_root" type="text" class="input font-mono" placeholder="留空使用默认应用数据目录" />
+            <button type="button" class="btn btn-secondary" @click="pickArtifactsRoot">浏览</button>
+          </div>
+          <span class="field-hint">修改后不会搬移已有数据集、训练记录、Adapter 或 GGUF 文件，仅影响后续新生成的产物。</span>
+        </div>
+
+        <div class="form-field">
+          <label class="field-label">
+            <span>Hugging Face 缓存目录列表（HFCacheDirs）</span>
+            <span class="badge badge-warn">仅对新项生效</span>
+          </label>
+          <div class="cache-dir-list">
+            <div v-if="form.hf_cache_dirs.length === 0" class="field-hint">
+              当前未添加自定义缓存目录，将自动扫描默认 HF 缓存路径。
+            </div>
+            <div v-for="(dir, idx) in form.hf_cache_dirs" :key="`${dir}-${idx}`" class="cache-dir-item">
+              <span class="path-text">{{ dir }}</span>
+              <button type="button" class="btn btn-sm btn-ghost danger-icon" @click="removeHFCacheDir(idx)">
+                <Trash2 :size="12" />
+              </button>
+            </div>
+          </div>
+          <div>
+            <button type="button" class="btn btn-sm btn-secondary" @click="addHFCacheDir">
+              <FolderPlus v-if="form.hf_cache_dirs.length === 0" :size="13" />
+              <Plus v-else :size="13" />
+              <span>添加缓存目录</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 诊断包导出 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">故障排查与脱敏诊断包</h3>
+          <p class="section-sub">自动脱敏移除 HF Token、API Key 及敏感参数，仅包含环境版本、数据库摘要与运行日志</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          :disabled="envStore.exportingDiagnostics"
+          @click="handleExportDiagnostics"
+        >
+          <Loader2 v-if="envStore.exportingDiagnostics" :size="14" class="spin" />
+          <FileArchive v-else :size="14" />
+          <span>{{ envStore.exportingDiagnostics ? '正在打包…' : '导出脱敏诊断包 (.zip)' }}</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- 删除 Token 确认弹窗 -->
+    <div v-if="deleteTokenOpen" class="modal-backdrop" @click.self="deleteTokenOpen = false">
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 class="modal-title">删除 HF Token 确认</h3>
+          <button type="button" class="btn btn-ghost btn-icon" @click="deleteTokenOpen = false">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-text">确定从本机安全存储中删除已保存的 Hugging Face Token 吗？</p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="deleteTokenOpen = false">取消</button>
+          <button type="button" class="btn btn-danger-solid" @click="confirmDeleteToken">确认删除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.kpi-sm {
+  font-size: 13.5px;
+}
+
+.venv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.venv-card {
+  padding: 13px 14px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.venv-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.venv-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.header-with-icon {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.storage-divider {
+  height: 1px;
+  background: var(--border-default);
+}
+
+.cache-dir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cache-dir-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.danger-icon:hover:not(:disabled) {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+
+.confirm-text {
+  margin: 0;
+  font-size: 13px;
+}
+
+@media (max-width: 900px) {
+  .venv-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

@@ -1,0 +1,770 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Flame,
+  GitFork,
+  History,
+  LineChart,
+  Loader2,
+  Play,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import ErrorCard from '@/components/ErrorCard.vue'
+import LogPanel from '@/components/LogPanel.vue'
+import LossChart from '@/components/LossChart.vue'
+import {
+  formatLR,
+  formatRunStatus,
+  formatTime,
+  formatTrainMode,
+  runStatusTone,
+} from '@/lib/format'
+import { parseTaskConflict, type RunConfig, type TrainingRunRecord } from '@/lib/wails'
+import { useWorkbench } from '@/lib/workbench'
+import { useDatasetsStore } from '@/stores/datasets'
+import { useModelsStore } from '@/stores/models'
+import { useTasksStore } from '@/stores/tasks'
+import { useTrainStore } from '@/stores/train'
+
+const modelsStore = useModelsStore()
+const datasetsStore = useDatasetsStore()
+const trainStore = useTrainStore()
+const tasksStore = useTasksStore()
+const workbench = useWorkbench()
+
+const activePreset = ref<'conservative' | 'balanced' | 'quality'>('balanced')
+const form = ref<RunConfig>({
+  name: '',
+  base_model_id: '',
+  dataset_id: '',
+  mode: 'qlora',
+  iters: 200,
+  batch_size: 2,
+  learning_rate: 0.0001,
+  max_seq_length: 2048,
+  num_layers: 16,
+  lora_rank: 16,
+  lora_scale: 20,
+  lora_dropout: 0.05,
+  grad_checkpoint: true,
+  mask_prompt: true,
+  steps_per_report: 10,
+  steps_per_eval: 50,
+  save_every: 100,
+  val_batches: 10,
+  seed: 42,
+  parent_run_id: '',
+  parent_checkpoint: '',
+})
+
+const selectedRunId = ref('')
+const deleteTarget = ref<TrainingRunRecord | null>(null)
+const deleteFiles = ref(true)
+const deleting = ref(false)
+const resumeModalRun = ref<TrainingRunRecord | null>(null)
+const resumeCheckpoint = ref('')
+
+let estTimer: number | null = null
+
+const isTraining = computed(() => tasksStore.activeTask?.kind === 'train')
+
+const displayMetrics = computed(() => {
+  const id = selectedRunId.value || trainStore.activeRunId
+  if (!id) return []
+  return trainStore.metricsByRun[id] ?? []
+})
+
+const latestTrainPoint = computed(() => {
+  for (let i = displayMetrics.value.length - 1; i >= 0; i--) {
+    if (displayMetrics.value[i].split !== 'val') return displayMetrics.value[i]
+  }
+  return null
+})
+
+const latestValPoint = computed(() => {
+  for (let i = displayMetrics.value.length - 1; i >= 0; i--) {
+    if (displayMetrics.value[i].split === 'val') return displayMetrics.value[i]
+  }
+  return null
+})
+
+const displayLogs = computed(() => {
+  if (tasksStore.activeTask?.kind === 'train') {
+    return tasksStore.logsByTask[tasksStore.activeTask.id] ?? []
+  }
+  if (selectedRunId.value && tasksStore.logsByTask[selectedRunId.value]) {
+    return tasksStore.logsByTask[selectedRunId.value]
+  }
+  return tasksStore.activeLogs
+})
+
+const resumeCheckpoints = computed(() => {
+  const run = resumeModalRun.value
+  if (!run) return []
+  const adapter = trainStore.adapters.find((a) => a.run_id === run.id)
+  return adapter?.checkpoints ?? []
+})
+
+function modelNameById(id: string): string {
+  return modelsStore.localModels.find((m) => m.id === id)?.repo_id || id || '—'
+}
+
+function datasetNameById(id: string): string {
+  return datasetsStore.datasets.find((d) => d.id === id)?.name || id || '—'
+}
+
+function scheduleEstimate(): void {
+  if (!form.value.base_model_id) return
+  if (estTimer !== null) window.clearTimeout(estTimer)
+  estTimer = window.setTimeout(() => {
+    void trainStore.estimateMemory({ ...form.value })
+  }, 260)
+}
+
+watch(
+  () => [
+    form.value.base_model_id,
+    form.value.mode,
+    form.value.batch_size,
+    form.value.max_seq_length,
+    form.value.num_layers,
+    form.value.lora_rank,
+    form.value.grad_checkpoint,
+  ],
+  scheduleEstimate,
+)
+
+onMounted(async () => {
+  await Promise.all([
+    modelsStore.scanAndList(),
+    datasetsStore.loadDatasets(),
+    trainStore.loadRuns(),
+    trainStore.loadAdapters(),
+  ])
+
+  const intent = workbench.consumeTrainIntent()
+  if (intent?.baseModelId) form.value.base_model_id = intent.baseModelId
+  if (intent?.datasetId) form.value.dataset_id = intent.datasetId
+  if (intent?.parentRunId) {
+    form.value.parent_run_id = intent.parentRunId
+    form.value.parent_checkpoint = intent.parentCheckpoint || ''
+    form.value.name = intent.runName || `续训-${Date.now().toString().slice(-4)}`
+  }
+
+  if (!form.value.base_model_id && modelsStore.localModels.length > 0) {
+    form.value.base_model_id = modelsStore.localModels[0].id
+  }
+  if (!form.value.dataset_id && datasetsStore.datasets.length > 0) {
+    form.value.dataset_id = datasetsStore.datasets[0].id
+  }
+
+  if (trainStore.activeRunId) {
+    selectedRunId.value = trainStore.activeRunId
+    await trainStore.loadMetrics(trainStore.activeRunId)
+  } else if (trainStore.runs.length > 0) {
+    selectedRunId.value = trainStore.runs[0].id
+    await trainStore.loadMetrics(trainStore.runs[0].id)
+  }
+
+  if (form.value.base_model_id) {
+    if (intent?.parentRunId) {
+      await trainStore.estimateMemory({ ...form.value })
+    } else {
+      await applyPreset(activePreset.value)
+    }
+  }
+})
+
+onUnmounted(() => {
+  if (estTimer !== null) {
+    window.clearTimeout(estTimer)
+    estTimer = null
+  }
+})
+
+async function applyPreset(preset: 'conservative' | 'balanced' | 'quality'): Promise<void> {
+  activePreset.value = preset
+  if (!form.value.base_model_id) return
+  const prevName = form.value.name
+  const prevParentRun = form.value.parent_run_id
+  const prevParentCkpt = form.value.parent_checkpoint
+  const cfg = await trainStore.recommendPreset(
+    preset,
+    form.value.base_model_id,
+    form.value.dataset_id,
+  )
+  if (cfg) {
+    form.value = {
+      ...cfg,
+      name: prevName || cfg.name,
+      parent_run_id: prevParentRun,
+      parent_checkpoint: prevParentCkpt,
+    }
+  }
+}
+
+async function handleStartTrain(): Promise<void> {
+  if (!form.value.base_model_id || !form.value.dataset_id) {
+    workbench.notify('请先选择基座模型与训练数据集', 'warn')
+    return
+  }
+  const payload: RunConfig = {
+    ...form.value,
+    name: form.value.name.trim() || `训练-${new Date().toLocaleTimeString('zh-CN', { hour12: false }).replace(/:/g, '')}`,
+  }
+  const runId = await trainStore.startTrain(payload)
+  if (runId) {
+    selectedRunId.value = runId
+    workbench.notify('微调训练已启动', 'ok')
+    return
+  }
+  const conflict = parseTaskConflict(trainStore.error)
+  if (conflict) {
+    trainStore.clearError()
+    workbench.resolveConflict(conflict, () => handleStartTrain())
+  }
+}
+
+async function handleStopTrain(): Promise<void> {
+  const ok = await trainStore.stopTrain()
+  if (ok) {
+    workbench.notify('已发送停止训练信号', 'info')
+  }
+}
+
+async function viewRun(run: TrainingRunRecord): Promise<void> {
+  selectedRunId.value = run.id
+  await trainStore.loadMetrics(run.id)
+}
+
+function openResumeModal(run: TrainingRunRecord): void {
+  resumeModalRun.value = run
+  const adapter = trainStore.adapters.find((a) => a.run_id === run.id)
+  resumeCheckpoint.value = adapter?.best_checkpoint || adapter?.checkpoints?.[0]?.filename || ''
+}
+
+function applyForkedResume(): void {
+  const run = resumeModalRun.value
+  if (!run) return
+  form.value.base_model_id = run.base_model_id
+  form.value.dataset_id = run.dataset_id
+  form.value.mode = run.mode || 'qlora'
+  form.value.parent_run_id = run.id
+  form.value.parent_checkpoint = resumeCheckpoint.value
+  form.value.name = `${run.name}-续训`
+  resumeModalRun.value = null
+  scheduleEstimate()
+  workbench.notify('已填入续训参数，点击「开始训练」将创建新任务', 'info')
+}
+
+function clearResumeSource(): void {
+  form.value.parent_run_id = ''
+  form.value.parent_checkpoint = ''
+}
+
+async function confirmDeleteRun(): Promise<void> {
+  if (!deleteTarget.value) return
+  deleting.value = true
+  try {
+    const ok = await trainStore.deleteRun(deleteTarget.value.id, deleteFiles.value)
+    if (ok) {
+      if (selectedRunId.value === deleteTarget.value.id) {
+        selectedRunId.value = trainStore.runs[0]?.id ?? ''
+      }
+      deleteTarget.value = null
+      workbench.notify('已删除训练记录', 'ok')
+    }
+  } finally {
+    deleting.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="page-stack">
+    <ErrorCard :error="trainStore.error" @dismiss="trainStore.clearError()" />
+
+    <!-- 参数配置与预设 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">微调参数配置</h3>
+          <p class="section-sub">选择模型与数据集后可一键套用显存安全档位，并按需微调超参数</p>
+        </div>
+        <div class="page-toolbar-group">
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-item"
+              :class="{ active: activePreset === 'conservative' }"
+              @click="applyPreset('conservative')"
+            >
+              保守档
+            </button>
+            <button
+              type="button"
+              class="segmented-item"
+              :class="{ active: activePreset === 'balanced' }"
+              @click="applyPreset('balanced')"
+            >
+              均衡档
+            </button>
+            <button
+              type="button"
+              class="segmented-item"
+              :class="{ active: activePreset === 'quality' }"
+              @click="applyPreset('quality')"
+            >
+              高质量档
+            </button>
+          </div>
+          <button
+            v-if="isTraining"
+            type="button"
+            class="btn btn-danger-solid"
+            @click="handleStopTrain"
+          >
+            <Square :size="13" />
+            <span>停止训练</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn btn-primary"
+            :disabled="trainStore.starting || !form.base_model_id || !form.dataset_id"
+            @click="handleStartTrain"
+          >
+            <Loader2 v-if="trainStore.starting" :size="14" class="spin" />
+            <Play v-else :size="14" />
+            <span>{{ trainStore.starting ? '正在启动…' : '开始训练' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="panel-body form-stack">
+        <!-- 分叉续训提示条 -->
+        <div v-if="form.parent_run_id" class="banner banner-info">
+          <GitFork :size="15" class="banner-icon" />
+          <div class="banner-content resume-banner">
+            <span>
+              已启用<strong>从检查点继续训练（创建新任务）</strong>：来源任务 <code>{{ form.parent_run_id }}</code>
+              <template v-if="form.parent_checkpoint"> · 检查点 <code>{{ form.parent_checkpoint }}</code></template>
+            </span>
+            <button type="button" class="btn btn-sm btn-ghost" @click="clearResumeSource">
+              清除续训来源
+            </button>
+          </div>
+        </div>
+
+        <!-- 实时内存估算警告条 -->
+        <div
+          v-if="trainStore.memoryEstimate"
+          class="banner"
+          :class="{
+            'banner-ok': trainStore.memoryEstimate.level === 'ok',
+            'banner-warn': trainStore.memoryEstimate.level === 'warn',
+            'banner-err': trainStore.memoryEstimate.level === 'danger',
+          }"
+        >
+          <CheckCircle2 v-if="trainStore.memoryEstimate.level === 'ok'" :size="15" class="banner-icon" />
+          <AlertTriangle v-else :size="15" class="banner-icon" />
+          <div class="banner-content mem-banner">
+            <span class="tabular-nums">
+              预计峰值内存：<strong>{{ trainStore.memoryEstimate.min_gb.toFixed(1) }} ~ {{ trainStore.memoryEstimate.max_gb.toFixed(1) }} GB</strong>
+              （约占统一内存 {{ Math.round(trainStore.memoryEstimate.usage_ratio * 100) }}%）
+            </span>
+            <span>{{ trainStore.memoryEstimate.advice }}</span>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-field">
+            <label class="field-label">基座模型</label>
+            <select v-model="form.base_model_id" class="select">
+              <option value="" disabled>请选择本地模型</option>
+              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+                {{ m.repo_id }}
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label">训练数据集</label>
+            <select v-model="form.dataset_id" class="select">
+              <option value="" disabled>请选择数据集</option>
+              <option v-for="ds in datasetsStore.datasets" :key="ds.id" :value="ds.id">
+                {{ ds.name }}（{{ ds.train_count }} 条）
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label">任务名称</label>
+            <input v-model="form.name" type="text" class="input" placeholder="留空自动命名" />
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="field-label">微调方法</label>
+            <select v-model="form.mode" class="select">
+              <option value="qlora">QLoRA（省内存推荐）</option>
+              <option value="lora">LoRA</option>
+              <option value="dora">DoRA</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label">迭代步数（iters）</label>
+            <input v-model.number="form.iters" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">批大小（batch_size）</label>
+            <input v-model.number="form.batch_size" type="number" min="1" max="32" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">学习率（learning_rate）</label>
+            <input v-model.number="form.learning_rate" type="number" step="0.00001" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">最大长度（max_seq_length）</label>
+            <input v-model.number="form.max_seq_length" type="number" min="128" step="128" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">微调层数（num_layers）</label>
+            <input v-model.number="form.num_layers" type="number" min="-1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">LoRA Rank</label>
+            <input v-model.number="form.lora_rank" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">LoRA Scale</label>
+            <input v-model.number="form.lora_scale" type="number" step="0.5" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">Dropout</label>
+            <input v-model.number="form.lora_dropout" type="number" min="0" max="0.9" step="0.01" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">报告间隔（steps_per_report）</label>
+            <input v-model.number="form.steps_per_report" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">验证间隔（steps_per_eval）</label>
+            <input v-model.number="form.steps_per_eval" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">保存频率（save_every）</label>
+            <input v-model.number="form.save_every" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">验证批数（val_batches）</label>
+            <input v-model.number="form.val_batches" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div class="form-field">
+            <label class="field-label">随机种子（seed）</label>
+            <input v-model.number="form.seed" type="number" class="input tabular-nums" />
+          </div>
+        </div>
+
+        <div class="toggle-row">
+          <label class="checkbox-label">
+            <input v-model="form.grad_checkpoint" type="checkbox" />
+            <span>启用梯度检查点（grad_checkpoint，显著降低内存峰值）</span>
+          </label>
+          <label class="checkbox-label">
+            <input v-model="form.mask_prompt" type="checkbox" />
+            <span>屏蔽提示词损失（mask_prompt，仅计算助手回复损失）</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- 实时指标与曲线 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="header-with-icon">
+          <LineChart :size="15" />
+          <div>
+            <h3 class="section-title">训练监控与 Loss 曲线</h3>
+            <p class="section-sub">鼠标悬停曲线可查看具体 Step、Loss、学习率与吞吐速度</p>
+          </div>
+        </div>
+        <span v-if="isTraining" class="badge badge-accent">
+          <Flame :size="11" />
+          正在训练中
+        </span>
+      </div>
+      <div class="panel-body form-stack">
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <div class="kpi-label">最新步数</div>
+            <div class="kpi-value">{{ latestTrainPoint?.step ?? 0 }}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">训练 Loss</div>
+            <div class="kpi-value">
+              {{ latestTrainPoint ? latestTrainPoint.loss.toFixed(4) : '—' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">验证 Loss</div>
+            <div class="kpi-value">
+              {{ latestValPoint ? latestValPoint.loss.toFixed(4) : '—' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">当前学习率</div>
+            <div class="kpi-value kpi-sm">
+              {{ latestTrainPoint?.lr ? formatLR(latestTrainPoint.lr) : '—' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">训练速度</div>
+            <div class="kpi-value kpi-sm">
+              {{ latestTrainPoint?.tok_per_sec ? `${latestTrainPoint.tok_per_sec.toFixed(0)} tok/s` : '—' }}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">峰值内存</div>
+            <div class="kpi-value kpi-sm">
+              {{ latestTrainPoint?.peak_mem_gb ? `${latestTrainPoint.peak_mem_gb.toFixed(2)} GB` : '—' }}
+            </div>
+          </div>
+        </div>
+
+        <LossChart :points="displayMetrics" :height="230" />
+
+        <LogPanel
+          :logs="displayLogs"
+          title="训练实时日志"
+          empty-text="启动训练任务后，mlx_lm.lora 输出日志将在此实时滚动。"
+          max-height="220px"
+        />
+      </div>
+    </section>
+
+    <!-- 训练历史记录 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div class="header-with-icon">
+          <History :size="15" />
+          <div>
+            <h3 class="section-title">历史训练任务</h3>
+            <p class="section-sub">支持回看曲线与「从检查点继续训练（创建新任务）」</p>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="trainStore.runs.length === 0" class="empty-state">
+        <div class="empty-state-icon"><Flame :size="18" /></div>
+        <h4 class="empty-state-title">暂无训练记录</h4>
+        <p class="empty-state-desc">配置好基座模型和数据集后，点击右上角「开始训练」。</p>
+      </div>
+
+      <div v-else class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>模式</th>
+              <th>基座 / 数据集</th>
+              <th>状态</th>
+              <th>最佳 Val Loss</th>
+              <th>最终 Train Loss</th>
+              <th>开始时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="run in trainStore.runs"
+              :key="run.id"
+              :class="{ 'row-selected': run.id === selectedRunId }"
+            >
+              <td>
+                <div class="run-name">{{ run.name }}</div>
+                <div v-if="run.parent_run_id" class="field-hint">
+                  分叉自 {{ run.parent_run_id }}
+                </div>
+              </td>
+              <td><span class="badge badge-neutral">{{ formatTrainMode(run.mode) }}</span></td>
+              <td>
+                <div class="field-text">{{ modelNameById(run.base_model_id) }}</div>
+                <div class="field-hint">{{ datasetNameById(run.dataset_id) }}</div>
+              </td>
+              <td>
+                <span class="badge" :class="`badge-${runStatusTone(run.status)}`">
+                  {{ formatRunStatus(run.status) }}
+                </span>
+              </td>
+              <td class="tabular-nums">
+                {{ run.best_val_loss !== undefined ? run.best_val_loss.toFixed(4) : '—' }}
+              </td>
+              <td class="tabular-nums">
+                {{ run.final_train_loss !== undefined ? run.final_train_loss.toFixed(4) : '—' }}
+              </td>
+              <td class="tabular-nums field-hint">{{ formatTime(run.started_at) }}</td>
+              <td>
+                <div class="cell-actions">
+                  <button type="button" class="btn btn-sm btn-secondary" @click="viewRun(run)">
+                    查看曲线
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-soft"
+                    title="从检查点继续训练（创建新任务）"
+                    @click="openResumeModal(run)"
+                  >
+                    <GitFork :size="12" />
+                    <span>继续训练</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost danger-icon"
+                    title="删除记录"
+                    @click="deleteTarget = run; deleteFiles = true"
+                  >
+                    <Trash2 :size="13" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 从检查点继续训练弹窗 -->
+    <div v-if="resumeModalRun" class="modal-backdrop" @click.self="resumeModalRun = null">
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 class="modal-title">从检查点继续训练（创建新任务）</h3>
+          <button type="button" class="btn btn-ghost btn-icon" @click="resumeModalRun = null">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="banner banner-info">
+            <div class="banner-content">
+              本次续训将以 <strong>{{ resumeModalRun.name }}</strong> 的检查点作为初始权重并创建全新训练任务，原任务记录与检查点不会被覆盖。
+            </div>
+          </div>
+          <div class="form-field">
+            <label class="field-label">选择起点检查点</label>
+            <select v-model="resumeCheckpoint" class="select">
+              <option value="">默认使用最终权重（adapters.safetensors）</option>
+              <option
+                v-for="ckpt in resumeCheckpoints"
+                :key="ckpt.filename"
+                :value="ckpt.filename"
+              >
+                {{ ckpt.filename }}（步数 {{ ckpt.step }}）
+              </option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="resumeModalRun = null">取消</button>
+          <button type="button" class="btn btn-primary" @click="applyForkedResume">
+            填入训练表单
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除训练记录确认弹窗 -->
+    <div v-if="deleteTarget" class="modal-backdrop" @click.self="!deleting && (deleteTarget = null)">
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 class="modal-title">删除训练记录</h3>
+          <button type="button" class="btn btn-ghost btn-icon" @click="deleteTarget = null">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-text">确定删除训练任务 <strong>{{ deleteTarget.name }}</strong> 吗？</p>
+          <label class="checkbox-label">
+            <input v-model="deleteFiles" type="checkbox" />
+            <span>同时删除磁盘上的 Adapter 与日志产物目录</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="deleteTarget = null">取消</button>
+          <button type="button" class="btn btn-danger-solid" :disabled="deleting" @click="confirmDeleteRun">
+            确认删除
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mem-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.header-with-icon {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kpi-sm {
+  font-size: 13.5px;
+}
+
+.run-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.field-text {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.row-selected {
+  background: var(--accent-soft) !important;
+}
+
+.danger-icon:hover:not(:disabled) {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+
+.confirm-text {
+  margin: 0;
+  font-size: 13px;
+}
+</style>

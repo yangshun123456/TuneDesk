@@ -1,28 +1,317 @@
 <script setup lang="ts">
-import { Cpu } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
+import { AlertCircle, CheckCircle2, Info, Sparkles, X } from 'lucide-vue-next'
+import ErrorCard from '@/components/ErrorCard.vue'
+import MutexModal from '@/components/MutexModal.vue'
+import OnboardingWizard from '@/components/OnboardingWizard.vue'
+import Sidebar from '@/components/Sidebar.vue'
+import { formatTaskKind } from '@/lib/format'
+import type { ActiveTaskInfo } from '@/lib/wails'
+import {
+  WORKBENCH_KEY,
+  type ExportIntent,
+  type ToastTone,
+  type TrainIntent,
+} from '@/lib/workbench'
+import { useAppStore, type WorkbenchRoute } from '@/stores/app'
+import { useChatStore } from '@/stores/chat'
+import { useDatasetsStore } from '@/stores/datasets'
+import { useEnvStore } from '@/stores/env'
+import { useModelsStore } from '@/stores/models'
+import { useTasksStore } from '@/stores/tasks'
+import { useTrainStore } from '@/stores/train'
+import AdaptersView from '@/views/AdaptersView.vue'
+import ApiChatView from '@/views/ApiChatView.vue'
+import DatasetsView from '@/views/DatasetsView.vue'
+import ExportView from '@/views/ExportView.vue'
+import ModelsView from '@/views/ModelsView.vue'
+import SettingsView from '@/views/SettingsView.vue'
+import TrainView from '@/views/TrainView.vue'
+
+interface ToastItem {
+  id: number
+  message: string
+  tone: ToastTone
+}
+
+const appStore = useAppStore()
+const envStore = useEnvStore()
+const tasksStore = useTasksStore()
+const modelsStore = useModelsStore()
+const datasetsStore = useDatasetsStore()
+const trainStore = useTrainStore()
+const chatStore = useChatStore()
+
+const bootstrapped = ref(false)
+const wizardDismissed = ref(false)
+const manualOnboarding = ref(false)
+
+// 跨页跳转预填意图
+const pendingTrainIntent = ref<TrainIntent | null>(null)
+const pendingExportIntent = ref<ExportIntent | null>(null)
+
+// 全局互斥冲突弹窗
+const conflictOpen = ref(false)
+const conflictTask = ref<ActiveTaskInfo | null>(null)
+const conflictBusy = ref(false)
+let conflictRetry: (() => Promise<void>) | null = null
+
+// 轻提示队列
+const toasts = ref<ToastItem[]>([])
+let toastSeq = 0
+const toastTimers = new Set<number>()
+
+function notify(message: string, tone: ToastTone = 'info'): void {
+  const id = ++toastSeq
+  toasts.value = [...toasts.value.slice(-3), { id, message, tone }]
+  const timer = window.setTimeout(() => {
+    toastTimers.delete(timer)
+    toasts.value = toasts.value.filter((t) => t.id !== id)
+  }, 3000)
+  toastTimers.add(timer)
+}
+
+function dismissToast(id: number): void {
+  toasts.value = toasts.value.filter((t) => t.id !== id)
+}
+
+function resolveConflict(active: ActiveTaskInfo, retry: () => Promise<void>): void {
+  conflictTask.value = active
+  conflictRetry = retry
+  conflictOpen.value = true
+}
+
+function cancelConflict(): void {
+  if (conflictBusy.value) return
+  conflictOpen.value = false
+  conflictTask.value = null
+  conflictRetry = null
+}
+
+async function confirmConflict(): Promise<void> {
+  if (!conflictRetry) {
+    cancelConflict()
+    return
+  }
+  conflictBusy.value = true
+  try {
+    const ok = await tasksStore.stopActive()
+    if (!ok) {
+      notify('未能停止当前任务，请稍后重试', 'err')
+      return
+    }
+    const fn = conflictRetry
+    conflictOpen.value = false
+    conflictTask.value = null
+    conflictRetry = null
+    await fn()
+  } finally {
+    conflictBusy.value = false
+  }
+}
+
+function handleNavigate(route: WorkbenchRoute): void {
+  if (route === 'home') {
+    appStore.setRoute('models')
+  } else if (route === 'server') {
+    appStore.setRoute('chat')
+  } else {
+    appStore.setRoute(route)
+  }
+}
+
+function openTrainWith(intent: TrainIntent): void {
+  pendingTrainIntent.value = intent
+  appStore.setRoute('train')
+}
+
+function openExportWith(intent: ExportIntent): void {
+  pendingExportIntent.value = intent
+  appStore.setRoute('export')
+}
+
+function consumeTrainIntent(): TrainIntent | null {
+  const val = pendingTrainIntent.value
+  pendingTrainIntent.value = null
+  return val
+}
+
+function consumeExportIntent(): ExportIntent | null {
+  const val = pendingExportIntent.value
+  pendingExportIntent.value = null
+  return val
+}
+
+function openOnboarding(): void {
+  wizardDismissed.value = false
+  manualOnboarding.value = true
+}
+
+provide(WORKBENCH_KEY, {
+  notify,
+  resolveConflict,
+  openTrainWith,
+  openExportWith,
+  consumeTrainIntent,
+  consumeExportIntent,
+  openOnboarding,
+})
+
+const showOnboarding = computed(() => {
+  if (manualOnboarding.value) return true
+  if (!bootstrapped.value || !appStore.wailsReady) return false
+  if (wizardDismissed.value) return false
+  const needDone = appStore.settings ? !appStore.settings.onboarding_done : false
+  const archBad = envStore.status ? !envStore.archSupported : false
+  const mlxMissing = envStore.status ? !envStore.mlxReady : false
+  return needDone || archBad || mlxMissing
+})
+
+const pageMeta = computed<{ title: string; subtitle: string }>(() => {
+  switch (appStore.currentRoute) {
+    case 'home':
+    case 'models':
+      return { title: '模型下载与库', subtitle: '本地模型扫描、推荐下载与 HF 转 MLX 量化' }
+    case 'datasets':
+      return { title: '训练数据', subtitle: 'JSONL 逐行校验、切分、Token 分布分析与样本合并' }
+    case 'train':
+      return { title: '微调训练', subtitle: '显存估算预警、超参数预设、实时 Loss 曲线与续训' }
+    case 'adapters':
+      return { title: 'LoRA 管理', subtitle: '检查点维护、基座 vs LoRA 同屏对比与权重融合' }
+    case 'export':
+      return { title: '导出 GGUF', subtitle: '自动链路判定、空间预检与 Ollama Modelfile 生成' }
+    case 'server':
+    case 'chat':
+      return { title: 'API 与聊天', subtitle: '本地 OpenAI 兼容服务、流式对话与样本回流修正' }
+    case 'settings':
+      return { title: '环境设置', subtitle: '硬件检测、双独立 venv、镜像源、Token 与诊断导出' }
+    default:
+      return { title: '模型下载与库', subtitle: 'Apple Silicon 本地大模型微调工作台' }
+  }
+})
+
+function handleOnboardingDone(): void {
+  manualOnboarding.value = false
+  wizardDismissed.value = true
+  notify('环境准备完成，欢迎使用 MLX 工作台', 'ok')
+}
+
+function handleOnboardingSkip(): void {
+  manualOnboarding.value = false
+  wizardDismissed.value = true
+}
+
+onMounted(async () => {
+  appStore.setRoute('models')
+  await appStore.init()
+  await Promise.all([
+    envStore.detect(),
+    tasksStore.init(),
+    modelsStore.init(),
+    datasetsStore.loadDatasets(),
+    trainStore.init(),
+    chatStore.init(),
+  ])
+  bootstrapped.value = true
+})
+
+onUnmounted(() => {
+  appStore.dispose()
+  tasksStore.dispose()
+  modelsStore.dispose()
+  trainStore.dispose()
+  chatStore.dispose()
+  for (const timer of toastTimers) {
+    window.clearTimeout(timer)
+  }
+  toastTimers.clear()
+})
 </script>
 
 <template>
   <div class="app-shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <Cpu :size="18" class="brand-icon" />
-        <span class="brand-name">MLX 工作台</span>
-      </div>
-      <div class="sidebar-note">正在初始化模块框架…</div>
-    </aside>
+    <Sidebar
+      :current-route="appStore.currentRoute"
+      @navigate="handleNavigate"
+      @open-onboarding="openOnboarding"
+    />
+
     <main class="workspace">
-      <header class="topbar">
-        <span class="topbar-title">工作台</span>
-        <span class="topbar-version tabular-nums">v0.1.0</span>
-      </header>
-      <section class="canvas">
-        <div class="placeholder-card">
-          <h1>MLX 工作台</h1>
-          <p>Apple Silicon 本地大模型微调与导出桌面端</p>
+      <header class="topbar drag-region">
+        <div class="topbar-heading">
+          <h1 class="topbar-title">{{ pageMeta.title }}</h1>
+          <span class="topbar-sub">{{ pageMeta.subtitle }}</span>
         </div>
+
+        <div class="topbar-actions no-drag">
+          <span v-if="tasksStore.activeTask" class="badge badge-accent">
+            运行中：{{ formatTaskKind(tasksStore.activeTask.kind) }}
+          </span>
+          <button
+            v-if="appStore.wailsReady && !envStore.mlxReady"
+            type="button"
+            class="btn btn-sm btn-soft"
+            @click="openOnboarding"
+          >
+            <Sparkles :size="12" />
+            <span>启动向导</span>
+          </button>
+          <span class="topbar-version tabular-nums">v{{ appStore.version }}</span>
+        </div>
+      </header>
+
+      <section class="canvas">
+        <div v-if="!appStore.wailsReady" class="banner banner-warn canvas-alert">
+          <AlertCircle :size="15" class="banner-icon" />
+          <div class="banner-content">
+            当前未连接 Wails 桌面后端，仅用于界面预览。请通过桌面客户端启动以调用本地模型与训练功能。
+          </div>
+        </div>
+
+        <ErrorCard
+          v-if="tasksStore.error"
+          :error="tasksStore.error"
+          class="canvas-alert"
+          @dismiss="tasksStore.clearError()"
+        />
+
+        <ModelsView v-if="appStore.currentRoute === 'home' || appStore.currentRoute === 'models'" />
+        <DatasetsView v-else-if="appStore.currentRoute === 'datasets'" />
+        <TrainView v-else-if="appStore.currentRoute === 'train'" />
+        <AdaptersView v-else-if="appStore.currentRoute === 'adapters'" />
+        <ExportView v-else-if="appStore.currentRoute === 'export'" />
+        <ApiChatView
+          v-else-if="appStore.currentRoute === 'chat' || appStore.currentRoute === 'server'"
+        />
+        <SettingsView v-else-if="appStore.currentRoute === 'settings'" />
       </section>
     </main>
+
+    <MutexModal
+      :open="conflictOpen"
+      :active-task="conflictTask"
+      :busy="conflictBusy"
+      @cancel="cancelConflict"
+      @confirm="confirmConflict"
+    />
+
+    <OnboardingWizard
+      :open="showOnboarding"
+      @completed="handleOnboardingDone"
+      @skip="handleOnboardingSkip"
+    />
+
+    <div class="toast-container" aria-live="polite">
+      <div v-for="t in toasts" :key="t.id" class="toast-item" :class="t.tone">
+        <CheckCircle2 v-if="t.tone === 'ok'" :size="14" />
+        <AlertCircle v-else-if="t.tone === 'err' || t.tone === 'warn'" :size="14" />
+        <Info v-else :size="14" />
+        <span>{{ t.message }}</span>
+        <button type="button" class="btn btn-ghost btn-icon toast-close" @click="dismissToast(t.id)">
+          <X :size="12" />
+        </button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -30,45 +319,17 @@ import { Cpu } from 'lucide-vue-next'
 .app-shell {
   display: flex;
   height: 100%;
+  overflow: hidden;
   background: var(--bg-canvas);
-}
-
-.sidebar {
-  width: var(--sidebar-width);
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 44px 14px 14px;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-default);
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  color: var(--text-primary);
-  font-weight: 600;
-  font-size: 15px;
-}
-
-.brand-icon {
-  color: var(--accent);
-}
-
-.sidebar-note {
-  margin-top: 12px;
-  padding: 8px;
-  font-size: 12px;
-  color: var(--text-secondary);
 }
 
 .workspace {
   flex: 1;
   min-width: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .topbar {
@@ -77,14 +338,41 @@ import { Cpu } from 'lucide-vue-next'
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 0 20px;
   background: var(--bg-topbar);
   border-bottom: 1px solid var(--border-default);
+  user-select: none;
+}
+
+.topbar-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
 }
 
 .topbar-title {
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.topbar-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .topbar-version {
@@ -92,32 +380,25 @@ import { Cpu } from 'lucide-vue-next'
   border-radius: var(--radius-control);
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .canvas {
   flex: 1;
-  padding: 24px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px 24px;
   background: var(--bg-canvas);
 }
 
-.placeholder-card {
-  max-width: 520px;
-  padding: 20px 24px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-panel);
+.canvas-alert {
+  margin-bottom: 14px;
 }
 
-.placeholder-card h1 {
-  margin: 0 0 6px;
-  font-size: 18px;
-  color: var(--text-primary);
-}
-
-.placeholder-card p {
-  margin: 0;
-  color: var(--text-secondary);
+.toast-close {
+  width: 20px;
+  height: 20px;
+  margin-left: 2px;
 }
 </style>

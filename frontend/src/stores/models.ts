@@ -206,7 +206,7 @@ export const useModelsStore = defineStore('models', () => {
             }
             void scanAndList()
           }
-          if (ev.type === 'task:stopped' && ev.kind === 'convert_mlx') {
+          if (ev.type === 'task:stopped' && (ev.kind === 'convert_mlx' || ev.kind === 'fuse')) {
             void scanAndList()
           }
         }),
