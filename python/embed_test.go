@@ -3,9 +3,11 @@ package python
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 )
@@ -65,13 +67,55 @@ func TestSyncScripts_WritesSkipsAndOverwrites(t *testing.T) {
 		t.Fatal("expected stale script to be overwritten with embedded content")
 	}
 
-	// 不应遗留临时文件
+	// 不应遗留临时文件，且同步文件集合与内嵌 *.py 完全一致
+	embeddedEntries, err := fs.ReadDir(scriptsFS, ".")
+	if err != nil {
+		t.Fatalf("read embedded scriptsFS failed: %v", err)
+	}
+	var wantNames []string
+	for _, e := range embeddedEntries {
+		if !e.IsDir() {
+			wantNames = append(wantNames, e.Name())
+		}
+	}
+	sort.Strings(wantNames)
+
 	entries, err := os.ReadDir(dest)
 	if err != nil {
 		t.Fatalf("readdir failed: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "runtime_probe.py" {
-		t.Fatalf("unexpected files in destDir: %+v", entries)
+	gotNames := make([]string, 0, len(entries))
+	for _, e := range entries {
+		gotNames = append(gotNames, e.Name())
+	}
+	sort.Strings(gotNames)
+
+	if len(gotNames) != len(wantNames) {
+		t.Fatalf("unexpected files in destDir: got=%v want=%v", gotNames, wantNames)
+	}
+	for i := range wantNames {
+		if gotNames[i] != wantNames[i] {
+			t.Fatalf("unexpected file in destDir: got=%v want=%v", gotNames, wantNames)
+		}
+		wantData, err := scriptsFS.ReadFile(wantNames[i])
+		if err != nil {
+			t.Fatalf("read embedded %s failed: %v", wantNames[i], err)
+		}
+		gotPath := filepath.Join(dest, gotNames[i])
+		gotData, err := os.ReadFile(gotPath)
+		if err != nil {
+			t.Fatalf("read synced %s failed: %v", gotNames[i], err)
+		}
+		if sha256.Sum256(gotData) != sha256.Sum256(wantData) {
+			t.Fatalf("checksum mismatch for %s", gotNames[i])
+		}
+		fi, err := os.Stat(gotPath)
+		if err != nil {
+			t.Fatalf("stat %s failed: %v", gotNames[i], err)
+		}
+		if fi.Mode().Perm() != 0o644 {
+			t.Fatalf("expected mode 0644 for %s, got %o", gotNames[i], fi.Mode().Perm())
+		}
 	}
 }
 

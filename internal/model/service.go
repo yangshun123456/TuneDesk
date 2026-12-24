@@ -1,0 +1,942 @@
+package model
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mlx-workbench/internal/config"
+	"mlx-workbench/internal/db"
+	"mlx-workbench/internal/env"
+	"mlx-workbench/internal/errorsx"
+	"mlx-workbench/internal/sysmon"
+	"mlx-workbench/internal/task"
+	"mlx-workbench/python"
+)
+
+const (
+	defaultSearchLimit  = 20
+	maxSearchLimit      = 100
+	maxCapturedErrLines = 80
+	gibBytes            = 1024.0 * 1024.0 * 1024.0
+)
+
+// HFModelItem 描述 Hugging Face Hub 搜索返回的模型摘要。
+type HFModelItem struct {
+	RepoID       string   `json:"repo_id"`
+	Author       string   `json:"author"`
+	Downloads    int64    `json:"downloads"`
+	Likes        int64    `json:"likes"`
+	PipelineTag  string   `json:"pipeline_tag"`
+	Tags         []string `json:"tags"`
+	LastModified string   `json:"last_modified"`
+	Gated        bool     `json:"gated"`
+	Private      bool     `json:"private"`
+}
+
+// ConvertRequest 描述调用 mlx_lm.convert 将 HF 模型转换为 MLX 格式的请求参数。
+type ConvertRequest struct {
+	SourcePath string `json:"source_path"`
+	OutputDir  string `json:"output_dir"`
+	Quantize   bool   `json:"quantize"`
+	QBits      int    `json:"q_bits"`
+	RepoID     string `json:"repo_id"`
+}
+
+type hfHelperEvent struct {
+	Event      string        `json:"event"`
+	Items      []HFModelItem `json:"items"`
+	TotalBytes int64         `json:"total_bytes"`
+	Downloaded int64         `json:"downloaded"`
+	Total      int64         `json:"total"`
+	Speed      float64       `json:"speed"`
+	Path       string        `json:"path"`
+	Message    string        `json:"message"`
+}
+
+// Service 管理推荐模型目录、HF 搜索下载、本地扫描导入、删除以及 mlx_lm.convert 转换任务。
+type Service struct {
+	paths    config.Paths
+	settings *config.Store
+	tokens   config.TokenStore
+	db       *db.DB
+	tasks    *task.Manager
+	envSvc   *env.Service
+
+	dlMu      sync.Mutex
+	dlCancels map[string]context.CancelFunc
+
+	// 测试注入钩子，默认使用真实系统实现。
+	readSysmonFn func(diskPath string) (sysmon.Snapshot, error)
+	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+}
+
+// NewService 创建模型库服务实例。
+func NewService(paths config.Paths, settings *config.Store, tokens config.TokenStore, database *db.DB, tasks *task.Manager, envSvc *env.Service) *Service {
+	return &Service{
+		paths:        paths,
+		settings:     settings,
+		tokens:       tokens,
+		db:           database,
+		tasks:        tasks,
+		envSvc:       envSvc,
+		dlCancels:    make(map[string]context.CancelFunc),
+		readSysmonFn: sysmon.Read,
+		runProcessFn: task.RunProcess,
+	}
+}
+
+// Presets 返回内置中文友好的 mlx-community 推荐模型列表。
+func (s *Service) Presets() []PresetModel {
+	return DefaultPresets()
+}
+
+// SearchHF 调用 python/hf_helper.py 搜索 Hugging Face Hub 模型。
+func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFModelItem, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+
+	pythonPath, err := s.requireMLXPython()
+	if err != nil {
+		return nil, err
+	}
+	helperScript, err := s.ensureHFHelperScript()
+	if err != nil {
+		return nil, err
+	}
+	hfEnv, err := s.buildHFEnv()
+	if err != nil {
+		return nil, err
+	}
+
+	spec := task.ProcessSpec{
+		Cmd:  pythonPath,
+		Args: []string{helperScript, "search", "--query", strings.TrimSpace(query), "--limit", strconv.Itoa(limit)},
+		Env:  hfEnv,
+	}
+
+	var (
+		mu       sync.Mutex
+		items    []HFModelItem
+		gotDone  bool
+		jsonErr  string
+		captured []string
+	)
+	runFn := s.processRunner()
+	runErr := runFn(ctx, spec, func(stream, line string) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			return
+		}
+		if stream == "stdout" {
+			var ev hfHelperEvent
+			if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.Event != "" {
+				mu.Lock()
+				switch ev.Event {
+				case "done":
+					items = ev.Items
+					gotDone = true
+				case "error":
+					jsonErr = ev.Message
+				}
+				mu.Unlock()
+				return
+			}
+		}
+		mu.Lock()
+		captured = appendTail(captured, trimmed, maxCapturedErrLines)
+		mu.Unlock()
+	})
+
+	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+		return nil, runErr
+	}
+	if jsonErr != "" {
+		return nil, errorsx.Translate(jsonErr)
+	}
+	if runErr != nil {
+		raw := strings.Join(captured, "\n")
+		if raw != "" {
+			raw = raw + "\n" + runErr.Error()
+		} else {
+			raw = runErr.Error()
+		}
+		return nil, errorsx.Translate(raw)
+	}
+	if !gotDone {
+		return nil, errorsx.Translate("hf_helper search 未返回结果：" + strings.Join(captured, "\n"))
+	}
+	if items == nil {
+		items = []HFModelItem{}
+	}
+	return items, nil
+}
+
+// StartDownload 启动可并发的模型下载轻任务（不占重任务互斥锁）。
+// 启动前尝试查询模型体积并预检磁盘剩余空间；完成后自动调用 ScanAndList 入库。
+func (s *Service) StartDownload(ctx context.Context, repoID string) (string, error) {
+	trimmedRepo := strings.TrimSpace(repoID)
+	if trimmedRepo == "" {
+		return "", errors.New("模型仓库 ID 不能为空")
+	}
+
+	pythonPath, err := s.requireMLXPython()
+	if err != nil {
+		return "", err
+	}
+	helperScript, err := s.ensureHFHelperScript()
+	if err != nil {
+		return "", err
+	}
+	hfEnv, err := s.buildHFEnv()
+	if err != nil {
+		return "", err
+	}
+	cacheDir, err := s.primaryHFCacheDir()
+	if err != nil {
+		return "", err
+	}
+
+	runFn := s.processRunner()
+	sysmonFn := s.sysmonReader()
+
+	// 预检模型大小与目标磁盘剩余空间。
+	infoBytes, infoErr := s.queryModelSize(ctx, pythonPath, helperScript, hfEnv, trimmedRepo, runFn)
+	if infoErr != nil {
+		if errors.Is(infoErr, context.Canceled) || errors.Is(infoErr, context.DeadlineExceeded) {
+			return "", infoErr
+		}
+		var appErr errorsx.AppError
+		if errors.As(infoErr, &appErr) && appErr.Code == errorsx.CodeHFAuthGated {
+			return "", appErr
+		}
+	}
+	if infoBytes > 0 {
+		diskTarget := existingAncestor(cacheDir)
+		snap, statErr := sysmonFn(diskTarget)
+		if statErr == nil && snap.FreeDiskBytes < uint64(infoBytes) {
+			needGB := float64(infoBytes) / gibBytes
+			freeGB := float64(snap.FreeDiskBytes) / gibBytes
+			msg := fmt.Sprintf("磁盘空间不足：下载「%s」预计需要 %.2f GB，当前磁盘可用空间仅 %.2f GB，请清理磁盘或更换缓存目录后重试。", trimmedRepo, needGB, freeGB)
+			return "", errorsx.New("insufficient_disk", msg, fmt.Sprintf("need=%d free=%d path=%s", infoBytes, snap.FreeDiskBytes, diskTarget))
+		}
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	var taskID string
+	if s.tasks != nil {
+		taskID = s.tasks.StartLight(task.KindDownload, "下载模型 "+trimmedRepo)
+	} else {
+		taskID = "download-" + newID()
+	}
+
+	s.dlMu.Lock()
+	s.dlCancels[taskID] = cancel
+	s.dlMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.dlMu.Lock()
+			delete(s.dlCancels, taskID)
+			s.dlMu.Unlock()
+			cancel()
+			if s.tasks != nil {
+				s.tasks.FinishLight(taskID)
+			}
+		}()
+
+		if mkErr := os.MkdirAll(cacheDir, 0o755); mkErr != nil {
+			s.logLine(taskID, "stderr", fmt.Sprintf("创建缓存目录失败: %v", mkErr))
+			s.updateProgress(taskID, 0, "下载失败：无法创建缓存目录")
+			return
+		}
+
+		spec := task.ProcessSpec{
+			Cmd:  pythonPath,
+			Args: []string{helperScript, "download", "--repo-id", trimmedRepo, "--cache-dir", cacheDir},
+			Env:  hfEnv,
+		}
+
+		var (
+			mu       sync.Mutex
+			jsonErr  string
+			captured []string
+		)
+		runErr := runFn(dlCtx, spec, func(stream, line string) {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				return
+			}
+			if stream == "stdout" {
+				var ev hfHelperEvent
+				if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.Event != "" {
+					switch ev.Event {
+					case "progress":
+						pct := 0.0
+						if ev.Total > 0 {
+							pct = float64(ev.Downloaded) / float64(ev.Total)
+							if pct < 0 {
+								pct = 0
+							}
+							if pct > 1 {
+								pct = 1
+							}
+						}
+						msg := formatDownloadProgress(ev.Downloaded, ev.Total, ev.Speed)
+						s.updateProgress(taskID, pct, msg)
+					case "done":
+						if ev.Path != "" {
+							s.logLine(taskID, "stdout", "模型文件已下载至: "+ev.Path)
+						}
+					case "error":
+						mu.Lock()
+						jsonErr = ev.Message
+						mu.Unlock()
+					}
+					return
+				}
+			}
+			mu.Lock()
+			captured = appendTail(captured, trimmed, maxCapturedErrLines)
+			mu.Unlock()
+			s.logLine(taskID, stream, trimmed)
+		})
+
+		if errors.Is(runErr, context.Canceled) || dlCtx.Err() != nil {
+			s.logLine(taskID, "stderr", "下载已取消。")
+			s.updateProgress(taskID, 0, "下载已取消")
+			return
+		}
+		if jsonErr != "" {
+			appErr := errorsx.Translate(jsonErr)
+			s.logLine(taskID, "stderr", appErr.UserMessage)
+			s.updateProgress(taskID, 0, "下载失败："+appErr.UserMessage)
+			return
+		}
+		if runErr != nil {
+			raw := strings.Join(captured, "\n")
+			if raw != "" {
+				raw = raw + "\n" + runErr.Error()
+			} else {
+				raw = runErr.Error()
+			}
+			appErr := errorsx.Translate(raw)
+			s.logLine(taskID, "stderr", appErr.UserMessage)
+			s.updateProgress(taskID, 0, "下载失败："+appErr.UserMessage)
+			return
+		}
+
+		if _, scanErr := s.ScanAndList(context.Background()); scanErr != nil {
+			s.logLine(taskID, "stderr", fmt.Sprintf("下载完成，但自动扫描模型库失败: %v", scanErr))
+		}
+		s.updateProgress(taskID, 1.0, "下载完成并已加入模型库")
+		s.logLine(taskID, "stdout", fmt.Sprintf("模型「%s」下载完成并已登记到模型库。", trimmedRepo))
+	}()
+
+	return taskID, nil
+}
+
+// CancelDownload 取消指定 ID 的运行中下载任务。
+func (s *Service) CancelDownload(taskID string) error {
+	s.dlMu.Lock()
+	cancel, ok := s.dlCancels[taskID]
+	if ok {
+		delete(s.dlCancels, taskID)
+	}
+	s.dlMu.Unlock()
+	if !ok {
+		return fmt.Errorf("未找到运行中的下载任务: %s", taskID)
+	}
+	cancel()
+	return nil
+}
+
+// ScanAndList 扫描 settings.HFCacheDirs 多根目录并合并 SQLite 中手动导入/转换/融合模型记录。
+// 重复扫描按规范路径去重，不会产生重复记录。
+func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	dirs := s.hfCacheDirs()
+	scanned := ScanHFCacheDirs(dirs)
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	existing, err := s.listDBModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byCanon := make(map[string]ModelRecord, len(existing))
+	for _, rec := range existing {
+		byCanon[canonicalPath(rec.LocalPath)] = rec
+	}
+
+	now := time.Now().Unix()
+	for _, rec := range scanned {
+		canon := canonicalPath(rec.LocalPath)
+		if prev, exists := byCanon[canon]; exists {
+			repoID := rec.RepoID
+			if repoID == "" {
+				repoID = prev.RepoID
+			}
+			source := prev.Source
+			if source == "" {
+				source = SourceHFCache
+			}
+			if _, err := s.db.SQL().ExecContext(
+				ctx,
+				`UPDATE models SET repo_id = ?, model_type = ?, quant_bits = ?, size_bytes = ?, source = ? WHERE id = ?`,
+				repoID, rec.ModelType, rec.QuantBits, rec.SizeBytes, source, prev.ID,
+			); err != nil {
+				return nil, fmt.Errorf("更新模型记录失败: %w", err)
+			}
+			continue
+		}
+
+		id := newID()
+		if _, err := s.db.SQL().ExecContext(
+			ctx,
+			`INSERT INTO models (id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(local_path) DO UPDATE SET
+			   repo_id = excluded.repo_id,
+			   model_type = excluded.model_type,
+			   quant_bits = excluded.quant_bits,
+			   size_bytes = excluded.size_bytes`,
+			id, rec.RepoID, rec.LocalPath, rec.ModelType, rec.QuantBits, rec.SizeBytes, SourceHFCache, now,
+		); err != nil {
+			return nil, fmt.Errorf("登记扫描模型失败: %w", err)
+		}
+		byCanon[canon] = ModelRecord{ID: id, LocalPath: rec.LocalPath, Source: SourceHFCache}
+	}
+
+	return s.listDBModels(ctx)
+}
+
+// ImportLocal 校验本地模型目录（config.json + tokenizer + *.safetensors）并写入 SQLite 模型库。
+func (s *Service) ImportLocal(dirPath string, alias string) (ModelRecord, error) {
+	trimmed := strings.TrimSpace(dirPath)
+	if trimmed == "" {
+		return ModelRecord{}, errors.New("模型目录路径不能为空")
+	}
+	absDir, err := filepath.Abs(trimmed)
+	if err != nil {
+		return ModelRecord{}, fmt.Errorf("解析模型目录路径失败: %w", err)
+	}
+	absDir = filepath.Clean(absDir)
+
+	insp, err := inspectModelDir(absDir, true)
+	if err != nil {
+		return ModelRecord{}, fmt.Errorf("本地模型目录校验失败: %w", err)
+	}
+
+	repoID := strings.TrimSpace(alias)
+	if repoID == "" {
+		repoID = filepath.Base(absDir)
+	}
+
+	return s.upsertModelRecord(repoID, absDir, insp, SourceManual)
+}
+
+// Delete 删除模型记录，可选同时删除本地模型文件，并返回曾关联到该模型的 adapter 数量。
+func (s *Service) Delete(modelID string, deleteFiles bool) (int, error) {
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return 0, errors.New("模型 ID 不能为空")
+	}
+
+	var localPath, source string
+	err := s.db.SQL().QueryRow(
+		`SELECT local_path, source FROM models WHERE id = ?`,
+		id,
+	).Scan(&localPath, &source)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("未找到模型记录: %s", id)
+		}
+		return 0, fmt.Errorf("查询模型记录失败: %w", err)
+	}
+
+	var affectedAdapters int
+	if err := s.db.SQL().QueryRow(
+		`SELECT COUNT(*) FROM adapters WHERE base_model_id = ?`,
+		id,
+	).Scan(&affectedAdapters); err != nil {
+		return 0, fmt.Errorf("统计关联 Adapter 失败: %w", err)
+	}
+
+	if _, err := s.db.SQL().Exec(`DELETE FROM models WHERE id = ?`, id); err != nil {
+		return affectedAdapters, fmt.Errorf("删除模型记录失败: %w", err)
+	}
+
+	if deleteFiles && strings.TrimSpace(localPath) != "" {
+		target := removeTargetForModel(localPath, source)
+		if target != "" && target != "/" {
+			if err := os.RemoveAll(target); err != nil {
+				return affectedAdapters, fmt.Errorf("删除模型文件失败: %w", err)
+			}
+		}
+	}
+
+	return affectedAdapters, nil
+}
+
+// StartConvert 获取重任务锁并调用 mlx_lm.convert 将 HF 模型转换（及可选量化）为 MLX 格式。
+func (s *Service) StartConvert(ctx context.Context, req ConvertRequest) (string, error) {
+	srcRaw := strings.TrimSpace(req.SourcePath)
+	dstRaw := strings.TrimSpace(req.OutputDir)
+	if srcRaw == "" {
+		return "", errors.New("源模型路径不能为空")
+	}
+	if dstRaw == "" {
+		return "", errors.New("输出目录不能为空")
+	}
+
+	absSrc, err := filepath.Abs(srcRaw)
+	if err != nil {
+		return "", fmt.Errorf("解析源模型路径失败: %w", err)
+	}
+	absSrc = filepath.Clean(absSrc)
+	if fi, err := os.Stat(absSrc); err != nil || !fi.IsDir() {
+		return "", errors.New("源模型目录不存在或不可访问")
+	}
+
+	absDst, err := filepath.Abs(dstRaw)
+	if err != nil {
+		return "", fmt.Errorf("解析输出目录路径失败: %w", err)
+	}
+	absDst = filepath.Clean(absDst)
+
+	qBits := req.QBits
+	if req.Quantize {
+		if qBits == 0 {
+			qBits = 4
+		}
+		switch qBits {
+		case 2, 3, 4, 5, 6, 8:
+		default:
+			return "", fmt.Errorf("不支持的量化位宽 %d（仅支持 2/3/4/5/6/8）", qBits)
+		}
+	}
+
+	pythonPath, err := s.requireMLXPython()
+	if err != nil {
+		return "", err
+	}
+	hfEnv, err := s.buildHFEnv()
+	if err != nil {
+		return "", err
+	}
+
+	args := []string{"-m", "mlx_lm.convert", "--hf-path", absSrc, "--mlx-path", absDst}
+	if req.Quantize {
+		args = append(args, "-q", "--q-bits", strconv.Itoa(qBits))
+	}
+
+	repoID := strings.TrimSpace(req.RepoID)
+	if repoID == "" {
+		repoID = filepath.Base(absDst)
+	}
+
+	convCtx, cancel := context.WithCancel(ctx)
+	title := "转换模型 " + repoID
+	var taskID string
+	if s.tasks != nil {
+		taskID, err = s.tasks.AcquireHeavy(task.KindConvertMLX, title, cancel)
+		if err != nil {
+			cancel()
+			return "", err
+		}
+	} else {
+		taskID = "convert_mlx-" + newID()
+	}
+
+	runFn := s.processRunner()
+
+	go func() {
+		defer func() {
+			cancel()
+			if s.tasks != nil {
+				s.tasks.ReleaseHeavy(taskID)
+			}
+		}()
+
+		s.updateProgress(taskID, 0.05, "正在启动 mlx_lm.convert...")
+		s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s", pythonPath, strings.Join(args, " ")))
+
+		var (
+			mu       sync.Mutex
+			captured []string
+		)
+		spec := task.ProcessSpec{
+			Cmd:  pythonPath,
+			Args: args,
+			Env:  hfEnv,
+		}
+		runErr := runFn(convCtx, spec, func(stream, line string) {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				return
+			}
+			mu.Lock()
+			captured = appendTail(captured, trimmed, maxCapturedErrLines)
+			mu.Unlock()
+			s.logLine(taskID, stream, trimmed)
+		})
+
+		if errors.Is(runErr, context.Canceled) || convCtx.Err() != nil {
+			s.logLine(taskID, "stderr", "模型转换已取消。")
+			s.updateProgress(taskID, 0, "模型转换已取消")
+			return
+		}
+		if runErr != nil {
+			raw := strings.Join(captured, "\n")
+			if raw != "" {
+				raw = raw + "\n" + runErr.Error()
+			} else {
+				raw = runErr.Error()
+			}
+			appErr := errorsx.Translate(raw)
+			s.logLine(taskID, "stderr", appErr.UserMessage)
+			s.updateProgress(taskID, 0, "模型转换失败："+appErr.UserMessage)
+			return
+		}
+
+		insp, inspErr := inspectModelDir(absDst, false)
+		if inspErr != nil {
+			s.logLine(taskID, "stderr", fmt.Sprintf("转换完成但输出目录校验失败: %v", inspErr))
+			s.updateProgress(taskID, 0, "转换产物校验失败")
+			return
+		}
+		if _, dbErr := s.upsertModelRecord(repoID, absDst, insp, SourceConverted); dbErr != nil {
+			s.logLine(taskID, "stderr", fmt.Sprintf("转换完成但写入模型库失败: %v", dbErr))
+			s.updateProgress(taskID, 0, "转换完成，登记失败")
+			return
+		}
+		s.updateProgress(taskID, 1.0, "模型转换完成并已加入模型库")
+		s.logLine(taskID, "stdout", fmt.Sprintf("模型「%s」转换完成并已登记。", repoID))
+	}()
+
+	return taskID, nil
+}
+
+func (s *Service) queryModelSize(ctx context.Context, pythonPath, helperScript string, hfEnv []string, repoID string, runFn func(context.Context, task.ProcessSpec, func(string, string)) error) (int64, error) {
+	spec := task.ProcessSpec{
+		Cmd:  pythonPath,
+		Args: []string{helperScript, "info", "--repo-id", repoID},
+		Env:  hfEnv,
+	}
+	var (
+		mu         sync.Mutex
+		totalBytes int64
+		jsonErr    string
+	)
+	err := runFn(ctx, spec, func(stream, line string) {
+		if stream != "stdout" {
+			return
+		}
+		trimmed := strings.TrimSpace(line)
+		var ev hfHelperEvent
+		if json.Unmarshal([]byte(trimmed), &ev) != nil || ev.Event == "" {
+			return
+		}
+		mu.Lock()
+		switch ev.Event {
+		case "done":
+			totalBytes = ev.TotalBytes
+		case "error":
+			jsonErr = ev.Message
+		}
+		mu.Unlock()
+	})
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 0, err
+	}
+	if jsonErr != "" {
+		return 0, errorsx.Translate(jsonErr)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return totalBytes, nil
+}
+
+func (s *Service) upsertModelRecord(repoID, absDir string, insp modelInspection, source string) (ModelRecord, error) {
+	existing, err := s.listDBModels(context.Background())
+	if err != nil {
+		return ModelRecord{}, err
+	}
+	canon := canonicalPath(absDir)
+	for _, prev := range existing {
+		if canonicalPath(prev.LocalPath) == canon {
+			if _, err := s.db.SQL().Exec(
+				`UPDATE models SET repo_id = ?, model_type = ?, quant_bits = ?, size_bytes = ? WHERE id = ?`,
+				repoID, insp.ModelType, insp.QuantBits, insp.SizeBytes, prev.ID,
+			); err != nil {
+				return ModelRecord{}, fmt.Errorf("更新模型记录失败: %w", err)
+			}
+			prev.RepoID = repoID
+			prev.ModelType = insp.ModelType
+			prev.QuantBits = insp.QuantBits
+			prev.SizeBytes = insp.SizeBytes
+			prev.NativeGGUF = insp.NativeGGUF
+			return prev, nil
+		}
+	}
+
+	rec := ModelRecord{
+		ID:         newID(),
+		RepoID:     repoID,
+		LocalPath:  absDir,
+		ModelType:  insp.ModelType,
+		QuantBits:  insp.QuantBits,
+		SizeBytes:  insp.SizeBytes,
+		Source:     source,
+		NativeGGUF: insp.NativeGGUF,
+		CreatedAt:  time.Now().Unix(),
+	}
+	if _, err := s.db.SQL().Exec(
+		`INSERT INTO models (id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.RepoID, rec.LocalPath, rec.ModelType, rec.QuantBits, rec.SizeBytes, rec.Source, rec.CreatedAt,
+	); err != nil {
+		return ModelRecord{}, fmt.Errorf("写入模型记录失败: %w", err)
+	}
+	return rec, nil
+}
+
+func (s *Service) listDBModels(ctx context.Context) ([]ModelRecord, error) {
+	rows, err := s.db.SQL().QueryContext(
+		ctx,
+		`SELECT id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at
+		 FROM models
+		 ORDER BY created_at DESC, id ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("查询模型列表失败: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ModelRecord
+	for rows.Next() {
+		var (
+			rec       ModelRecord
+			repoID    sql.NullString
+			modelType sql.NullString
+			quantBits sql.NullInt64
+		)
+		if err := rows.Scan(&rec.ID, &repoID, &rec.LocalPath, &modelType, &quantBits, &rec.SizeBytes, &rec.Source, &rec.CreatedAt); err != nil {
+			return nil, fmt.Errorf("解析模型记录失败: %w", err)
+		}
+		rec.RepoID = repoID.String
+		rec.ModelType = modelType.String
+		if quantBits.Valid {
+			rec.QuantBits = int(quantBits.Int64)
+		}
+		rec.NativeGGUF = IsNativeGGUFModelType(rec.ModelType)
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历模型列表失败: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Service) requireMLXPython() (string, error) {
+	var pyPath string
+	if s.envSvc != nil {
+		pyPath = s.envSvc.MLXPythonPath()
+	} else {
+		pyPath = filepath.Join(s.paths.MLXVenvDir, "bin", "python")
+	}
+	info, err := os.Stat(pyPath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return "", errorsx.New(
+			"mlx_env_missing",
+			"MLX 运行环境尚未就绪：请先前往「环境设置」完成 MLX 虚拟环境安装后重试。",
+			"python not found or not executable: "+pyPath,
+		)
+	}
+	return pyPath, nil
+}
+
+func (s *Service) ensureHFHelperScript() (string, error) {
+	scriptPath := filepath.Join(s.paths.ScriptsDir, "hf_helper.py")
+	if info, err := os.Stat(scriptPath); err == nil && info.Mode().IsRegular() {
+		return scriptPath, nil
+	}
+	if err := python.SyncScripts(s.paths.ScriptsDir); err != nil {
+		return "", fmt.Errorf("同步 hf_helper.py 失败: %w", err)
+	}
+	return scriptPath, nil
+}
+
+func (s *Service) buildHFEnv() ([]string, error) {
+	if s.envSvc != nil {
+		return s.envSvc.HFEnv()
+	}
+	endpoint := config.DefaultHFEndpoint
+	if s.settings != nil {
+		if cfg, err := s.settings.Load(); err == nil && strings.TrimSpace(cfg.HFEndpoint) != "" {
+			endpoint = cfg.HFEndpoint
+		}
+	}
+	envList := append([]string(nil), os.Environ()...)
+	envList = append(envList, "HF_ENDPOINT="+endpoint, "HF_HUB_DISABLE_TELEMETRY=1")
+	if token, err := s.tokens.GetHFToken(); err == nil && strings.TrimSpace(token) != "" {
+		envList = append(envList, "HF_TOKEN="+strings.TrimSpace(token))
+	}
+	return envList, nil
+}
+
+func (s *Service) hfCacheDirs() []string {
+	if s.settings != nil {
+		if cfg, err := s.settings.Load(); err == nil && len(cfg.HFCacheDirs) > 0 {
+			return cfg.HFCacheDirs
+		}
+	}
+	if strings.TrimSpace(s.paths.DefaultHFCacheDir) != "" {
+		return []string{s.paths.DefaultHFCacheDir}
+	}
+	return nil
+}
+
+func (s *Service) primaryHFCacheDir() (string, error) {
+	dirs := s.hfCacheDirs()
+	if len(dirs) == 0 || strings.TrimSpace(dirs[0]) == "" {
+		return "", errors.New("未配置 HF 模型缓存目录")
+	}
+	return filepath.Clean(strings.TrimSpace(dirs[0])), nil
+}
+
+func (s *Service) processRunner() func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+	if s.runProcessFn != nil {
+		return s.runProcessFn
+	}
+	return task.RunProcess
+}
+
+func (s *Service) sysmonReader() func(diskPath string) (sysmon.Snapshot, error) {
+	if s.readSysmonFn != nil {
+		return s.readSysmonFn
+	}
+	return sysmon.Read
+}
+
+func (s *Service) updateProgress(taskID string, progress float64, msg string) {
+	if s.tasks != nil {
+		s.tasks.UpdateProgress(taskID, progress, msg)
+	}
+}
+
+func (s *Service) logLine(taskID, stream, line string) {
+	if s.tasks != nil {
+		s.tasks.AppendLog(taskID, stream, line)
+	}
+}
+
+func removeTargetForModel(localPath, source string) string {
+	cleaned := filepath.Clean(localPath)
+	if source == SourceHFCache {
+		// 若为 HF 缓存快照目录且不存在其他快照，删除整个 models--* 目录以回收 blobs 空间。
+		snapsDir := filepath.Dir(cleaned)
+		if filepath.Base(snapsDir) == "snapshots" {
+			repoDir := filepath.Dir(snapsDir)
+			if strings.HasPrefix(filepath.Base(repoDir), "models--") {
+				entries, err := os.ReadDir(snapsDir)
+				if err == nil && len(entries) <= 1 {
+					return repoDir
+				}
+			}
+		}
+	}
+	return cleaned
+}
+
+func formatDownloadProgress(downloaded, total int64, speed float64) string {
+	dlStr := formatBytes(downloaded)
+	speedStr := formatBytes(int64(speed)) + "/s"
+	if total > 0 {
+		pct := float64(downloaded) * 100 / float64(total)
+		if pct > 100 {
+			pct = 100
+		}
+		return fmt.Sprintf("下载中 %.1f%%（%s / %s，%s）", pct, dlStr, formatBytes(total), speedStr)
+	}
+	return fmt.Sprintf("下载中 %s（%s）", dlStr, speedStr)
+}
+
+func formatBytes(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	const (
+		kb = 1024
+		mb = kb * 1024
+		gb = mb * 1024
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.2f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.1f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func appendTail(lines []string, line string, maxLen int) []string {
+	lines = append(lines, line)
+	if len(lines) > maxLen {
+		lines = lines[len(lines)-maxLen:]
+	}
+	return lines
+}
+
+func existingAncestor(path string) string {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return "/"
+	}
+	cur := filepath.Clean(cleaned)
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "/"
+		}
+		cur = parent
+	}
+}
+
+func newID() string {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}

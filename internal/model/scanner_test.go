@@ -1,0 +1,169 @@
+package model
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestIsNativeGGUFModelType(t *testing.T) {
+	cases := []struct {
+		modelType string
+		want      bool
+	}{
+		{"llama", true},
+		{"Llama", true},
+		{"  MISTRAL  ", true},
+		{"mixtral", true},
+		{"qwen2", false},
+		{"qwen3", false},
+		{"gemma2", false},
+		{"phi3", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsNativeGGUFModelType(tc.modelType); got != tc.want {
+			t.Errorf("IsNativeGGUFModelType(%q) = %v, want %v", tc.modelType, got, tc.want)
+		}
+	}
+}
+
+func TestScanHFCacheDirs_SymlinksIncompleteAndMetadata(t *testing.T) {
+	cacheDir := t.TempDir()
+
+	// 1) 标准 HF 缓存布局：quantization.bits=4 的 qwen2 模型，含真实 blobs + snapshots/<hash> 符号链接
+	qwenRepoDir := filepath.Join(cacheDir, "models--mlx-community--Qwen2.5-1.5B-Instruct-4bit")
+	qwenBlobsDir := filepath.Join(qwenRepoDir, "blobs")
+	qwenSnapDir := filepath.Join(qwenRepoDir, "snapshots", "rev-qwen-1")
+	mustMkdirAll(t, qwenBlobsDir)
+	mustMkdirAll(t, qwenSnapDir)
+	mustMkdirAll(t, filepath.Join(qwenRepoDir, "refs"))
+
+	qwenCfgContent := []byte(`{"model_type":"qwen2","quantization":{"bits":4,"group_size":64}}`)
+	qwenWeightsContent := make([]byte, 4096)
+	for i := range qwenWeightsContent {
+		qwenWeightsContent[i] = byte(i % 251)
+	}
+	qwenCfgBlob := filepath.Join(qwenBlobsDir, "sha-qwen-cfg")
+	qwenWtBlob := filepath.Join(qwenBlobsDir, "sha-qwen-wt")
+	mustWriteFile(t, qwenCfgBlob, qwenCfgContent)
+	mustWriteFile(t, qwenWtBlob, qwenWeightsContent)
+	mustWriteFile(t, filepath.Join(qwenRepoDir, "refs", "main"), []byte("rev-qwen-1\n"))
+
+	mustSymlink(t, "../../blobs/sha-qwen-cfg", filepath.Join(qwenSnapDir, "config.json"))
+	mustSymlink(t, "../../blobs/sha-qwen-wt", filepath.Join(qwenSnapDir, "model.safetensors"))
+	// 重复指向同一个 blob 的符号链接不应重复计入 SizeBytes
+	mustSymlink(t, "../../blobs/sha-qwen-wt", filepath.Join(qwenSnapDir, "model-alias.safetensors"))
+	// 额外混入一个悬空符号链接，扫描器应安全忽略且不崩溃
+	mustSymlink(t, "../../blobs/does-not-exist", filepath.Join(qwenSnapDir, "extra-broken.bin"))
+
+	// 2) 未量化 llama 模型：应识别 NativeGGUF=true 且 QuantBits=0
+	llamaRepoDir := filepath.Join(cacheDir, "models--meta-llama--Llama-3.2-1B-Instruct")
+	llamaSnapDir := filepath.Join(llamaRepoDir, "snapshots", "rev-llama-1")
+	mustMkdirAll(t, llamaSnapDir)
+	llamaCfgContent := []byte(`{"model_type":"llama"}`)
+	llamaWtContent := make([]byte, 2048)
+	mustWriteFile(t, filepath.Join(llamaSnapDir, "config.json"), llamaCfgContent)
+	mustWriteFile(t, filepath.Join(llamaSnapDir, "model-00001-of-00001.safetensors"), llamaWtContent)
+
+	// 3) 残缺目录 A：仅有悬空符号链接
+	danglingSnapDir := filepath.Join(cacheDir, "models--org--dangling-only", "snapshots", "rev-1")
+	mustMkdirAll(t, danglingSnapDir)
+	mustSymlink(t, "../../blobs/missing-cfg", filepath.Join(danglingSnapDir, "config.json"))
+	mustSymlink(t, "../../blobs/missing-wt", filepath.Join(danglingSnapDir, "model.safetensors"))
+
+	// 4) 残缺目录 B：缺少 config.json
+	noCfgSnapDir := filepath.Join(cacheDir, "models--org--no-config", "snapshots", "rev-1")
+	mustMkdirAll(t, noCfgSnapDir)
+	mustWriteFile(t, filepath.Join(noCfgSnapDir, "model.safetensors"), make([]byte, 1024))
+
+	// 5) 残缺目录 C：缺少 *.safetensors
+	noWtSnapDir := filepath.Join(cacheDir, "models--org--no-weights", "snapshots", "rev-1")
+	mustMkdirAll(t, noWtSnapDir)
+	mustWriteFile(t, filepath.Join(noWtSnapDir, "config.json"), []byte(`{"model_type":"qwen2"}`))
+
+	// 6) 残缺目录 D：空 safetensors 文件
+	emptyWtSnapDir := filepath.Join(cacheDir, "models--org--empty-weights", "snapshots", "rev-1")
+	mustMkdirAll(t, emptyWtSnapDir)
+	mustWriteFile(t, filepath.Join(emptyWtSnapDir, "config.json"), []byte(`{"model_type":"qwen2"}`))
+	mustWriteFile(t, filepath.Join(emptyWtSnapDir, "model.safetensors"), nil)
+
+	// 7) 残缺目录 E：无效 config.json（非 JSON 对象）
+	badCfgSnapDir := filepath.Join(cacheDir, "models--org--bad-config", "snapshots", "rev-1")
+	mustMkdirAll(t, badCfgSnapDir)
+	mustWriteFile(t, filepath.Join(badCfgSnapDir, "config.json"), []byte(`["not-an-object"]`))
+	mustWriteFile(t, filepath.Join(badCfgSnapDir, "model.safetensors"), make([]byte, 512))
+
+	records := ScanHFCacheDirs([]string{cacheDir, filepath.Join(cacheDir, "non-existent")})
+	if len(records) != 2 {
+		t.Fatalf("expected 2 valid models, got %d: %+v", len(records), records)
+	}
+
+	byRepo := make(map[string]ModelRecord, len(records))
+	for _, rec := range records {
+		byRepo[rec.RepoID] = rec
+	}
+
+	qwen, ok := byRepo["mlx-community/Qwen2.5-1.5B-Instruct-4bit"]
+	if !ok {
+		t.Fatalf("missing qwen record in %+v", records)
+	}
+	wantQwenSize := int64(len(qwenCfgContent) + len(qwenWeightsContent))
+	if qwen.SizeBytes != wantQwenSize {
+		t.Fatalf("qwen SizeBytes = %d, want %d (must dereference symlinks and dedup blobs)", qwen.SizeBytes, wantQwenSize)
+	}
+	if qwen.ModelType != "qwen2" {
+		t.Fatalf("qwen ModelType = %q, want %q", qwen.ModelType, "qwen2")
+	}
+	if qwen.QuantBits != 4 {
+		t.Fatalf("qwen QuantBits = %d, want 4", qwen.QuantBits)
+	}
+	if qwen.NativeGGUF {
+		t.Fatalf("qwen NativeGGUF = true, want false")
+	}
+	if qwen.Source != SourceHFCache {
+		t.Fatalf("qwen Source = %q, want %q", qwen.Source, SourceHFCache)
+	}
+	if qwen.LocalPath != qwenSnapDir {
+		t.Fatalf("qwen LocalPath = %q, want %q", qwen.LocalPath, qwenSnapDir)
+	}
+
+	llama, ok := byRepo["meta-llama/Llama-3.2-1B-Instruct"]
+	if !ok {
+		t.Fatalf("missing llama record in %+v", records)
+	}
+	wantLlamaSize := int64(len(llamaCfgContent) + len(llamaWtContent))
+	if llama.SizeBytes != wantLlamaSize {
+		t.Fatalf("llama SizeBytes = %d, want %d", llama.SizeBytes, wantLlamaSize)
+	}
+	if llama.ModelType != "llama" {
+		t.Fatalf("llama ModelType = %q, want %q", llama.ModelType, "llama")
+	}
+	if llama.QuantBits != 0 {
+		t.Fatalf("llama QuantBits = %d, want 0", llama.QuantBits)
+	}
+	if !llama.NativeGGUF {
+		t.Fatalf("llama NativeGGUF = false, want true")
+	}
+}
+
+func mustMkdirAll(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func mustSymlink(t *testing.T, oldname, newname string) {
+	t.Helper()
+	if err := os.Symlink(oldname, newname); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", newname, oldname, err)
+	}
+}
