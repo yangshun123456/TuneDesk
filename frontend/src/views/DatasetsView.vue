@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
   BarChart3,
@@ -22,7 +22,14 @@ import {
   formatPercent,
   formatTime,
 } from '@/lib/format'
-import { wailsApi, type DatasetRecord, type TokenStats } from '@/lib/wails'
+import {
+  isWailsRuntimeAvailable,
+  offFileDrop,
+  onFileDrop,
+  wailsApi,
+  type DatasetRecord,
+  type TokenStats,
+} from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useDatasetsStore } from '@/stores/datasets'
 import { useModelsStore } from '@/stores/models'
@@ -99,6 +106,13 @@ watch(selectedDatasetId, () => {
 })
 
 onMounted(async () => {
+  onFileDrop((_x, _y, paths) => {
+    dragOver.value = false
+    if (!paths || paths.length === 0) return
+    const candidate = paths.find((p) => /\.jsonl?$/i.test(p)) || paths[0]
+    void validatePath(candidate)
+  }, true)
+
   await Promise.all([datasetsStore.loadDatasets(), modelsStore.scanAndList()])
   if (!selectedDatasetId.value && datasetsStore.datasets.length > 0) {
     selectedDatasetId.value = datasetsStore.datasets[0].id
@@ -106,6 +120,10 @@ onMounted(async () => {
   if (!selectedModelPath.value && modelsStore.localModels.length > 0) {
     selectedModelPath.value = modelsStore.localModels[0].local_path
   }
+})
+
+onUnmounted(() => {
+  offFileDrop()
 })
 
 async function pickAndValidateFile(): Promise<void> {
@@ -130,11 +148,12 @@ async function validatePath(path: string): Promise<void> {
 async function handleDrop(ev: DragEvent): Promise<void> {
   dragOver.value = false
   const file = ev.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined
-  if (!file) return
-  if (file.path) {
+  if (file?.path) {
     await validatePath(file.path)
-  } else {
-    workbench.notify('当前桌面容器未提供拖拽绝对路径，请点击「选择 JSONL 文件」导入', 'warn')
+    return
+  }
+  if (!isWailsRuntimeAvailable()) {
+    workbench.notify('当前浏览环境未提供拖拽绝对路径，请点击「选择 JSONL 文件」导入', 'warn')
   }
 }
 
@@ -825,6 +844,7 @@ async function confirmDelete(): Promise<void> {
 }
 
 .drop-zone {
+  --wails-drop-target: drop;
   display: flex;
   flex-direction: column;
   align-items: center;

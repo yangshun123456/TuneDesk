@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   Check,
   Copy,
@@ -70,8 +70,18 @@ const fuseForm = ref({
   output_dir: '',
   dequantize: false,
 })
-const fuseTaskId = ref('')
+const lastFuseTaskId = ref('')
 const fusing = ref(false)
+
+watch(
+  () => tasksStore.activeTask,
+  (active) => {
+    if (active?.kind === 'fuse') {
+      lastFuseTaskId.value = active.id
+    }
+  },
+  { immediate: true },
+)
 
 const selectedAdapter = computed<AdapterRecord | null>(
   () => trainStore.adapters.find((a) => a.id === selectedAdapterId.value) ?? null,
@@ -82,9 +92,11 @@ const isFusing = computed(
 )
 
 const fuseLogs = computed(() => {
-  if (fuseTaskId.value) return tasksStore.logsByTask[fuseTaskId.value] ?? []
   if (tasksStore.activeTask?.kind === 'fuse') {
     return tasksStore.logsByTask[tasksStore.activeTask.id] ?? []
+  }
+  if (lastFuseTaskId.value) {
+    return tasksStore.logsByTask[lastFuseTaskId.value] ?? []
   }
   return []
 })
@@ -299,7 +311,9 @@ async function submitFuse(): Promise<void> {
       dequantize: fuseForm.value.dequantize,
     })
     if (tid) {
-      fuseTaskId.value = tid
+      if (tasksStore.activeTask?.kind === 'fuse') {
+        lastFuseTaskId.value = tasksStore.activeTask.id
+      }
       fuseOpen.value = false
       workbench.notify('已开始融合独立 MLX 模型，完成后将自动出现在本地模型库', 'info')
       return

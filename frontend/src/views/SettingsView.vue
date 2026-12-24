@@ -33,7 +33,7 @@ const workbench = useWorkbench()
 
 const form = ref<Settings>({
   hf_endpoint: 'https://hf-mirror.com',
-  pypi_mirror: '',
+  pypi_mirror: 'tsinghua',
   python_install_mirror: '',
   artifacts_root: '',
   hf_cache_dirs: [],
@@ -55,7 +55,7 @@ function syncFromStore(): void {
   if (!cfg) return
   form.value = {
     hf_endpoint: cfg.hf_endpoint || 'https://hf-mirror.com',
-    pypi_mirror: cfg.pypi_mirror || '',
+    pypi_mirror: cfg.pypi_mirror === 'default' ? 'default' : 'tsinghua',
     python_install_mirror: cfg.python_install_mirror || '',
     artifacts_root: cfg.artifacts_root || '',
     hf_cache_dirs: Array.isArray(cfg.hf_cache_dirs) ? [...cfg.hf_cache_dirs] : [],
@@ -90,7 +90,7 @@ async function handleSaveSettings(): Promise<void> {
     const ok = await appStore.saveSettings({
       ...form.value,
       hf_endpoint: form.value.hf_endpoint.trim() || 'https://hf-mirror.com',
-      pypi_mirror: form.value.pypi_mirror.trim(),
+      pypi_mirror: form.value.pypi_mirror === 'default' ? 'default' : 'tsinghua',
       python_install_mirror: form.value.python_install_mirror.trim(),
       artifacts_root: form.value.artifacts_root.trim(),
       hf_cache_dirs: form.value.hf_cache_dirs.map((d) => d.trim()).filter(Boolean),
@@ -430,12 +430,18 @@ async function handleExportDiagnostics(): Promise<void> {
             </div>
           </div>
           <div class="form-field">
-            <label class="field-label">PyPI 依赖镜像（留空使用官方源）</label>
-            <input v-model="form.pypi_mirror" type="text" class="input font-mono" placeholder="https://pypi.tuna.tsinghua.edu.cn/simple" />
-            <div class="quick-links">
-              <button type="button" class="link-btn" @click="form.pypi_mirror = 'https://pypi.tuna.tsinghua.edu.cn/simple'">设为清华镜像</button>
-              <button type="button" class="link-btn" @click="form.pypi_mirror = ''">使用官方源</button>
-            </div>
+            <label class="field-label">PyPI 依赖镜像</label>
+            <select v-model="form.pypi_mirror" class="select">
+              <option value="tsinghua">清华镜像源（推荐）</option>
+              <option value="default">PyPI 官方源</option>
+            </select>
+            <span class="field-hint font-mono">
+              {{
+                form.pypi_mirror === 'default'
+                  ? '使用官方默认索引地址'
+                  : 'https://pypi.tuna.tsinghua.edu.cn/simple'
+              }}
+            </span>
           </div>
           <div class="form-field">
             <label class="field-label">Python 下载镜像（可选）</label>

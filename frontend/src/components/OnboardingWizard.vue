@@ -32,15 +32,14 @@ const envStore = useEnvStore()
 const step = ref<1 | 2 | 3>(1)
 const hfMode = ref<'mirror' | 'official' | 'custom'>('mirror')
 const customHfEndpoint = ref('')
-const pypiMode = ref<'tsinghua' | 'official' | 'custom'>('tsinghua')
-const customPypiMirror = ref('')
+const pypiMode = ref<'tsinghua' | 'default'>('tsinghua')
 const installLogs = ref<LogLine[]>([])
 const ackUnsupported = ref(false)
 const saving = ref(false)
 
 let unsubLog: (() => void) | null = null
 
-const TSINGHUA_PYPI = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+const TSINGHUA_PYPI_URL = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 const HF_MIRROR = 'https://hf-mirror.com'
 const HF_OFFICIAL = 'https://huggingface.co'
 
@@ -50,11 +49,9 @@ const resolvedHfEndpoint = computed(() => {
   return customHfEndpoint.value.trim() || HF_MIRROR
 })
 
-const resolvedPypiMirror = computed(() => {
-  if (pypiMode.value === 'tsinghua') return TSINGHUA_PYPI
-  if (pypiMode.value === 'official') return ''
-  return customPypiMirror.value.trim()
-})
+const resolvedPypiMirror = computed<'tsinghua' | 'default'>(() =>
+  pypiMode.value === 'default' ? 'default' : 'tsinghua',
+)
 
 const canSkip = computed(() => envStore.archSupported || ackUnsupported.value)
 
@@ -72,14 +69,7 @@ function hydrateMirrors(): void {
   }
 
   const py = (cfg.pypi_mirror || '').trim()
-  if (!py) {
-    pypiMode.value = 'official'
-  } else if (py === TSINGHUA_PYPI) {
-    pypiMode.value = 'tsinghua'
-  } else {
-    pypiMode.value = 'custom'
-    customPypiMirror.value = py
-  }
+  pypiMode.value = py === 'default' ? 'default' : 'tsinghua'
 }
 
 watch(
@@ -120,12 +110,14 @@ async function saveMirrorAndNext(): Promise<void> {
   }
   saving.value = true
   try {
-    await appStore.saveSettings({
+    const ok = await appStore.saveSettings({
       ...appStore.settings,
       hf_endpoint: resolvedHfEndpoint.value,
       pypi_mirror: resolvedPypiMirror.value,
     })
-    step.value = 3
+    if (ok) {
+      step.value = 3
+    }
   } finally {
     saving.value = false
   }
@@ -310,36 +302,22 @@ async function handleSkipLater(): Promise<void> {
 
           <div class="form-field">
             <span class="field-label">PyPI 依赖安装镜像</span>
-            <div class="radio-cards">
+            <div class="radio-cards radio-cards-2">
               <label class="radio-card" :class="{ selected: pypiMode === 'tsinghua' }">
                 <input v-model="pypiMode" type="radio" value="tsinghua" />
                 <div>
                   <div class="radio-title">清华镜像源（推荐）</div>
-                  <div class="radio-desc font-mono">pypi.tuna.tsinghua.edu.cn</div>
+                  <div class="radio-desc font-mono">{{ TSINGHUA_PYPI_URL }}</div>
                 </div>
               </label>
-              <label class="radio-card" :class="{ selected: pypiMode === 'official' }">
-                <input v-model="pypiMode" type="radio" value="official" />
+              <label class="radio-card" :class="{ selected: pypiMode === 'default' }">
+                <input v-model="pypiMode" type="radio" value="default" />
                 <div>
                   <div class="radio-title">PyPI 官方源</div>
                   <div class="radio-desc">使用默认官方索引地址</div>
                 </div>
               </label>
-              <label class="radio-card" :class="{ selected: pypiMode === 'custom' }">
-                <input v-model="pypiMode" type="radio" value="custom" />
-                <div>
-                  <div class="radio-title">自定义镜像源</div>
-                  <div class="radio-desc">填写其他 simple 索引地址</div>
-                </div>
-              </label>
             </div>
-            <input
-              v-if="pypiMode === 'custom'"
-              v-model="customPypiMirror"
-              type="text"
-              class="input"
-              placeholder="例如 https://mirrors.aliyun.com/pypi/simple/"
-            />
           </div>
         </template>
 
@@ -554,6 +532,10 @@ async function handleSkipLater(): Promise<void> {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+}
+
+.radio-cards-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .radio-card {

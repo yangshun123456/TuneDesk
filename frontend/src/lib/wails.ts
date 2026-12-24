@@ -189,6 +189,23 @@ export function offEvent(eventName: EventName): void {
   WailsRuntime.EventsOff(eventName)
 }
 
+export function onFileDrop(
+  callback: (x: number, y: number, paths: string[]) => void,
+  useDropTarget = true,
+): void {
+  if (!isWailsRuntimeAvailable()) {
+    return
+  }
+  WailsRuntime.OnFileDrop(callback, useDropTarget)
+}
+
+export function offFileDrop(): void {
+  if (!isWailsRuntimeAvailable()) {
+    return
+  }
+  WailsRuntime.OnFileDropOff()
+}
+
 // 强类型 DTO 重导出（使用纯类型避免调用方手动 new Wails 生成类）。
 export type Settings = config.Settings
 export type TokenStatus = main.TokenStatus

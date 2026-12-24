@@ -84,6 +84,20 @@ const isServerBusyState = computed(
 )
 
 watch(
+  () => serverForm.value.adapter_id,
+  () => {
+    if (!selectedAdapter.value) {
+      serverForm.value.checkpoint = ''
+    } else if (
+      serverForm.value.checkpoint &&
+      !selectedAdapter.value.checkpoints?.some((c) => c.filename === serverForm.value.checkpoint)
+    ) {
+      serverForm.value.checkpoint = ''
+    }
+  },
+)
+
+watch(
   () => chatStore.currentSession,
   (sess) => {
     if (sess && sess.system_prompt) {

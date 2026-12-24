@@ -92,14 +92,46 @@ const latestValPoint = computed(() => {
   return null
 })
 
+const lastTrainTaskId = ref('')
+const runTaskIdMap = ref<Record<string, string>>({})
+
+watch(
+  () => tasksStore.activeTask,
+  (active) => {
+    if (active?.kind === 'train') {
+      lastTrainTaskId.value = active.id
+      if (trainStore.activeRunId) {
+        runTaskIdMap.value = {
+          ...runTaskIdMap.value,
+          [trainStore.activeRunId]: active.id,
+        }
+      }
+    }
+  },
+  { immediate: true },
+)
+
 const displayLogs = computed(() => {
+  if (selectedRunId.value) {
+    const mappedTaskId = runTaskIdMap.value[selectedRunId.value]
+    if (mappedTaskId) {
+      return tasksStore.logsByTask[mappedTaskId] ?? []
+    }
+    if (
+      tasksStore.activeTask?.kind === 'train' &&
+      selectedRunId.value === trainStore.activeRunId
+    ) {
+      return tasksStore.logsByTask[tasksStore.activeTask.id] ?? []
+    }
+    return []
+  }
   if (tasksStore.activeTask?.kind === 'train') {
     return tasksStore.logsByTask[tasksStore.activeTask.id] ?? []
   }
-  if (selectedRunId.value && tasksStore.logsByTask[selectedRunId.value]) {
-    return tasksStore.logsByTask[selectedRunId.value]
+  if (lastTrainTaskId.value) {
+    return tasksStore.logsByTask[lastTrainTaskId.value] ?? []
   }
-  return tasksStore.activeLogs
+  return []
 })
 
 const resumeCheckpoints = computed(() => {
@@ -219,6 +251,13 @@ async function handleStartTrain(): Promise<void> {
   const runId = await trainStore.startTrain(payload)
   if (runId) {
     selectedRunId.value = runId
+    if (tasksStore.activeTask?.kind === 'train') {
+      lastTrainTaskId.value = tasksStore.activeTask.id
+      runTaskIdMap.value = {
+        ...runTaskIdMap.value,
+        [runId]: tasksStore.activeTask.id,
+      }
+    }
     workbench.notify('微调训练已启动', 'ok')
     return
   }
