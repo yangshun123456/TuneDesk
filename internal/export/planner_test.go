@@ -1,9 +1,11 @@
 package export
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
+	"text/template"
 
 	"mlx-workbench/internal/errorsx"
 )
@@ -309,6 +311,88 @@ func TestBuildModelfile(t *testing.T) {
 				if strings.Contains(got, sub) {
 					t.Fatalf("Modelfile unexpectedly contains %q:\n%s", sub, got)
 				}
+			}
+		})
+	}
+}
+
+func extractTemplateBody(t *testing.T, modelfile string) string {
+	t.Helper()
+	const startMarker = "TEMPLATE \"\"\""
+	const endMarker = "\"\"\"\n"
+	start := strings.Index(modelfile, startMarker)
+	if start < 0 {
+		t.Fatalf("missing TEMPLATE block in:\n%s", modelfile)
+	}
+	rest := modelfile[start+len(startMarker):]
+	end := strings.Index(rest, endMarker)
+	if end < 0 {
+		t.Fatalf("unterminated TEMPLATE block in:\n%s", modelfile)
+	}
+	return rest[:end]
+}
+
+func TestBuildModelfile_GemmaAndMistralTemplates(t *testing.T) {
+	type msg struct{ Role, Content string }
+	type tplData struct {
+		System   string
+		Messages []msg
+	}
+	data := tplData{
+		System: "SYS-PROMPT",
+		Messages: []msg{
+			{Role: "user", Content: "hi"},
+			{Role: "assistant", Content: "hello"},
+			{Role: "user", Content: "bye"},
+		},
+	}
+
+	// Gemma：模板引用 .System 一次，且仅在首条 user 轮次前渲染一次
+	gemmaMF := BuildModelfile("/tmp/gemma.gguf", "gemma2", "SYS-PROMPT")
+	gemmaTpl := extractTemplateBody(t, gemmaMF)
+	if got := strings.Count(gemmaTpl, ".System"); got != 1 {
+		t.Fatalf("gemma template should reference .System once, got %d:\n%s", got, gemmaTpl)
+	}
+	tmpl, err := template.New("gemma").Parse(gemmaTpl)
+	if err != nil {
+		t.Fatalf("parse gemma template failed: %v\n%s", err, gemmaTpl)
+	}
+	var gemmaOut bytes.Buffer
+	if err := tmpl.Execute(&gemmaOut, data); err != nil {
+		t.Fatalf("execute gemma template failed: %v", err)
+	}
+	if got := strings.Count(gemmaOut.String(), "SYS-PROMPT"); got != 1 {
+		t.Fatalf("expected SYS-PROMPT rendered once in gemma output, got %d:\n%s", got, gemmaOut.String())
+	}
+	if !strings.Contains(gemmaOut.String(), "<start_of_turn>user\nSYS-PROMPT\n\nhi<end_of_turn>") {
+		t.Fatalf("unexpected gemma rendered output:\n%s", gemmaOut.String())
+	}
+
+	// Mistral / Mixtral：模板内仅一对 [INST] / [/INST]，渲染结果无嵌套 [INST]
+	for _, mt := range []string{"mistral", "mixtral"} {
+		t.Run(mt, func(t *testing.T) {
+			mf := BuildModelfile("/tmp/"+mt+".gguf", mt, "SYS-PROMPT")
+			tplBody := extractTemplateBody(t, mf)
+			if openCount, closeCount := strings.Count(tplBody, "[INST]"), strings.Count(tplBody, "[/INST]"); openCount != 1 || closeCount != 1 {
+				t.Fatalf("%s template expected 1 [INST] and 1 [/INST], got %d/%d:\n%s", mt, openCount, closeCount, tplBody)
+			}
+			mTmpl, err := template.New(mt).Parse(tplBody)
+			if err != nil {
+				t.Fatalf("parse %s template failed: %v\n%s", mt, err, tplBody)
+			}
+			var out bytes.Buffer
+			if err := mTmpl.Execute(&out, data); err != nil {
+				t.Fatalf("execute %s template failed: %v", mt, err)
+			}
+			rendered := out.String()
+			if got := strings.Count(rendered, "SYS-PROMPT"); got != 1 {
+				t.Fatalf("%s expected SYS-PROMPT rendered once, got %d:\n%s", mt, got, rendered)
+			}
+			if openCount, closeCount := strings.Count(rendered, "[INST]"), strings.Count(rendered, "[/INST]"); openCount != 2 || closeCount != 2 {
+				t.Fatalf("%s rendered expected 2 balanced [INST]/[/INST] pairs, got %d/%d:\n%s", mt, openCount, closeCount, rendered)
+			}
+			if !strings.HasPrefix(rendered, "[INST] SYS-PROMPT\n\nhi [/INST]") {
+				t.Fatalf("%s unexpected rendered output:\n%s", mt, rendered)
 			}
 		})
 	}

@@ -243,7 +243,7 @@ func BuildModelfile(ggufPath, modelType, systemPrompt string) string {
 		b.WriteString("PARAMETER top_p 0.9\n")
 	case strings.Contains(mt, "gemma"):
 		b.WriteString("# Gemma 对话模板与默认参数\n")
-		b.WriteString("TEMPLATE \"\"\"{{- range .Messages }}<start_of_turn>{{ if eq .Role \"assistant\" }}model{{ else }}{{ .Role }}{{ end }}\n{{ .Content }}<end_of_turn>\n{{ end }}<start_of_turn>model\n\"\"\"\n")
+		b.WriteString("TEMPLATE \"\"\"{{- $sys := .System }}{{- range .Messages }}{{- if eq .Role \"user\" }}<start_of_turn>user\n{{ if $sys }}{{ $sys }}\n\n{{ $sys = \"\" }}{{ end }}{{ .Content }}<end_of_turn>\n{{ else if eq .Role \"assistant\" }}<start_of_turn>model\n{{ .Content }}<end_of_turn>\n{{ end }}{{- end }}<start_of_turn>model\n\"\"\"\n")
 		b.WriteString("PARAMETER stop \"<end_of_turn>\"\n")
 		b.WriteString("PARAMETER temperature 0.7\n")
 		b.WriteString("PARAMETER top_p 0.9\n")
@@ -255,7 +255,7 @@ func BuildModelfile(ggufPath, modelType, systemPrompt string) string {
 		b.WriteString("PARAMETER top_p 0.95\n")
 	case strings.Contains(mt, "mistral") || strings.Contains(mt, "mixtral"):
 		b.WriteString("# Mistral / Mixtral 对话模板与默认参数\n")
-		b.WriteString("TEMPLATE \"\"\"{{- if .System }}[INST] {{ .System }}\n\n{{ end }}{{- range .Messages }}{{ if eq .Role \"user\" }}[INST] {{ .Content }} [/INST]{{ else if eq .Role \"assistant\" }} {{ .Content }}</s>{{ end }}{{ end }}\"\"\"\n")
+		b.WriteString("TEMPLATE \"\"\"{{- $sys := .System }}{{- range .Messages }}{{- if eq .Role \"user\" }}[INST] {{ if $sys }}{{ $sys }}\n\n{{ $sys = \"\" }}{{ end }}{{ .Content }} [/INST]{{ else if eq .Role \"assistant\" }} {{ .Content }}</s>{{ end }}{{- end }}\"\"\"\n")
 		b.WriteString("PARAMETER temperature 0.7\n")
 		b.WriteString("PARAMETER top_p 0.9\n")
 	default:

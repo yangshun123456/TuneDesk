@@ -620,6 +620,77 @@ func TestStartExport_CleanupBehaviorOnFailureAndCancel(t *testing.T) {
 			t.Fatalf("expected failed export job, err=%v jobs=%+v", err, jobs)
 		}
 	})
+
+	t.Run("cancel racing with final step exit 0 stops native_f16 without committing gguf", func(t *testing.T) {
+		te := newTestExportEnv(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		te.svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+			tempHFDir := flagValue(spec.Args, "--save-path")
+			ggufName := flagValue(spec.Args, "--gguf-path")
+			createFile(t, filepath.Join(tempHFDir, ggufName), "should-not-commit")
+			cancel()
+			return nil
+		}
+
+		jobID, err := te.svc.StartExport(ctx, ExportRequest{
+			BaseModelID: te.llamaModelID,
+			Target:      TargetF16,
+			OutputName:  "race-native",
+			OutputDir:   te.outDir,
+			CleanupTemp: true,
+		})
+		if err != nil {
+			t.Fatalf("StartExport failed: %v", err)
+		}
+		te.waitHeavyDone(t)
+
+		assertNoGGUFArtifacts(t, te.outDir)
+		jobs, err := te.svc.ListJobs()
+		if err != nil || len(jobs) != 1 || jobs[0].ID != jobID || jobs[0].Status != "stopped" {
+			t.Fatalf("expected stopped job on cancel race (native_f16), err=%v jobs=%+v", err, jobs)
+		}
+		if _, err := os.Stat(jobs[0].OutputPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("final gguf %q should not exist after cancel race, stat err=%v", jobs[0].OutputPath, err)
+		}
+	})
+
+	t.Run("cancel racing with final step exit 0 stops llama_cpp without committing gguf", func(t *testing.T) {
+		te := newTestExportEnv(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		te.svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+			switch spec.Cmd {
+			case te.mlxPython:
+				createFile(t, filepath.Join(flagValue(spec.Args, "--save-path"), "model.safetensors"), "fp16")
+			case te.ggufPython:
+				createFile(t, flagValue(spec.Args, "--outfile"), "f16-gguf")
+			case te.llamaQuantize:
+				createFile(t, spec.Args[1], "should-not-commit")
+				cancel()
+			}
+			return nil
+		}
+
+		jobID, err := te.svc.StartExport(ctx, ExportRequest{
+			BaseModelID: te.qwen4ModelID,
+			Target:      TargetQ4KM,
+			OutputName:  "race-llamacpp",
+			OutputDir:   te.outDir,
+			CleanupTemp: true,
+		})
+		if err != nil {
+			t.Fatalf("StartExport failed: %v", err)
+		}
+		te.waitHeavyDone(t)
+
+		assertNoGGUFArtifacts(t, te.outDir)
+		jobs, err := te.svc.ListJobs()
+		if err != nil || len(jobs) != 1 || jobs[0].ID != jobID || jobs[0].Status != "stopped" {
+			t.Fatalf("expected stopped job on cancel race (llama_cpp), err=%v jobs=%+v", err, jobs)
+		}
+		if _, err := os.Stat(jobs[0].OutputPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("final gguf %q should not exist after cancel race, stat err=%v", jobs[0].OutputPath, err)
+		}
+	})
 }
 
 func assertNoGGUFArtifacts(t *testing.T, outDir string) {

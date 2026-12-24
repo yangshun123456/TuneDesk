@@ -375,6 +375,10 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 				return
 			}
 			tracker.update(0.95, "正在完成 GGUF 输出文件提交...")
+			if err := exportCtx.Err(); err != nil {
+				failOrStop(err, nil, "提交原生导出 GGUF")
+				return
+			}
 			if err := commitGGUF(srcGGUF, finalPartPath, finalGGUFPath); err != nil {
 				failOrStop(err, nil, "写入目标 GGUF 文件")
 				return
@@ -470,6 +474,10 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 
 		if err := ensureNonEmptyFile(finalPartPath); err != nil {
 			failOrStop(fmt.Errorf("导出完成但产物文件无效: %w", err), nil, "校验最终 GGUF")
+			return
+		}
+		if err := exportCtx.Err(); err != nil {
+			failOrStop(err, nil, "提交最终 GGUF")
 			return
 		}
 		if err := os.Rename(finalPartPath, finalGGUFPath); err != nil {
