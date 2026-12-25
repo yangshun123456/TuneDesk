@@ -117,7 +117,13 @@ func createAndAssignJob(pid int) (syscall.Handle, error) {
 			LimitFlags: jobObjectLimitKillOnJobClose,
 		},
 	}
-	ok, _, callErr := procSetInformationJobObject.Call(
+	if err := procSetInformationJobObject.Find(); err != nil {
+		_ = syscall.CloseHandle(job)
+		return 0, fmt.Errorf("查找 SetInformationJobObject 失败: %w", err)
+	}
+	// 先 Find 再直接通过 syscall.SyscallN 传入 &info，遵循 unsafe.Pointer 规则 (4)，避免 LazyProc.Call 触发 safepoint。
+	ok, _, callErr := syscall.SyscallN(
+		procSetInformationJobObject.Addr(),
 		uintptr(job),
 		uintptr(jobObjectExtendedLimitInformation),
 		uintptr(unsafe.Pointer(&info)),
@@ -125,7 +131,7 @@ func createAndAssignJob(pid int) (syscall.Handle, error) {
 	)
 	if ok == 0 {
 		_ = syscall.CloseHandle(job)
-		return 0, callErr
+		return 0, fmt.Errorf("SetInformationJobObject 调用失败: %w", callErr)
 	}
 
 	procHandle, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(pid))
