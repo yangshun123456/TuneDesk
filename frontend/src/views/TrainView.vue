@@ -307,19 +307,36 @@ async function applyPreset(preset: 'conservative' | 'balanced' | 'quality'): Pro
     form.value.dataset_id,
   )
   if (cfg) {
+    const nextProvider = envStore.isTorch ? envStore.provider || cfg.provider : cfg.provider
+    let nextMode = cfg.mode
+    if (nextMode === 'qlora' && !canQLoRA.value) {
+      nextMode = 'lora'
+    } else if (nextMode === 'dora' && !canDoRA.value) {
+      nextMode = 'lora'
+    }
+    let nextDtype = cfg.dtype || ''
+    if (nextDtype === 'bf16' && !canBF16.value) {
+      nextDtype = ''
+    } else if (nextDtype === 'fp16' && !canFP16.value) {
+      nextDtype = ''
+    }
+    const adjusted =
+      nextMode !== cfg.mode ||
+      nextDtype !== (cfg.dtype || '') ||
+      nextProvider !== cfg.provider
+
     suppressEstimateWatch = true
     form.value = {
       ...cfg,
       name: prevName || cfg.name,
       parent_run_id: prevParentRun,
       parent_checkpoint: prevParentCkpt,
-      provider: envStore.isTorch ? envStore.provider || cfg.provider : cfg.provider,
-      dtype: cfg.dtype || '',
+      mode: nextMode,
+      provider: nextProvider,
+      dtype: nextDtype,
     }
-    if (form.value.mode === 'qlora' && !canQLoRA.value) {
-      form.value.mode = 'lora'
-    } else if (form.value.mode === 'dora' && !canDoRA.value) {
-      form.value.mode = 'lora'
+    if (adjusted) {
+      await trainStore.estimateMemory({ ...form.value })
     }
     window.setTimeout(() => {
       suppressEstimateWatch = false

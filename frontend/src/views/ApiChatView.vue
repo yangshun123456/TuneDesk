@@ -580,14 +580,15 @@ async function submitCurate(): Promise<void> {
             </div>
           </div>
           <div class="form-field gpu-layers-field">
-            <label class="field-label" title="-1 自动将全部层卸载到 GPU，0 为纯 CPU">GPU 层数</label>
+            <label class="field-label" title="-1 或留空自动将全部层卸载到 GPU">GPU 层数</label>
             <input
               v-model.number="serverForm.gpu_layers"
               type="number"
               min="-1"
               class="input input-sm tabular-nums"
+              placeholder="-1 自动"
               :disabled="isServerRunning"
-              title="-1 自动将全部层卸载到 GPU，0 为纯 CPU"
+              title="-1 或留空自动将全部层卸载到 GPU"
             />
           </div>
         </template>

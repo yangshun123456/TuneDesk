@@ -519,10 +519,10 @@ async function handleImportOllama(): Promise<void> {
           <div v-if="missingGGUFVenv" class="dep-row">
             <div class="dep-info">
               <div class="dep-title">
-                {{ envStore.isTorch ? 'GGUF 转换运行环境准备' : '缺少独立 gguf-venv 转换环境' }}
+                {{ envStore.isTorch ? '缺少 GGUF 转换 Python 依赖（torch-venv）' : '缺少独立 gguf-venv 转换环境' }}
               </div>
               <div v-if="envStore.isTorch" class="field-hint">
-                复用 torch-venv 并自动下载 convert_hf_to_gguf.py；如需隔离环境也可手动安装 gguf-venv。
+                复用 torch-venv 并向其补装 gguf / sentencepiece 等 Python 转换依赖。
               </div>
               <div v-else class="field-hint">
                 将创建独立隔离环境安装 gguf / torch / sentencepiece 等依赖，不会污染 mlx-venv 训练环境。
@@ -530,26 +530,22 @@ async function handleImportOllama(): Promise<void> {
             </div>
             <div class="dep-actions">
               <button
-                v-if="envStore.isTorch"
                 type="button"
                 class="btn btn-sm btn-primary"
-                :disabled="envStore.downloadingGGUFScript"
-                @click="handleDownloadGGUFScript"
-              >
-                <Loader2 v-if="envStore.downloadingGGUFScript" :size="12" class="spin" />
-                <Download v-else :size="12" />
-                <span>下载 convert_hf_to_gguf.py</span>
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :class="envStore.isTorch ? 'btn-secondary' : 'btn-primary'"
                 :disabled="envStore.installingGGUF"
                 @click="handleInstallGGUFVenv"
               >
                 <Loader2 v-if="envStore.installingGGUF" :size="12" class="spin" />
                 <Download v-else :size="12" />
-                <span>{{ envStore.installingGGUF ? '正在安装…' : '一键安装 gguf-venv' }}</span>
+                <span>
+                  {{
+                    envStore.installingGGUF
+                      ? '正在安装…'
+                      : envStore.isTorch
+                        ? '一键补装 GGUF 依赖'
+                        : '一键安装 gguf-venv'
+                  }}
+                </span>
               </button>
             </div>
           </div>
