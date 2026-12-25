@@ -296,3 +296,56 @@ func TestServiceSendChatStream_RAGRetrieverCanceled(t *testing.T) {
 		t.Fatalf("expected no dangling user message when retrieval canceled, got %+v", msgs)
 	}
 }
+
+func TestServiceSendChatStream_SystemPromptSetUpdatesAndClears(t *testing.T) {
+	svc, _, _, getPayloads := startFakeChatService(t)
+	sess, err := svc.CreateSession("提示词同步测试", "旧的严谨助手", "org/model")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 显式更新系统提示词（SystemPromptSet=true）应覆盖上游请求并持久化到 SQLite。
+	if _, err := svc.SendChatStream(context.Background(), ChatRequest{
+		SessionID:       sess.ID,
+		Prompt:          "你好",
+		SystemPrompt:    "你是弱智吧吧友。",
+		SystemPromptSet: true,
+	}, nil); err != nil {
+		t.Fatalf("SendChatStream update failed: %v", err)
+	}
+	stored, err := svc.getSession(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.SystemPrompt != "你是弱智吧吧友。" {
+		t.Fatalf("expected persisted system_prompt updated, got %q", stored.SystemPrompt)
+	}
+	payloads := getPayloads()
+	if len(payloads) != 1 || len(payloads[0].Messages) == 0 || payloads[0].Messages[0].Role != "system" || payloads[0].Messages[0].Content != "你是弱智吧吧友。" {
+		t.Fatalf("expected updated system message sent upstream, got %+v", payloads)
+	}
+
+	// 2) 显式清空系统提示词（SystemPromptSet=true 且 SystemPrompt=""）不得回退旧值，且应清空数据库。
+	if _, err := svc.SendChatStream(context.Background(), ChatRequest{
+		SessionID:       sess.ID,
+		Prompt:          "再聊一句",
+		SystemPrompt:    "",
+		SystemPromptSet: true,
+	}, nil); err != nil {
+		t.Fatalf("SendChatStream clear failed: %v", err)
+	}
+	stored, err = svc.getSession(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.SystemPrompt != "" {
+		t.Fatalf("expected persisted system_prompt cleared, got %q", stored.SystemPrompt)
+	}
+	payloads = getPayloads()
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 upstream requests, got %d", len(payloads))
+	}
+	if len(payloads[1].Messages) > 0 && payloads[1].Messages[0].Role == "system" {
+		t.Fatalf("expected no system message after explicit clear, got %+v", payloads[1].Messages)
+	}
+}

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
-import { AlertCircle, CheckCircle2, Info, Sparkles, X } from 'lucide-vue-next'
+import { AlertCircle, CheckCircle2, Info, Maximize2, Minimize2, Sparkles, X } from 'lucide-vue-next'
 import ErrorCard from '@/components/ErrorCard.vue'
 import MutexModal from '@/components/MutexModal.vue'
 import OnboardingWizard from '@/components/OnboardingWizard.vue'
 import Sidebar from '@/components/Sidebar.vue'
 import { formatTaskKind } from '@/lib/format'
-import type { ActiveTaskInfo } from '@/lib/wails'
+import { isWindowMaximised, toggleWindowMaximise, type ActiveTaskInfo } from '@/lib/wails'
 import {
   WORKBENCH_KEY,
   type ExportIntent,
@@ -28,6 +28,7 @@ import KnowledgeView from '@/views/KnowledgeView.vue'
 import ModelsView from '@/views/ModelsView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import TrainView from '@/views/TrainView.vue'
+import VoiceView from '@/views/VoiceView.vue'
 
 interface ToastItem {
   id: number
@@ -46,6 +47,32 @@ const chatStore = useChatStore()
 const bootstrapped = ref(false)
 const wizardDismissed = ref(false)
 const manualOnboarding = ref(false)
+const windowMaximised = ref(false)
+let maxSyncTimer: number | undefined
+
+async function syncWindowMaximised(): Promise<void> {
+  try {
+    windowMaximised.value = await isWindowMaximised()
+  } catch {
+    // 忽略窗口状态查询异常
+  }
+}
+
+function handleToggleMaximise(): void {
+  toggleWindowMaximise()
+  if (maxSyncTimer !== undefined) {
+    window.clearTimeout(maxSyncTimer)
+  }
+  maxSyncTimer = window.setTimeout(() => {
+    void syncWindowMaximised()
+  }, 160)
+}
+
+function handleTopbarDblClick(event: MouseEvent): void {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('.no-drag, button, a, input, select, textarea')) return
+  handleToggleMaximise()
+}
 
 // 跨页跳转预填意图
 const pendingTrainIntent = ref<TrainIntent | null>(null)
@@ -183,6 +210,8 @@ const pageMeta = computed<{ title: string; subtitle: string }>(() => {
       return { title: '训练数据', subtitle: 'JSONL 逐行校验、切分、Token 分布分析与样本合并' }
     case 'kb':
       return { title: '知识库', subtitle: '本地文档切片导入、BM25 与语义向量混合检索（RRF）' }
+    case 'voice':
+      return { title: '语音工具', subtitle: '本地隔离运行 ASR 语音转文字（faster-whisper）与 TTS 文字转语音（Kokoro）' }
     case 'train':
       return { title: '微调训练', subtitle: '显存估算预警、超参数预设、实时 Loss 曲线与续训' }
     case 'adapters':
@@ -227,10 +256,7 @@ const pageMeta = computed<{ title: string; subtitle: string }>(() => {
 function handleOnboardingDone(): void {
   manualOnboarding.value = false
   wizardDismissed.value = true
-  notify(
-    envStore.isTorch ? '环境准备完成，欢迎使用本地微调工作台' : '环境准备完成，欢迎使用 MLX 工作台',
-    'ok',
-  )
+  notify('环境准备完成，欢迎使用 TuneDesk', 'ok')
 }
 
 function handleOnboardingSkip(): void {
@@ -240,7 +266,9 @@ function handleOnboardingSkip(): void {
 
 onMounted(async () => {
   appStore.setRoute('models')
+  window.addEventListener('resize', syncWindowMaximised)
   await appStore.init()
+  void syncWindowMaximised()
   if (appStore.error?.code === 'init_failed') {
     bootstrapped.value = true
     return
@@ -257,6 +285,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('resize', syncWindowMaximised)
+  if (maxSyncTimer !== undefined) {
+    window.clearTimeout(maxSyncTimer)
+  }
   appStore.dispose()
   tasksStore.dispose()
   modelsStore.dispose()
@@ -278,7 +310,7 @@ onUnmounted(() => {
     />
 
     <main class="workspace">
-      <header class="topbar drag-region">
+      <header class="topbar drag-region" @dblclick="handleTopbarDblClick">
         <div class="topbar-heading">
           <h1 class="topbar-title">{{ pageMeta.title }}</h1>
           <span class="topbar-sub">{{ pageMeta.subtitle }}</span>
@@ -298,6 +330,16 @@ onUnmounted(() => {
             <span>启动向导</span>
           </button>
           <span class="topbar-version tabular-nums">v{{ appStore.version }}</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon topbar-win-btn"
+            :title="windowMaximised ? '还原窗口' : '最大化窗口'"
+            :aria-label="windowMaximised ? '还原窗口' : '最大化窗口'"
+            @click="handleToggleMaximise"
+          >
+            <Minimize2 v-if="windowMaximised" :size="13" />
+            <Maximize2 v-else :size="13" />
+          </button>
         </div>
       </header>
 
@@ -326,6 +368,7 @@ onUnmounted(() => {
         <ModelsView v-if="appStore.currentRoute === 'home' || appStore.currentRoute === 'models'" />
         <DatasetsView v-else-if="appStore.currentRoute === 'datasets'" />
         <KnowledgeView v-else-if="appStore.currentRoute === 'kb'" />
+        <VoiceView v-else-if="appStore.currentRoute === 'voice'" />
         <TrainView v-else-if="appStore.currentRoute === 'train'" />
         <AdaptersView v-else-if="appStore.currentRoute === 'adapters'" />
         <ExportView v-else-if="appStore.currentRoute === 'export'" />
@@ -449,5 +492,10 @@ onUnmounted(() => {
   width: 20px;
   height: 20px;
   margin-left: 2px;
+}
+
+.topbar-win-btn {
+  width: 26px;
+  height: 26px;
 }
 </style>

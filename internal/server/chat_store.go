@@ -34,16 +34,17 @@ type Citation struct {
 
 // ChatMessage 描述 chat_messages 表中的一条对话消息记录。
 type ChatMessage struct {
-	ID         string     `json:"id"`
-	SessionID  string     `json:"session_id"`
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	Reasoning  string     `json:"reasoning"`
-	TTFTMs     int64      `json:"ttft_ms"`
-	TokPerSec  float64    `json:"tok_per_sec"`
-	ModelLabel string     `json:"model_label"`
-	Citations  []Citation `json:"citations,omitempty"`
-	CreatedAt  int64      `json:"created_at"`
+	ID          string           `json:"id"`
+	SessionID   string           `json:"session_id"`
+	Role        string           `json:"role"`
+	Content     string           `json:"content"`
+	Reasoning   string           `json:"reasoning"`
+	TTFTMs      int64            `json:"ttft_ms"`
+	TokPerSec   float64          `json:"tok_per_sec"`
+	ModelLabel  string           `json:"model_label"`
+	Citations   []Citation       `json:"citations,omitempty"`
+	Attachments []ChatAttachment `json:"attachments,omitempty"`
+	CreatedAt   int64            `json:"created_at"`
 }
 
 // ListSessions 按最近更新时间倒序返回全部聊天会话。
@@ -134,7 +135,33 @@ func (s *Service) RenameSession(id, title string) error {
 	return nil
 }
 
-// DeleteSession 删除指定会话（依托 SQLite 外键 ON DELETE CASCADE 级联清理消息）。
+func (s *Service) updateSessionSystemPrompt(id, systemPrompt string) error {
+	if s.db == nil {
+		return errors.New("数据库未初始化")
+	}
+	cleanID := strings.TrimSpace(id)
+	cleanPrompt := strings.TrimSpace(systemPrompt)
+	if cleanID == "" {
+		return errors.New("会话 ID 不能为空")
+	}
+	res, err := s.db.SQL().Exec(
+		`UPDATE chat_sessions SET system_prompt = ?, updated_at = ? WHERE id = ?`,
+		nullIfEmpty(cleanPrompt), time.Now().UnixMilli(), cleanID,
+	)
+	if err != nil {
+		return fmt.Errorf("更新会话系统提示词失败: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("检查系统提示词更新结果失败: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("未找到会话记录: %s", cleanID)
+	}
+	return nil
+}
+
+// DeleteSession 删除指定会话（依托 SQLite 外键 ON DELETE CASCADE 级联清理消息）并同步删除对应图片文件。
 func (s *Service) DeleteSession(id string) error {
 	if s.db == nil {
 		return errors.New("数据库未初始化")
@@ -143,6 +170,7 @@ func (s *Service) DeleteSession(id string) error {
 	if cleanID == "" {
 		return errors.New("会话 ID 不能为空")
 	}
+	imageFiles := s.collectSessionImageFiles(cleanID)
 	res, err := s.db.SQL().Exec(`DELETE FROM chat_sessions WHERE id = ?`, cleanID)
 	if err != nil {
 		return fmt.Errorf("删除会话失败: %w", err)
@@ -154,6 +182,7 @@ func (s *Service) DeleteSession(id string) error {
 	if affected == 0 {
 		return fmt.Errorf("未找到会话记录: %s", cleanID)
 	}
+	s.removeChatImageFiles(imageFiles)
 	return nil
 }
 
@@ -167,7 +196,7 @@ func (s *Service) ListMessages(sessionID string) ([]ChatMessage, error) {
 		return nil, errors.New("会话 ID 不能为空")
 	}
 	rows, err := s.db.SQL().Query(
-		`SELECT id, session_id, role, content, COALESCE(reasoning, ''), COALESCE(ttft_ms, 0), COALESCE(tok_per_sec, 0), COALESCE(model_label, ''), COALESCE(citations_json, ''), created_at
+		`SELECT id, session_id, role, content, COALESCE(reasoning, ''), COALESCE(ttft_ms, 0), COALESCE(tok_per_sec, 0), COALESCE(model_label, ''), COALESCE(citations_json, ''), COALESCE(attachments_json, ''), created_at
 		 FROM chat_messages
 		 WHERE session_id = ?
 		 ORDER BY created_at ASC, rowid ASC`,
@@ -182,13 +211,20 @@ func (s *Service) ListMessages(sessionID string) ([]ChatMessage, error) {
 	for rows.Next() {
 		var m ChatMessage
 		var citationsRaw string
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.Reasoning, &m.TTFTMs, &m.TokPerSec, &m.ModelLabel, &citationsRaw, &m.CreatedAt); err != nil {
+		var attachmentsRaw string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.Reasoning, &m.TTFTMs, &m.TokPerSec, &m.ModelLabel, &citationsRaw, &attachmentsRaw, &m.CreatedAt); err != nil {
 			return nil, fmt.Errorf("读取聊天消息失败: %w", err)
 		}
 		if strings.TrimSpace(citationsRaw) != "" {
 			var parsed []Citation
 			if err := json.Unmarshal([]byte(citationsRaw), &parsed); err == nil && len(parsed) > 0 {
 				m.Citations = parsed
+			}
+		}
+		if strings.TrimSpace(attachmentsRaw) != "" {
+			var parsedAtt []ChatAttachment
+			if err := json.Unmarshal([]byte(attachmentsRaw), &parsedAtt); err == nil && len(parsedAtt) > 0 {
+				m.Attachments = parsedAtt
 			}
 		}
 		messages = append(messages, m)
@@ -199,7 +235,7 @@ func (s *Service) ListMessages(sessionID string) ([]ChatMessage, error) {
 	return messages, nil
 }
 
-// ClearSession 清空指定会话下的全部消息，同时保留会话本身。
+// ClearSession 清空指定会话下的全部消息，同时保留会话本身并清理落盘图片。
 func (s *Service) ClearSession(sessionID string) error {
 	if s.db == nil {
 		return errors.New("数据库未初始化")
@@ -208,6 +244,7 @@ func (s *Service) ClearSession(sessionID string) error {
 	if cleanID == "" {
 		return errors.New("会话 ID 不能为空")
 	}
+	imageFiles := s.collectSessionImageFiles(cleanID)
 	tx, err := s.db.SQL().Begin()
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
@@ -233,7 +270,35 @@ func (s *Service) ClearSession(sessionID string) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交清空事务失败: %w", err)
 	}
+	s.removeChatImageFiles(imageFiles)
 	return nil
+}
+
+func (s *Service) collectSessionImageFiles(sessionID string) []string {
+	rows, err := s.db.SQL().Query(
+		`SELECT COALESCE(attachments_json, '') FROM chat_messages WHERE session_id = ? AND attachments_json IS NOT NULL AND attachments_json != ''`,
+		sessionID,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var atts []ChatAttachment
+		if err := json.Unmarshal([]byte(raw), &atts); err == nil {
+			for _, a := range atts {
+				if strings.TrimSpace(a.FileName) != "" {
+					names = append(names, a.FileName)
+				}
+			}
+		}
+	}
+	return names
 }
 
 func (s *Service) getSession(sessionID string) (ChatSession, error) {
@@ -273,15 +338,23 @@ func (s *Service) appendMessage(msg ChatMessage) (ChatMessage, error) {
 		}
 		citationsJSON = string(raw)
 	}
+	var attachmentsJSON any
+	if len(msg.Attachments) > 0 {
+		raw, err := json.Marshal(msg.Attachments)
+		if err != nil {
+			return ChatMessage{}, fmt.Errorf("序列化图片附件失败: %w", err)
+		}
+		attachmentsJSON = string(raw)
+	}
 	tx, err := s.db.SQL().Begin()
 	if err != nil {
 		return ChatMessage{}, fmt.Errorf("开启消息写入事务失败: %w", err)
 	}
 	_, err = tx.Exec(
-		`INSERT INTO chat_messages (id, session_id, role, content, reasoning, ttft_ms, tok_per_sec, model_label, citations_json, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO chat_messages (id, session_id, role, content, reasoning, ttft_ms, tok_per_sec, model_label, citations_json, attachments_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Role, msg.Content, nullIfEmpty(msg.Reasoning),
-		nullableInt64(msg.TTFTMs), nullableFloat64(msg.TokPerSec), nullIfEmpty(msg.ModelLabel), citationsJSON, msg.CreatedAt,
+		nullableInt64(msg.TTFTMs), nullableFloat64(msg.TokPerSec), nullIfEmpty(msg.ModelLabel), citationsJSON, attachmentsJSON, msg.CreatedAt,
 	)
 	if err != nil {
 		_ = tx.Rollback()

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -51,11 +52,21 @@ var (
 
 // CheckpointInfo 描述单个 LoRA 检查点权重文件信息。
 type CheckpointInfo struct {
-	Filename  string `json:"filename"`
-	FullPath  string `json:"full_path"`
-	Step      int    `json:"step"`
-	SizeBytes int64  `json:"size_bytes"`
-	IsFinal   bool   `json:"is_final"`
+	Filename  string   `json:"filename"`
+	FullPath  string   `json:"full_path"`
+	Step      int      `json:"step"`
+	SizeBytes int64    `json:"size_bytes"`
+	IsFinal   bool     `json:"is_final"`
+	ValLoss   *float64 `json:"val_loss,omitempty"`
+	TrainLoss *float64 `json:"train_loss,omitempty"`
+	Rank      int      `json:"rank,omitempty"`
+}
+
+// PruneResult 描述按验证损失保留 Top K 检查点后的清理统计。
+type PruneResult struct {
+	Deleted    []string `json:"deleted"`
+	KeptCount  int      `json:"kept_count"`
+	FreedBytes int64    `json:"freed_bytes"`
 }
 
 // AdapterRecord 描述一条 LoRA Adapter 记录及其检查点扫描结果。
@@ -323,6 +334,11 @@ func (s *Service) List() ([]AdapterRecord, error) {
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("遍历 Adapter 列表失败: %w", err)
 	}
+	// 先显式关闭主查询游标，再按 run_id 补充指标，避免 SQLite 单连接池嵌套查询阻塞。
+	_ = rows.Close()
+	for i := range out {
+		s.enrichCheckpointsWithMetrics(out[i].RunID, out[i].Checkpoints)
+	}
 	return out, nil
 }
 
@@ -503,7 +519,8 @@ func (s *Service) DeleteCheckpoint(id, filename string) error {
 
 	if rec.BestCheckpoint == trimmedFile || rec.BestCheckpoint == ref.normName {
 		ckpts, _ := scanCheckpoints(cleanDir)
-		newBest := pickBestCheckpoint(ckpts)
+		s.enrichCheckpointsWithMetrics(rec.RunID, ckpts)
+		newBest := pickBestCheckpointByRankOrLatest(ckpts)
 		if _, err := s.db.SQL().Exec(
 			`UPDATE adapters SET best_checkpoint = ? WHERE id = ?`,
 			nullIfEmpty(newBest),
@@ -513,6 +530,64 @@ func (s *Service) DeleteCheckpoint(id, filename string) error {
 		}
 	}
 	return nil
+}
+
+// PruneCheckpointsKeepTop 按验证损失仅保留排名前 keepTop 的检查点，
+// 始终保留未评估检查点（如外部导入或缺少验证损失的步数），并默认保留最终权重。
+func (s *Service) PruneCheckpointsKeepTop(id string, keepTop int, keepFinal bool) (PruneResult, error) {
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return PruneResult{}, errors.New("Adapter ID 不能为空")
+	}
+	if keepTop <= 0 {
+		keepTop = 3
+	}
+
+	rec, err := s.getAdapter(trimmedID)
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	res := PruneResult{
+		Deleted: make([]string, 0),
+	}
+	rankedCount := 0
+	for _, c := range rec.Checkpoints {
+		if !c.IsFinal && c.ValLoss != nil && c.Rank > 0 {
+			rankedCount++
+		}
+	}
+	// 没有任何可比较的验证损失时，不做任何删除（即使 keepFinal=false 也避免误删最终权重）。
+	if rankedCount == 0 {
+		res.KeptCount = len(rec.Checkpoints)
+		return res, nil
+	}
+
+	var toDelete []CheckpointInfo
+	for _, c := range rec.Checkpoints {
+		if c.IsFinal {
+			if keepFinal {
+				res.KeptCount++
+			} else {
+				toDelete = append(toDelete, c)
+			}
+			continue
+		}
+		if c.ValLoss != nil && c.Rank > keepTop {
+			toDelete = append(toDelete, c)
+			continue
+		}
+		res.KeptCount++
+	}
+
+	for _, c := range toDelete {
+		if err := s.DeleteCheckpoint(trimmedID, c.Filename); err != nil {
+			return res, err
+		}
+		res.Deleted = append(res.Deleted, c.Filename)
+		res.FreedBytes += c.SizeBytes
+	}
+	return res, nil
 }
 
 // DeleteAdapter 删除 Adapter 记录，可选同时删除磁盘上的 Adapter 目录。
@@ -1053,6 +1128,7 @@ func (s *Service) getAdapter(id string) (AdapterRecord, error) {
 		return AdapterRecord{}, fmt.Errorf("查询 Adapter 记录失败: %w", err)
 	}
 	ckpts, totalSize := scanCheckpoints(rec.AdapterPath)
+	s.enrichCheckpointsWithMetrics(rec.RunID, ckpts)
 	rec.Checkpoints = ckpts
 	rec.SizeBytes = totalSize
 	rec.Format = detectAdapterFormat(ckpts)
@@ -1521,6 +1597,91 @@ func pickBestCheckpoint(ckpts []CheckpointInfo) string {
 		return peftBinFilename
 	default:
 		return bestStepName
+	}
+}
+
+func pickBestCheckpointByRankOrLatest(ckpts []CheckpointInfo) string {
+	for _, c := range ckpts {
+		if !c.IsFinal && c.SizeBytes > 0 && c.Rank == 1 {
+			return c.Filename
+		}
+	}
+	return pickBestCheckpoint(ckpts)
+}
+
+func (s *Service) enrichCheckpointsWithMetrics(runID string, ckpts []CheckpointInfo) {
+	trimmedRunID := strings.TrimSpace(runID)
+	if trimmedRunID == "" || len(ckpts) == 0 || s.db == nil {
+		return
+	}
+	rows, err := s.db.SQL().Query(
+		`SELECT step, split, loss
+		 FROM training_metrics
+		 WHERE run_id = ?
+		 ORDER BY step ASC, id ASC`,
+		trimmedRunID,
+	)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	valByStep := make(map[int]float64)
+	trainByStep := make(map[int]float64)
+	for rows.Next() {
+		var (
+			step  int
+			split string
+			loss  float64
+		)
+		if err := rows.Scan(&step, &split, &loss); err != nil {
+			return
+		}
+		if step <= 0 || math.IsNaN(loss) || math.IsInf(loss, 0) {
+			continue
+		}
+		switch split {
+		case "val":
+			valByStep[step] = loss
+		case "train":
+			trainByStep[step] = loss
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return
+	}
+
+	rankedIdx := make([]int, 0, len(ckpts))
+	for i := range ckpts {
+		if ckpts[i].IsFinal || ckpts[i].Step <= 0 {
+			continue
+		}
+		if v, ok := valByStep[ckpts[i].Step]; ok {
+			valCopy := v
+			ckpts[i].ValLoss = &valCopy
+			rankedIdx = append(rankedIdx, i)
+		}
+		if tr, ok := trainByStep[ckpts[i].Step]; ok {
+			trainCopy := tr
+			ckpts[i].TrainLoss = &trainCopy
+		}
+	}
+
+	const tieTol = 1e-9
+	sort.Slice(rankedIdx, func(a, b int) bool {
+		ca := ckpts[rankedIdx[a]]
+		cb := ckpts[rankedIdx[b]]
+		diff := *ca.ValLoss - *cb.ValLoss
+		if math.Abs(diff) > tieTol {
+			return diff < 0
+		}
+		if ca.Step != cb.Step {
+			return ca.Step < cb.Step
+		}
+		return ca.Filename < cb.Filename
+	})
+	for r, idx := range rankedIdx {
+		ckpts[idx].Rank = r + 1
 	}
 }
 

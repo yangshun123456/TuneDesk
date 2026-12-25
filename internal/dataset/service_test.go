@@ -670,3 +670,125 @@ func TestRequireMLXPython_TorchRoutingAndWindowsExe(t *testing.T) {
 		t.Fatalf("expected mlx_env_missing AppError, got %#v (err=%v)", appErr, err)
 	}
 }
+
+func TestImportSingleFile_AlpacaConvertsToMessages(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	src := filepath.Join(t.TempDir(), "alpaca.jsonl")
+	raw := strings.Join([]string{
+		`{"instruction":"问题一","input":"","output":"<think>推理1</think>\n回答1"}`,
+		`{"instruction":"翻译","input":"你好","output":"Hello"}`,
+		`{"system":"你是医生","instruction":"头痛怎么办","input":null,"output":"建议休息并就医"}`,
+		`{"instruction":"坏行缺输出"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(src, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := svc.ImportSingleFile("alpaca-demo", src, 70, 30, 0, 42, true)
+	if err != nil {
+		t.Fatalf("ImportSingleFile alpaca failed: %v", err)
+	}
+	if rec.FormatType != FormatMessages {
+		t.Fatalf("expected stored FormatType %q, got %q", FormatMessages, rec.FormatType)
+	}
+	if rec.TrainCount+rec.ValidCount != 3 || rec.TrainCount == 0 || rec.ValidCount == 0 {
+		t.Fatalf("expected 3 valid rows split across train/valid, got %d/%d", rec.TrainCount, rec.ValidCount)
+	}
+
+	// 读取 train.jsonl + valid.jsonl 并验证每行都是合法 messages 且 <think> 未被转义为 \u003c
+	foundThink := false
+	foundInputMerged := false
+	foundSystem := false
+	for _, split := range []string{"train.jsonl", "valid.jsonl"} {
+		splitPath := filepath.Join(rec.DirPath, split)
+		rep, err := ValidateFile(splitPath)
+		if err != nil {
+			t.Fatalf("validate %s: %v", split, err)
+		}
+		if rep.FormatType != FormatMessages || len(rep.Errors) != 0 {
+			t.Fatalf("expected clean messages in %s, got %+v", split, rep)
+		}
+		data, err := os.ReadFile(splitPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if strings.Contains(line, `\u003c`) || strings.Contains(line, `\u003e`) {
+				t.Fatalf("expected literal <think> tags without HTML escaping, got %s", line)
+			}
+			var payload struct {
+				Messages []ChatTurn `json:"messages"`
+			}
+			if err := json.Unmarshal([]byte(line), &payload); err != nil {
+				t.Fatalf("unmarshal converted line: %v", err)
+			}
+			if len(payload.Messages) == 2 && payload.Messages[0].Role == "user" && payload.Messages[0].Content == "问题一" &&
+				payload.Messages[1].Role == "assistant" && payload.Messages[1].Content == "<think>推理1</think>\n回答1" {
+				foundThink = true
+			}
+			if len(payload.Messages) == 2 && payload.Messages[0].Content == "翻译\n\n你好" &&
+				payload.Messages[1].Content == "Hello" {
+				foundInputMerged = true
+			}
+			if len(payload.Messages) == 3 && payload.Messages[0].Role == "system" && payload.Messages[0].Content == "你是医生" &&
+				payload.Messages[1].Role == "user" && payload.Messages[1].Content == "头痛怎么办" &&
+				payload.Messages[2].Role == "assistant" && payload.Messages[2].Content == "建议休息并就医" {
+				foundSystem = true
+			}
+		}
+	}
+	if !foundThink || !foundInputMerged || !foundSystem {
+		t.Fatalf("missing converted rows: think=%v inputMerged=%v system=%v", foundThink, foundInputMerged, foundSystem)
+	}
+
+	// ExportCleanCopy 保留原有效 Alpaca 行并剔除异常行
+	cleanDest := filepath.Join(t.TempDir(), "alpaca-clean.jsonl")
+	kept, dropped, err := svc.ExportCleanCopy(src, cleanDest)
+	if err != nil {
+		t.Fatalf("ExportCleanCopy alpaca failed: %v", err)
+	}
+	if kept != 3 || dropped != 1 {
+		t.Fatalf("expected kept=3 dropped=1, got kept=%d dropped=%d", kept, dropped)
+	}
+	cleanRep, err := ValidateFile(cleanDest)
+	if err != nil {
+		t.Fatalf("validate clean copy: %v", err)
+	}
+	if cleanRep.FormatType != FormatAlpaca || cleanRep.ValidLines != 3 || len(cleanRep.Errors) != 0 {
+		t.Fatalf("expected clean alpaca copy, got %+v", cleanRep)
+	}
+}
+
+func TestImportDirectory_AlpacaConvertsAndRejectsMix(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.jsonl"), []byte(`{"instruction":"q1","input":"","output":"a1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "valid.jsonl"), []byte(`{"instruction":"q2","input":"ctx","output":"a2"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := svc.ImportDirectory("alpaca-dir", dir)
+	if err != nil {
+		t.Fatalf("ImportDirectory alpaca failed: %v", err)
+	}
+	if rec.FormatType != FormatMessages || rec.TrainCount != 1 || rec.ValidCount != 1 {
+		t.Fatalf("unexpected imported dir record: %+v", rec)
+	}
+
+	// 跨文件混用 alpaca 与 messages 应拒绝
+	mixedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mixedDir, "train.jsonl"), []byte(`{"instruction":"q1","input":"","output":"a1"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mixedDir, "valid.jsonl"), []byte(`{"messages":[{"role":"user","content":"q2"},{"role":"assistant","content":"a2"}]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ImportDirectory("mixed-dir", mixedDir); err == nil {
+		t.Fatal("expected error when train.jsonl is alpaca and valid.jsonl is messages")
+	}
+}

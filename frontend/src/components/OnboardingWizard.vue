@@ -33,6 +33,7 @@ const step = ref<1 | 2 | 3>(1)
 const hfMode = ref<'mirror' | 'official' | 'custom'>('mirror')
 const customHfEndpoint = ref('')
 const pypiMode = ref<'tsinghua' | 'default'>('tsinghua')
+const pythonInstallMirror = ref('')
 const preferredProvider = ref('')
 const preferredGpuIndex = ref(-1)
 const experimentalQlora = ref(false)
@@ -46,6 +47,8 @@ let unsubLog: (() => void) | null = null
 const TSINGHUA_PYPI_URL = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 const HF_MIRROR = 'https://hf-mirror.com'
 const HF_OFFICIAL = 'https://huggingface.co'
+const NPM_PYTHON_MIRROR = 'https://registry.npmmirror.com/-/binary/python-build-standalone/'
+const NJU_PYTHON_MIRROR = 'https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/'
 
 const venvName = computed(() => (envStore.isTorch ? 'torch-venv' : 'mlx-venv'))
 const isDirectML = computed(() => envStore.isTorch && envStore.provider === 'directml')
@@ -85,6 +88,7 @@ function hydrateMirrors(): void {
 
   const py = (cfg.pypi_mirror || '').trim()
   pypiMode.value = py === 'default' ? 'default' : 'tsinghua'
+  pythonInstallMirror.value = cfg.python_install_mirror || ''
   preferredProvider.value = cfg.preferred_provider || ''
   preferredGpuIndex.value =
     typeof cfg.preferred_gpu_index === 'number' ? cfg.preferred_gpu_index : -1
@@ -119,13 +123,19 @@ onUnmounted(() => {
   }
 })
 
+function goToStep(target: 1 | 2 | 3): void {
+  envStore.clearError()
+  appStore.clearError()
+  step.value = target
+}
+
 async function handleRedetect(): Promise<void> {
   await envStore.detect()
 }
 
 async function saveMirrorAndNext(): Promise<void> {
   if (!appStore.settings) {
-    step.value = 3
+    goToStep(3)
     return
   }
   saving.value = true
@@ -134,6 +144,7 @@ async function saveMirrorAndNext(): Promise<void> {
       ...appStore.settings,
       hf_endpoint: resolvedHfEndpoint.value,
       pypi_mirror: resolvedPypiMirror.value,
+      python_install_mirror: pythonInstallMirror.value.trim(),
       preferred_provider: envStore.isTorch ? preferredProvider.value : appStore.settings.preferred_provider,
       preferred_gpu_index: envStore.isTorch ? Number(preferredGpuIndex.value) : appStore.settings.preferred_gpu_index,
       experimental_qlora: envStore.isTorch ? experimentalQlora.value : appStore.settings.experimental_qlora,
@@ -166,6 +177,7 @@ async function handleFinish(): Promise<void> {
       ...appStore.settings,
       hf_endpoint: resolvedHfEndpoint.value,
       pypi_mirror: resolvedPypiMirror.value,
+      python_install_mirror: pythonInstallMirror.value.trim(),
       preferred_provider: envStore.isTorch ? preferredProvider.value : appStore.settings.preferred_provider,
       preferred_gpu_index: envStore.isTorch ? Number(preferredGpuIndex.value) : appStore.settings.preferred_gpu_index,
       experimental_qlora: envStore.isTorch ? experimentalQlora.value : appStore.settings.experimental_qlora,
@@ -201,7 +213,7 @@ async function handleSkipLater(): Promise<void> {
             <Cpu :size="15" />
           </div>
           <div>
-            <h3 class="modal-title">{{ envStore.isTorch ? '欢迎使用本地微调工作台' : '欢迎使用 MLX 工作台' }}</h3>
+            <h3 class="modal-title">欢迎使用 TuneDesk</h3>
             <p class="section-sub">完成 3 步环境准备，即可开始本地微调与导出</p>
           </div>
         </div>
@@ -408,7 +420,7 @@ async function handleSkipLater(): Promise<void> {
               v-model="pytorchIndexUrl"
               type="text"
               class="input font-mono"
-              placeholder="留空自动匹配当前后端默认官方源"
+              placeholder="留空自动匹配当前后端默认源（DirectML 跟随下方 PyPI 镜像）"
             />
           </div>
 
@@ -468,6 +480,21 @@ async function handleSkipLater(): Promise<void> {
                   <div class="radio-desc">使用默认官方索引地址</div>
                 </div>
               </label>
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label class="field-label">Python 下载镜像（可选，用于 uv 拉取 Python 3.12）</label>
+            <input
+              v-model="pythonInstallMirror"
+              type="text"
+              class="input font-mono"
+              placeholder="留空使用 uv 默认源（GitHub）；若下载 Python 超时可点下方快捷镜像"
+            />
+            <div class="quick-links">
+              <button type="button" class="link-btn" @click="pythonInstallMirror = NPM_PYTHON_MIRROR">设为淘宝镜像</button>
+              <button type="button" class="link-btn" @click="pythonInstallMirror = NJU_PYTHON_MIRROR">设为南大镜像</button>
+              <button type="button" class="link-btn" @click="pythonInstallMirror = ''">留空（官方源）</button>
             </div>
           </div>
         </template>
@@ -568,7 +595,7 @@ async function handleSkipLater(): Promise<void> {
             type="button"
             class="btn btn-secondary"
             :disabled="envStore.installingRuntime || saving"
-            @click="step = step === 3 ? 2 : 1"
+            @click="goToStep(step === 3 ? 2 : 1)"
           >
             <ArrowLeft :size="13" />
             <span>上一步</span>
@@ -579,7 +606,7 @@ async function handleSkipLater(): Promise<void> {
             type="button"
             class="btn btn-primary"
             :disabled="!envStore.archSupported"
-            @click="step = 2"
+            @click="goToStep(2)"
           >
             <span>{{ envStore.isTorch ? '下一步：后端与镜像源' : '下一步：选择镜像源' }}</span>
             <ArrowRight :size="13" />
@@ -756,5 +783,24 @@ async function handleSkipLater(): Promise<void> {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.quick-links {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
 }
 </style>

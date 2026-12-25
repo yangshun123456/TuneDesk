@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# MLX 工作台 darwin/arm64 打包脚本
+# TuneDesk darwin/arm64 打包脚本
 # 作用：构建 Wails .app，内置 darwin/arm64 uv 与第三方许可声明，并生成带 /Applications 链接的 .dmg。
 #
 # 用法：
@@ -14,7 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-APP_NAME="MLX 工作台"
+APP_NAME="TuneDesk"
 APP_BUNDLE="${ROOT_DIR}/build/bin/mlx-workbench.app"
 STAGED_APP_NAME="${APP_NAME}.app"
 DMG_NAME="MLX-Workbench-arm64.dmg"

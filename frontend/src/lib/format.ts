@@ -115,6 +115,160 @@ export function formatQuantLabel(bits: number): string {
   return 'F16/BF16'
 }
 
+export function formatParamsCount(total: number): string {
+  if (!Number.isFinite(total) || total <= 0) return ''
+  if (total >= 1e12) return `${(total / 1e12).toFixed(total >= 1e13 ? 0 : 1)}T`
+  if (total >= 1e9) return `${(total / 1e9).toFixed(total >= 1e10 ? 0 : 1)}B`
+  if (total >= 1e6) return `${Math.round(total / 1e6)}M`
+  return `${Math.round(total)}`
+}
+
+export interface ModelCategoryInfo {
+  label: string
+  cls: string
+}
+
+export function formatModelCategory(pipelineTag: string, tags: string[] = []): ModelCategoryInfo {
+  const tag = (pipelineTag || '').toLowerCase()
+  const lowerTags = tags.map((t) => t.toLowerCase())
+  const exactMap: Record<string, ModelCategoryInfo> = {
+    'text-generation': { label: '语言模型', cls: 'badge-ok' },
+    'text2text-generation': { label: '文本生成', cls: 'badge-ok' },
+    conversational: { label: '对话模型', cls: 'badge-ok' },
+    'fill-mask': { label: '掩码填充', cls: 'badge-neutral' },
+    summarization: { label: '文本摘要', cls: 'badge-ok' },
+    translation: { label: '机器翻译', cls: 'badge-ok' },
+    'question-answering': { label: '抽取问答', cls: 'badge-neutral' },
+    'table-question-answering': { label: '表格问答', cls: 'badge-neutral' },
+    'text-classification': { label: '文本分类', cls: 'badge-neutral' },
+    'token-classification': { label: '序列标注', cls: 'badge-neutral' },
+    'zero-shot-classification': { label: '零样本分类', cls: 'badge-neutral' },
+    'feature-extraction': { label: '向量嵌入', cls: 'badge-neutral' },
+    'sentence-similarity': { label: '句向量', cls: 'badge-neutral' },
+    'image-text-to-text': { label: '多模态/识图', cls: 'badge-accent' },
+    'visual-question-answering': { label: '视觉问答', cls: 'badge-accent' },
+    'document-question-answering': { label: '文档问答', cls: 'badge-accent' },
+    'video-text-to-text': { label: '视频理解', cls: 'badge-accent' },
+    'any-to-any': { label: '全模态', cls: 'badge-accent' },
+    'text-to-image': { label: '文生图', cls: 'badge-warn' },
+    'image-to-image': { label: '图生图', cls: 'badge-warn' },
+    'image-to-text': { label: '图生文', cls: 'badge-warn' },
+    'object-detection': { label: '目标检测', cls: 'badge-warn' },
+    'image-segmentation': { label: '图像分割', cls: 'badge-warn' },
+    'image-classification': { label: '图像分类', cls: 'badge-warn' },
+    'depth-estimation': { label: '深度估计', cls: 'badge-warn' },
+    'zero-shot-image-classification': { label: '零样本识图', cls: 'badge-warn' },
+    'image-feature-extraction': { label: '图像特征', cls: 'badge-warn' },
+    'keypoint-detection': { label: '关键点检测', cls: 'badge-warn' },
+    'automatic-speech-recognition': { label: '语音识别 ASR', cls: 'badge-accent' },
+    'text-to-speech': { label: '语音合成 TTS', cls: 'badge-accent' },
+    'text-to-audio': { label: '音频/音乐', cls: 'badge-neutral' },
+    'audio-classification': { label: '音频分类', cls: 'badge-neutral' },
+    'audio-to-audio': { label: '音频转换', cls: 'badge-neutral' },
+    'text-to-video': { label: '文生视频', cls: 'badge-warn' },
+    'image-to-video': { label: '图生视频', cls: 'badge-warn' },
+    'video-classification': { label: '视频分类', cls: 'badge-warn' },
+    'text-to-3d': { label: '文生 3D', cls: 'badge-warn' },
+    'image-to-3d': { label: '图生 3D', cls: 'badge-warn' },
+    'tabular-classification': { label: '表格分类', cls: 'badge-neutral' },
+    'tabular-regression': { label: '表格回归', cls: 'badge-neutral' },
+    'reinforcement-learning': { label: '强化学习', cls: 'badge-neutral' },
+    'graph-ml': { label: '图机器学习', cls: 'badge-neutral' },
+    robotics: { label: '机器人/VLA', cls: 'badge-accent' },
+  }
+  if (exactMap[tag]) return exactMap[tag]
+  if (
+    lowerTags.includes('image-text-to-text') ||
+    lowerTags.includes('multimodal') ||
+    lowerTags.includes('vision')
+  ) {
+    return { label: '多模态', cls: 'badge-accent' }
+  }
+  if (lowerTags.includes('text-generation')) {
+    return { label: '语言模型', cls: 'badge-ok' }
+  }
+  return { label: pipelineTag || '通用', cls: 'badge-neutral' }
+}
+
+export interface HFModelFitInfo {
+  inferGB: number
+  trainGB: number
+  label: string
+  cls: string
+  detail: string
+}
+
+export function estimateHFModelFit(
+  estSizeBytes: number,
+  repoId: string,
+  tags: string[] | undefined,
+  totalMemGB: number,
+  isTorch: boolean,
+): HFModelFitInfo {
+  if (!Number.isFinite(estSizeBytes) || estSizeBytes <= 0) {
+    return { inferGB: 0, trainGB: 0, label: '待估算', cls: 'badge-neutral', detail: '未获取到参数规模元信息' }
+  }
+  const weightGB = estSizeBytes / (1024 * 1024 * 1024)
+  const inferGB = weightGB * 1.2 + 0.8
+  const trainGB = weightGB * 1.15 + 3.2
+
+  const lowerRepo = (repoId || '').toLowerCase()
+  const lowerTags = (tags || []).map((t) => t.toLowerCase())
+  const isMLXOnly = lowerRepo.startsWith('mlx-community/') || (lowerTags.includes('mlx') && !lowerTags.includes('transformers'))
+  if (isTorch && isMLXOnly) {
+    return {
+      inferGB,
+      trainGB,
+      label: '仅 macOS MLX',
+      cls: 'badge-warn',
+      detail: 'MLX 专用格式无法在 Windows PyTorch 后端直接训练',
+    }
+  }
+  if (totalMemGB <= 0) {
+    return {
+      inferGB,
+      trainGB,
+      label: '参考估算',
+      cls: 'badge-neutral',
+      detail: `推理约 ${inferGB.toFixed(1)} GB / 微调约 ${trainGB.toFixed(1)} GB`,
+    }
+  }
+  if (trainGB <= totalMemGB * 0.65) {
+    return {
+      inferGB,
+      trainGB,
+      label: '强烈推荐',
+      cls: 'badge-ok',
+      detail: `推理与微调均较宽裕（微调约占 ${Math.round((trainGB / totalMemGB) * 100)}%）`,
+    }
+  }
+  if (trainGB <= totalMemGB * 0.85) {
+    return {
+      inferGB,
+      trainGB,
+      label: '推荐尝试',
+      cls: 'badge-accent',
+      detail: `可尝试 QLoRA/LoRA 微调，建议关闭后台高内存软件`,
+    }
+  }
+  if (inferGB <= totalMemGB * 0.8) {
+    return {
+      inferGB,
+      trainGB,
+      label: '仅限推理',
+      cls: 'badge-warn',
+      detail: `预计够聊天推理，微调容易内存不足（OOM）`,
+    }
+  }
+  return {
+    inferGB,
+    trainGB,
+    label: '内存不足',
+    cls: 'badge-err',
+    detail: `预计超过本机 ${totalMemGB.toFixed(0)} GB 可用内存，不建议下载`,
+  }
+}
+
 export function formatDatasetFormat(fmt: string): string {
   switch (fmt) {
     case 'messages':
@@ -123,6 +277,8 @@ export function formatDatasetFormat(fmt: string): string {
       return '纯文本 (text)'
     case 'prompt_completion':
       return '问答对 (prompt_completion)'
+    case 'alpaca':
+      return 'Alpaca 指令 (alpaca)'
     default:
       return fmt || '未知格式'
   }
@@ -271,6 +427,39 @@ export function formatCount(n: number): string {
   if (!Number.isFinite(n)) return '0'
   if (n >= 10000) return `${(n / 10000).toFixed(1)} 万`
   return n.toLocaleString('zh-CN')
+}
+
+export function formatDuration(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '—'
+  const sec = Math.round(totalSeconds)
+  if (sec < 60) return `${sec} 秒`
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  if (h > 0) {
+    return m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`
+  }
+  return s > 0 && m < 10 ? `${m} 分 ${s} 秒` : `${m} 分`
+}
+
+export function formatClockETA(unixSec: number): string {
+  if (!Number.isFinite(unixSec) || unixSec <= 0) return '—'
+  const target = new Date(unixSec * 1000)
+  const now = new Date()
+  const hh = String(target.getHours()).padStart(2, '0')
+  const mm = String(target.getMinutes()).padStart(2, '0')
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate()
+  if (sameDay) return `${hh}:${mm}`
+  const diffDays = Math.floor(
+    (new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime() -
+      new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()) /
+      86400000,
+  )
+  if (diffDays === 1) return `明天 ${hh}:${mm}`
+  return `${String(target.getMonth() + 1).padStart(2, '0')}-${String(target.getDate()).padStart(2, '0')} ${hh}:${mm}`
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

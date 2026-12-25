@@ -144,7 +144,7 @@ func TranslateForOS(goos, raw string) AppError {
 	case reNetTimeout.MatchString(raw):
 		return New(
 			CodeNetworkTimeout,
-			"网络或依赖下载超时：请检查网络连接，或在「环境设置」中切换至国内镜像源（hf-mirror.com 与清华 PyPI 镜像）后重试。",
+			formatNetworkTimeoutMessage(isWindows, raw),
 			raw,
 		)
 	default:
@@ -153,6 +153,30 @@ func TranslateForOS(goos, raw string) AppError {
 			"操作执行失败：发生未识别的错误，请展开“查看技术详情”核对原始输出，或导出诊断包排查。",
 			raw,
 		)
+	}
+}
+
+func formatNetworkTimeoutMessage(isWindows bool, raw string) string {
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "python-build-standalone") || strings.Contains(lower, "github.com"):
+		return "Python 运行时或 GitHub 资源下载超时：uv 默认从 GitHub 拉取 Python，国内网络可能受限。请在向导或「环境设置」中填写「Python 下载镜像」（如淘宝或南大镜像），或检查代理后重试。"
+	case strings.Contains(lower, "pypi.org") ||
+		strings.Contains(lower, "files.pythonhosted.org") ||
+		strings.Contains(lower, "download.pytorch.org") ||
+		strings.Contains(lower, "repo.radeon.com") ||
+		strings.Contains(lower, "huggingface.co"):
+		if isWindows {
+			return "海外官方源依赖下载超时：当前正在访问海外官方源（如 PyPI / PyTorch / ROCm / Hugging Face）。DirectML 可在「PyTorch Wheel 索引源」填入清华源或切换至清华镜像；其他 GPU 后端请检查代理或填写自定义镜像后重试。"
+		}
+		return "海外官方源依赖下载超时：当前正在访问海外官方源（如 PyPI / Hugging Face）。请在向导或「环境设置」中切换至国内镜像源（hf-mirror.com 与清华 PyPI 镜像），或检查代理后重试。"
+	case strings.Contains(lower, "hf-mirror.com") ||
+		strings.Contains(lower, "tuna.tsinghua.edu.cn") ||
+		strings.Contains(lower, "npmmirror.com") ||
+		strings.Contains(lower, "mirror.nju.edu.cn"):
+		return "网络或国内镜像下载超时：当前已在访问国内镜像源，但连接仍超时或被中断。请展开“查看原始技术详情”确认具体失败地址，并检查本机代理、防火墙或稍后重试。"
+	default:
+		return "网络或依赖下载超时：请展开“查看原始技术详情”确认失败地址；若当前使用官方源，可切换至国内镜像源（如 hf-mirror.com、清华 PyPI 或 Python 下载镜像）；若已启用国内镜像仍失败，请检查代理、防火墙或稍后重试。"
 	}
 }
 

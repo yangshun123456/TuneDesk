@@ -53,6 +53,7 @@ type MetricPoint struct {
 	ItPerSec  float64 `json:"it_per_sec"`
 	TokPerSec float64 `json:"tok_per_sec"`
 	PeakMemGB float64 `json:"peak_mem_gb"`
+	TS        int64   `json:"ts,omitempty"`
 }
 
 const numPattern = `([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)`

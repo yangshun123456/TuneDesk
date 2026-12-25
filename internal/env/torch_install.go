@@ -51,7 +51,9 @@ const (
 	torchConstraintsFileName  = "torch_constraints.txt"
 	providerStateFileName     = "provider_state.json"
 	convertHFToGGUFFileName   = "convert_hf_to_gguf.py"
-	torchVersionProbeScript   = "import torch; print(torch.__version__)"
+	// 先 import torch 以暴露 DLL 缺失等加载问题，再读取分发包元数据版本（而非 torch.__version__），
+	// 避免 PyPI/清华源安装的 torch wheel 元数据为 2.4.1 而 torch.__version__ 为 2.4.1+cpu 时导致 uv 解析失败。
+	torchVersionProbeScript   = "import torch; import importlib.metadata; print(importlib.metadata.version('torch'))"
 	maxConvertScriptSizeBytes = 16 * 1024 * 1024
 	convertDownloadTimeout    = 60 * time.Second
 )
@@ -73,7 +75,7 @@ var (
 )
 
 // ResolveTorchIndexURL 按 Provider 与 CUDA 版本解析 PyTorch 专用 wheel 索引源；overrideURL 非空时无条件优先。
-// directml 默认托管在官方 PyPI（返回空字符串，安装步骤不强制 --index-url，且绝不使用清华镜像）。
+// directml 默认托管在标准 PyPI（返回空字符串，未覆写时由上层根据用户 PyPI 镜像决定是否走清华源）。
 func ResolveTorchIndexURL(provider, cudaVersion, overrideURL string) string {
 	if override := strings.TrimSpace(overrideURL); override != "" {
 		return override
@@ -103,7 +105,7 @@ func ResolveTorchIndexURL(provider, cudaVersion, overrideURL string) string {
 }
 
 // BuildTorchVenvCmds 构造 Windows PyTorch 两步安装命令序列：
-// [0] 创建虚拟环境；[1] 从专用索引安装 torch/torch-directml（禁用清华 PyPI 镜像）；
+// [0] 创建虚拟环境；[1] 安装 torch/torch-directml（CUDA/XPU/ROCm/CPU 强制走专用源防覆盖，DirectML 未覆写时跟随清华 PyPI 镜像）；
 // [2] 带 -c torch_constraints.txt 安装 HF 生态依赖（尊重用户 pypiMirror 设置）。
 func BuildTorchVenvCmds(uvPath, venvDir, provider, cudaVersion, pypiMirror, pythonInstallMirror, overrideIndexURL string, baseEnv []string) ([]task.ProcessSpec, error) {
 	constraintsPath := joinTorchConstraintsPath(venvDir)
@@ -134,6 +136,8 @@ func buildTorchVenvCmds(
 	}
 	if indexURL := ResolveTorchIndexURL(prov, cudaVersion, overrideIndexURL); indexURL != "" {
 		torchArgs = append(torchArgs, "--index-url", indexURL)
+	} else if prov == "directml" && strings.TrimSpace(pypiMirror) == "tsinghua" {
+		torchArgs = append(torchArgs, "--index-url", TsinghuaPyPIIndexURL)
 	}
 	torchArgs = append(torchArgs, torchPkg)
 

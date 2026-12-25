@@ -3,6 +3,7 @@ package model
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -165,6 +166,81 @@ func TestScanHFCacheDirs_MultiRootDeduplication(t *testing.T) {
 	}
 	if records[0].RepoID != "mlx-community/Qwen2.5-0.5B-Instruct-4bit" {
 		t.Fatalf("unexpected RepoID: %+v", records[0])
+	}
+}
+
+func TestScanHFCacheDirsWithDetails_ReportsSkipReasons(t *testing.T) {
+	cacheDir := t.TempDir()
+
+	// 1) 有效模型不应出现在 skipped
+	validSnap := filepath.Join(cacheDir, "models--org--valid", "snapshots", "rev-1")
+	mustMkdirAll(t, validSnap)
+	mustWriteFile(t, filepath.Join(validSnap, "config.json"), []byte(`{"model_type":"qwen2"}`))
+	mustWriteFile(t, filepath.Join(validSnap, "model.safetensors"), make([]byte, 256))
+
+	// 2) GGUF 仓库（无 config.json / safetensors）
+	ggufSnap := filepath.Join(cacheDir, "models--bartowski--Demo-GGUF", "snapshots", "rev-1")
+	mustMkdirAll(t, ggufSnap)
+	mustWriteFile(t, filepath.Join(ggufSnap, "Demo-Q4_K_M.gguf"), make([]byte, 512))
+
+	// 3) 仅含 pytorch_model.bin 的仓库
+	binSnap := filepath.Join(cacheDir, "models--org--legacy-bin", "snapshots", "rev-1")
+	mustMkdirAll(t, binSnap)
+	mustWriteFile(t, filepath.Join(binSnap, "config.json"), []byte(`{"model_type":"llama"}`))
+	mustWriteFile(t, filepath.Join(binSnap, "pytorch_model.bin"), make([]byte, 512))
+
+	// 4) 含有未完成 .incomplete 分片且无 safetensors
+	incRepo := filepath.Join(cacheDir, "models--org--incomplete-dl")
+	incBlobs := filepath.Join(incRepo, "blobs")
+	incSnap := filepath.Join(incRepo, "snapshots", "rev-1")
+	mustMkdirAll(t, incBlobs)
+	mustMkdirAll(t, incSnap)
+	mustWriteFile(t, filepath.Join(incBlobs, "sha-1.incomplete"), make([]byte, 128))
+	mustWriteFile(t, filepath.Join(incSnap, "config.json"), []byte(`{"model_type":"qwen2"}`))
+
+	// 5) 缺少 snapshots 目录
+	mustMkdirAll(t, filepath.Join(cacheDir, "models--org--no-snaps"))
+
+	// 6) 悬空符号链接
+	danglingSnap := filepath.Join(cacheDir, "models--org--dangling", "snapshots", "rev-1")
+	mustMkdirAll(t, danglingSnap)
+	mustSymlink(t, "../../blobs/missing-cfg", filepath.Join(danglingSnap, "config.json"))
+	mustSymlink(t, "../../blobs/missing-wt", filepath.Join(danglingSnap, "model.safetensors"))
+
+	res := ScanHFCacheDirsWithDetails([]string{cacheDir})
+	if len(res.Models) != 1 || res.Models[0].RepoID != "org/valid" {
+		t.Fatalf("expected 1 valid model org/valid, got %+v", res.Models)
+	}
+	if len(res.Skipped) != 5 {
+		t.Fatalf("expected 5 skipped entries, got %d: %+v", len(res.Skipped), res.Skipped)
+	}
+
+	skipByRepo := make(map[string]ScanSkippedItem, len(res.Skipped))
+	for _, sk := range res.Skipped {
+		skipByRepo[sk.RepoID] = sk
+	}
+
+	checks := []struct {
+		repoID string
+		wants  []string
+	}{
+		{"bartowski/Demo-GGUF", []string{"GGUF", "config.json"}},
+		{"org/legacy-bin", []string{".safetensors", "pytorch_model.bin"}},
+		{"org/incomplete-dl", []string{".safetensors", ".incomplete"}},
+		{"org/no-snaps", []string{"snapshots"}},
+		{"org/dangling", []string{"符号链接"}},
+	}
+	for _, c := range checks {
+		item, ok := skipByRepo[c.repoID]
+		if !ok {
+			t.Errorf("missing skipped item for %q in %+v", c.repoID, res.Skipped)
+			continue
+		}
+		for _, want := range c.wants {
+			if !strings.Contains(item.Reason, want) {
+				t.Errorf("skipped reason for %q = %q, want substring %q", c.repoID, item.Reason, want)
+			}
+		}
 	}
 }
 

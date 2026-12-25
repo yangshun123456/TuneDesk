@@ -8,6 +8,8 @@ import {
   type ChatTurn,
   type CleanCopyResult,
   type DatasetRecord,
+  type OptimizeOptions,
+  type OptimizeReport,
   type TemplatePreview,
   type TokenStats,
   type ValidationReport,
@@ -124,6 +126,20 @@ export const useDatasetsStore = defineStore('datasets', () => {
     clearError()
     try {
       return await wailsApi.dataset.exportCleanCopy(srcPath, destPath)
+    } catch (err) {
+      setError(err)
+      return null
+    }
+  }
+
+  async function optimizeJSONL(
+    srcPath: string,
+    destPath: string,
+    opts: OptimizeOptions,
+  ): Promise<OptimizeReport | null> {
+    clearError()
+    try {
+      return await wailsApi.dataset.optimizeJSONL(srcPath, destPath, opts)
     } catch (err) {
       setError(err)
       return null
@@ -256,6 +272,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
     importSingleFile,
     importDirectory,
     exportCleanCopy,
+    optimizeJSONL,
     appendPendingMessage,
     mergePending,
     createMessages,

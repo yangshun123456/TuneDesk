@@ -1,4 +1,4 @@
-# MLX 工作台（MLX Workbench）
+# TuneDesk
 
 面向 **Apple Silicon（`darwin/arm64`）** 与 **Windows 64 位（`windows/amd64`）** 的桌面级微调工作台（macOS 使用 `mlx-lm`，Windows 使用按显卡分档的 PyTorch 后端与 `llama-server.exe` 推理路由），基于 **Wails v2 + Go + Vue 3** 构建，开箱支持国内镜像与独立 Python 环境隔离，覆盖从模型下载、数据准备、LoRA / QLoRA / DoRA 微调到 GGUF 导出与本地 OpenAI 兼容服务测试的完整流程。
 
@@ -53,7 +53,7 @@ go test -race ./...
 pnpm --dir frontend exec vue-tsc --noEmit
 pnpm --dir frontend build
 
-# 5. 仅构建 macOS arm64 .app（Wails 实际产出 build/bin/mlx-workbench.app，可执行文件为 Contents/MacOS/MLX 工作台）
+# 5. 仅构建 macOS arm64 .app（Wails 实际产出 build/bin/mlx-workbench.app，可执行文件为 Contents/MacOS/TuneDesk）
 wails build -platform darwin/arm64
 ```
 
@@ -82,10 +82,10 @@ wails build -platform darwin/arm64
    ```
 
    脚本会依次完成：
-   - `wails build -platform darwin/arm64 -clean`（产物为 `build/bin/mlx-workbench.app`，内部可执行文件为 `Contents/MacOS/MLX 工作台`）
+   - `wails build -platform darwin/arm64 -clean`（产物为 `build/bin/mlx-workbench.app`，内部可执行文件为 `Contents/MacOS/TuneDesk`）
    - 复制 `uv` 到 `build/bin/mlx-workbench.app/Contents/Resources/bin/uv` 并 `chmod +x`
    - 复制 `THIRD_PARTY_NOTICES.md` 到 `.app/Contents/Resources/` 与 DMG 根目录
-   - 在暂存目录中将 `.app` 命名为 `MLX 工作台.app`，并附带 `/Applications` 快捷链接、`THIRD_PARTY_NOTICES.md` 与 `README.md`，生成压缩镜像 `build/bin/MLX-Workbench-arm64.dmg`
+   - 在暂存目录中将 `.app` 命名为 `TuneDesk.app`，并附带 `/Applications` 快捷链接、`THIRD_PARTY_NOTICES.md` 与 `README.md`，生成压缩镜像 `build/bin/MLX-Workbench-arm64.dmg`
 
 3. **可选：Developer ID 代码签名**
 
@@ -99,15 +99,15 @@ wails build -platform darwin/arm64
 
 ## 未公证 macOS 应用首次打开指引
 
-如果安装的是未经过 Apple Developer ID 签名与公证的 `.dmg` 包，macOS Gatekeeper 会在首次启动时提示“无法验证开发者”或“已损坏”。将 **MLX 工作台.app** 拖入「应用程序（`/Applications`）」后，按以下任一方式打开：
+如果安装的是未经过 Apple Developer ID 签名与公证的 `.dmg` 包，macOS Gatekeeper 会在首次启动时提示“无法验证开发者”或“已损坏”。将 **TuneDesk.app** 拖入「应用程序（`/Applications`）」后，按以下任一方式打开：
 
 - **方式一（界面操作）**：
-  1. 在「访达」中打开 `/Applications`，对 **MLX 工作台.app** 按住 `Control` 点击（或右键）→ 选择「打开」。
+  1. 在「访达」中打开 `/Applications`，对 **TuneDesk.app** 按住 `Control` 点击（或右键）→ 选择「打开」。
   2. 在确认弹窗中再次点击「打开」。
   3. 若 macOS 仍拦截，请前往「系统设置 → 隐私与安全性」，在页面下方找到拦截提示并点击「仍要打开」。
 - **方式二（终端移除隔离属性）**：
   ```bash
-  xattr -dr com.apple.quarantine "/Applications/MLX 工作台.app"
+  xattr -dr com.apple.quarantine "/Applications/TuneDesk.app"
   ```
 
 ---
@@ -158,13 +158,13 @@ wails build -platform darwin/arm64
 
 ### 1. 交叉编译与 NSIS 安装包打包
 
-安装包**不内置**数 GB 的 PyTorch wheel，仅随包释放 `mlx-workbench.exe`、`resources\bin\uv.exe`、`THIRD_PARTY_NOTICES.md` 与 `README.md`；PyTorch 运行时在用户首次打开应用后由 `uv.exe` 按探测到的 GPU 档位按需安装。
+安装包**不内置**数 GB 的 PyTorch wheel，仅随包释放 `TuneDesk.exe`、`resources\bin\uv.exe`、`THIRD_PARTY_NOTICES.md` 与 `README.md`；PyTorch 运行时在用户首次打开应用后由 `uv.exe` 按探测到的 GPU 档位按需安装。
 
 1. **仅验证 Windows 交叉编译（无需 `uv.exe`）**
 
    ```bash
    CGO_ENABLED=0 wails build -platform windows/amd64
-   # 产物：build/bin/MLX 工作台.exe
+   # 产物：build/bin/TuneDesk.exe
    ```
 
 2. **准备官方 Windows `uv.exe` 二进制文件**
@@ -201,10 +201,10 @@ wails build -platform darwin/arm64
 | `cuda` | NVIDIA 独显 | ✅ | ✅ | ✅（`bitsandbytes`） | ✅ | ✅ | 视显存而定 | 约 3–4.5 GB / 6 GiB | 按驱动自动选 `cu124` / `cu126` / `cu128` |
 | `xpu` | Intel Arc / Core Ultra | ✅ | ❌ | 实验开关 | ✅ | ✅ | 视显存而定 | 约 2.5–3.5 GB / 5 GiB | `https://download.pytorch.org/whl/xpu` |
 | `rocm` | Win11 且命中 AMD 官方白名单（RX 7000/9000、Ryzen AI 等） | ✅ | ❌ | 实验开关 | ✅ | ✅ | 视显存而定 | 约 4–6 GB / 8 GiB | `https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/`（可覆写） |
-| `directml` | AMD RX 6000 系 / Win10 等未命中白名单 A 卡兜底 | ✅ | ❌ | ❌ | ❌ | ✅（遇算子不支持自动回退 FP32） | 0.5B–3B | 约 1–1.8 GB / 3 GiB | `torch-directml`（官方 PyPI，不走清华源覆盖） |
+| `directml` | AMD RX 6000 系 / Win10 等未命中白名单 A 卡兜底 | ✅ | ❌ | ❌ | ❌ | ✅（遇算子不支持自动回退 FP32） | 0.5B–3B | 约 1–1.8 GB / 3 GiB | `torch-directml`（未覆写时跟随用户 PyPI 镜像，默认走清华源） |
 | `cpu` | 无独显或手动回退 | ✅ | ❌ | ❌ | ❌ | ❌ | ≤ 1.5B | 约 0.6–1.2 GB / 2 GiB | `https://download.pytorch.org/whl/cpu` |
 
-> **防覆盖保护**：Windows 下 `torch-venv` 采用两步安装——先从专用源安装 `torch`（或 `torch-directml`）并写入 `torch_constraints.txt`，再按用户的 PyPI 镜像设置安装 `transformers`、`peft`、`trl` 等 HF 生态包，避免清华源将 GPU 版 `torch` 覆盖为 CPU 版。切换显卡 Provider 时会通过 `provider_state.json` 提示重装/重建。
+> **防覆盖保护**：Windows 下 `torch-venv` 采用两步安装——CUDA/XPU/ROCm/CPU 先从专用源安装 `torch`（`directml` 未覆写时跟随用户 PyPI 镜像安装 `torch-directml`）并写入 `torch_constraints.txt`，再按用户的 PyPI 镜像设置安装 `transformers`、`peft`、`trl` 等 HF 生态包，避免清华源将 GPU 版 `torch` 覆盖为 CPU 版。切换显卡 Provider 时会通过 `provider_state.json` 提示重装/重建。
 
 ### 3. Windows 10 + AMD Radeon RX 6750 GRE 12GB（`gfx1031`）说明与预期
 

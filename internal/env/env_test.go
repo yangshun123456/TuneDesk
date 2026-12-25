@@ -376,6 +376,9 @@ func TestDetectAndUVPriorityAndHFEnv(t *testing.T) {
 	if !hasEnv(hfEnv, "HF_HUB_DISABLE_TELEMETRY=1") {
 		t.Fatalf("HFEnv missing HF_HUB_DISABLE_TELEMETRY: %v", hfEnv)
 	}
+	if !hasEnv(hfEnv, "HF_HUB_DISABLE_XET=1") {
+		t.Fatalf("HFEnv missing HF_HUB_DISABLE_XET: %v", hfEnv)
+	}
 	if !hasEnv(hfEnv, "HF_TOKEN=hf_test_token_value_12345") {
 		t.Fatalf("HFEnv missing HF_TOKEN: %v", hfEnv)
 	}

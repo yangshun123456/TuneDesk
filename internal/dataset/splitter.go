@@ -183,8 +183,13 @@ func writeSplitFiles(srcPath, destDir, formatType string, totalValid, trainPct, 
 		if trimmed == "" {
 			return nil
 		}
-		if _, reason := validateJSONLLine(trimmed, formatType); reason != "" {
+		rowFormat, reason := validateJSONLLine(trimmed, formatType)
+		if reason != "" {
 			return nil
+		}
+		outLine, err := normalizeLineForStorage(trimmed, rowFormat)
+		if err != nil {
+			return err
 		}
 		if ordinal >= len(assign) {
 			return errors.New("切分写入时有效行数发生变化，请重试")
@@ -194,12 +199,12 @@ func writeSplitFiles(srcPath, destDir, formatType string, totalValid, trainPct, 
 
 		switch target {
 		case splitTrain:
-			if err := trainW.writeLine(trimmed); err != nil {
+			if err := trainW.writeLine(outLine); err != nil {
 				return err
 			}
 			trainCount++
 		case splitValid:
-			if err := validW.writeLine(trimmed); err != nil {
+			if err := validW.writeLine(outLine); err != nil {
 				return err
 			}
 			validCount++
@@ -207,7 +212,7 @@ func writeSplitFiles(srcPath, destDir, formatType string, totalValid, trainPct, 
 			if testW == nil {
 				return errors.New("内部错误：test.jsonl 写入器未初始化")
 			}
-			if err := testW.writeLine(trimmed); err != nil {
+			if err := testW.writeLine(outLine); err != nil {
 				return err
 			}
 			testCount++

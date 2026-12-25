@@ -12,6 +12,7 @@ import {
   type HFModelItem,
   type ModelRecord,
   type PresetModel,
+  type ScanSkippedItem,
   type TaskEventPayload,
 } from '@/lib/wails'
 
@@ -26,7 +27,18 @@ export interface DownloadTaskItem {
 export const useModelsStore = defineStore('models', () => {
   const presets = ref<PresetModel[]>([])
   const localModels = ref<ModelRecord[]>([])
+  const skippedModels = ref<ScanSkippedItem[]>([])
   const searchResults = ref<HFModelItem[]>([])
+  const searchPage = ref(1)
+  const searchPageSize = ref(20)
+  const searchHasMore = ref(false)
+  const searchHasLoaded = ref(false)
+  const lastSearchQuery = ref('')
+  const lastSearchCategory = ref('text-generation')
+  const lastMinParams = ref(0)
+  const lastMaxParams = ref(0)
+  const lastMinBytes = ref(0)
+  const lastMaxBytes = ref(0)
   const downloads = ref<Record<string, DownloadTaskItem>>({})
   const loadingPresets = ref(false)
   const loadingLocal = ref(false)
@@ -38,6 +50,9 @@ export const useModelsStore = defineStore('models', () => {
 
   const activeDownloads = computed(() =>
     Object.values(downloads.value).filter((item) => item.status === 'running'),
+  )
+  const hasFinishedDownloads = computed(() =>
+    Object.values(downloads.value).some((item) => item.status !== 'running'),
   )
 
   function clearError(): void {
@@ -80,14 +95,51 @@ export const useModelsStore = defineStore('models', () => {
   }
 
   async function searchHF(query: string, limit = 20): Promise<HFModelItem[]> {
+    return searchHFPage(query, 1, limit)
+  }
+
+  async function searchHFPage(query: string, page = 1, pageSize = 20): Promise<HFModelItem[]> {
+    return searchHFPageFiltered(query, '', 0, 0, page, pageSize)
+  }
+
+  async function searchHFPageFiltered(
+    query: string,
+    category: string,
+    minParams: number,
+    maxParams: number,
+    page = 1,
+    pageSize = 20,
+    minBytes = 0,
+    maxBytes = 0,
+  ): Promise<HFModelItem[]> {
     searching.value = true
     clearError()
     try {
-      const list = await wailsApi.model.searchHF(query, limit)
-      searchResults.value = list
-      return list
+      const res = await wailsApi.model.searchHFFiltered({
+        query,
+        category,
+        min_params: minParams,
+        max_params: maxParams,
+        min_bytes: minBytes,
+        max_bytes: maxBytes,
+        page,
+        page_size: pageSize,
+      })
+      searchResults.value = res.items ?? []
+      searchPage.value = res.page || page
+      searchPageSize.value = res.page_size || pageSize
+      searchHasMore.value = Boolean(res.has_more)
+      lastSearchQuery.value = query.trim()
+      lastSearchCategory.value = category
+      lastMinParams.value = minParams
+      lastMaxParams.value = maxParams
+      lastMinBytes.value = minBytes
+      lastMaxBytes.value = maxBytes
+      searchHasLoaded.value = true
+      return searchResults.value
     } catch (err) {
       setError(err)
+      searchHasLoaded.value = true
       return []
     } finally {
       searching.value = false
@@ -98,14 +150,15 @@ export const useModelsStore = defineStore('models', () => {
     clearError()
     try {
       const taskId = await wailsApi.model.startDownload(repoId)
+      const prev = downloads.value[taskId]
       downloads.value = {
         ...downloads.value,
         [taskId]: {
           taskId,
           repoId,
-          progress: 0,
-          message: '正在准备下载...',
-          status: 'running',
+          progress: prev?.progress ?? 0,
+          message: prev?.message ?? '正在准备下载...',
+          status: prev?.status ?? 'running',
         },
       }
       return taskId
@@ -131,6 +184,24 @@ export const useModelsStore = defineStore('models', () => {
       setError(err)
       return false
     }
+  }
+
+  function removeDownload(taskId: string): void {
+    const prev = downloads.value[taskId]
+    if (!prev || prev.status === 'running') return
+    const next = { ...downloads.value }
+    delete next[taskId]
+    downloads.value = next
+  }
+
+  function clearFinishedDownloads(): void {
+    const next: Record<string, DownloadTaskItem> = {}
+    for (const [id, item] of Object.entries(downloads.value)) {
+      if (item.status === 'running') {
+        next[id] = item
+      }
+    }
+    downloads.value = next
   }
 
   async function importLocal(dirPath: string, alias: string): Promise<ModelRecord | null> {
@@ -171,36 +242,70 @@ export const useModelsStore = defineStore('models', () => {
     if (!initialized) {
       initialized = true
       unsubs.push(
+        onEvent<ScanSkippedItem[]>(EVENTS.MODEL_SCAN_SKIPPED, (items) => {
+          skippedModels.value = Array.isArray(items) ? items : []
+        }),
         onEvent<DownloadProgressEventPayload>(EVENTS.DOWNLOAD_PROGRESS, (ev) => {
           const prev = downloads.value[ev.task_id]
           const msg = ev.payload.message || ''
+          const finishedOk =
+            ev.payload.progress >= 1 &&
+            (msg.includes('下载完成') || msg.includes('下载已完成'))
           const status = msg.includes('下载失败')
             ? 'failed'
             : msg.includes('下载已取消')
               ? 'canceled'
-              : ev.payload.progress >= 1
+              : finishedOk
                 ? 'completed'
                 : 'running'
+          const progress =
+            status === 'running'
+              ? Math.max(0, Math.min(0.99, ev.payload.progress))
+              : ev.payload.progress
           downloads.value = {
             ...downloads.value,
             [ev.task_id]: {
               taskId: ev.task_id,
               repoId: prev?.repoId ?? ev.task_id,
-              progress: ev.payload.progress,
+              progress,
               message: msg,
               status,
             },
           }
         }),
         onEvent<TaskEventPayload>(EVENTS.TASK_EVENT, (ev) => {
+          if (ev.type === 'task:started' && ev.kind === 'download' && ev.task_id) {
+            const payload = ev.payload as { title?: string } | undefined
+            const rawTitle = typeof payload?.title === 'string' ? payload.title.trim() : ''
+            const parsedRepo = rawTitle.startsWith('下载模型 ')
+              ? rawTitle.slice('下载模型 '.length).trim()
+              : ''
+            const prev = downloads.value[ev.task_id]
+            if (parsedRepo && (!prev || prev.repoId === ev.task_id)) {
+              downloads.value = {
+                ...downloads.value,
+                [ev.task_id]: {
+                  taskId: ev.task_id,
+                  repoId: parsedRepo,
+                  progress: prev?.progress ?? 0,
+                  message: prev?.message ?? '正在准备下载...',
+                  status: prev?.status ?? 'running',
+                },
+              }
+            }
+            return
+          }
           if (ev.type === 'task:stopped' && ev.kind === 'download') {
             if (ev.task_id && downloads.value[ev.task_id]?.status === 'running') {
               const prev = downloads.value[ev.task_id]
+              const finishedOk =
+                prev.progress >= 1 &&
+                (prev.message.includes('下载完成') || prev.message.includes('下载已完成'))
               downloads.value = {
                 ...downloads.value,
                 [ev.task_id]: {
                   ...prev,
-                  status: prev.progress >= 1 ? 'completed' : 'failed',
+                  status: finishedOk ? 'completed' : 'failed',
                 },
               }
             }
@@ -228,9 +333,21 @@ export const useModelsStore = defineStore('models', () => {
   return {
     presets,
     localModels,
+    skippedModels,
     searchResults,
+    searchPage,
+    searchPageSize,
+    searchHasMore,
+    searchHasLoaded,
+    lastSearchQuery,
+    lastSearchCategory,
+    lastMinParams,
+    lastMaxParams,
+    lastMinBytes,
+    lastMaxBytes,
     downloads,
     activeDownloads,
+    hasFinishedDownloads,
     loadingPresets,
     loadingLocal,
     searching,
@@ -240,8 +357,12 @@ export const useModelsStore = defineStore('models', () => {
     loadPresets,
     scanAndList,
     searchHF,
+    searchHFPage,
+    searchHFPageFiltered,
     startDownload,
     cancelDownload,
+    removeDownload,
+    clearFinishedDownloads,
     importLocal,
     deleteModel,
     startConvert,

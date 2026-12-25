@@ -6,6 +6,9 @@ export namespace adapter {
 	    step: number;
 	    size_bytes: number;
 	    is_final: boolean;
+	    val_loss?: number;
+	    train_loss?: number;
+	    rank?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new CheckpointInfo(source);
@@ -18,6 +21,9 @@ export namespace adapter {
 	        this.step = source["step"];
 	        this.size_bytes = source["size_bytes"];
 	        this.is_final = source["is_final"];
+	        this.val_loss = source["val_loss"];
+	        this.train_loss = source["train_loss"];
+	        this.rank = source["rank"];
 	    }
 	}
 	export class AdapterRecord {
@@ -145,6 +151,22 @@ export namespace adapter {
 	        this.dequantize = source["dequantize"];
 	    }
 	}
+	export class PruneResult {
+	    deleted: string[];
+	    kept_count: number;
+	    freed_bytes: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new PruneResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.deleted = source["deleted"];
+	        this.kept_count = source["kept_count"];
+	        this.freed_bytes = source["freed_bytes"];
+	    }
+	}
 
 }
 
@@ -162,6 +184,13 @@ export namespace config {
 	    kb_models_dir: string;
 	    torch_venv_dir: string;
 	    gguf_tools_dir: string;
+	    asr_venv_dir: string;
+	    asr_models_dir: string;
+	    tts_venv_dir: string;
+	    tts_models_dir: string;
+	    tts_outputs_dir: string;
+	    vlm_venv_dir: string;
+	    chat_images_dir: string;
 	    default_artifacts_dir: string;
 	    default_hf_cache_dir: string;
 	
@@ -182,6 +211,13 @@ export namespace config {
 	        this.kb_models_dir = source["kb_models_dir"];
 	        this.torch_venv_dir = source["torch_venv_dir"];
 	        this.gguf_tools_dir = source["gguf_tools_dir"];
+	        this.asr_venv_dir = source["asr_venv_dir"];
+	        this.asr_models_dir = source["asr_models_dir"];
+	        this.tts_venv_dir = source["tts_venv_dir"];
+	        this.tts_models_dir = source["tts_models_dir"];
+	        this.tts_outputs_dir = source["tts_outputs_dir"];
+	        this.vlm_venv_dir = source["vlm_venv_dir"];
+	        this.chat_images_dir = source["chat_images_dir"];
 	        this.default_artifacts_dir = source["default_artifacts_dir"];
 	        this.default_hf_cache_dir = source["default_hf_cache_dir"];
 	    }
@@ -289,6 +325,60 @@ export namespace dataset {
 	        this.line = source["line"];
 	        this.reason = source["reason"];
 	        this.raw = source["raw"];
+	    }
+	}
+	export class OptimizeOptions {
+	    strip_think: boolean;
+	    deduplicate: boolean;
+	    max_chars: number;
+	    min_answer_char: number;
+	    to_messages: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new OptimizeOptions(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.strip_think = source["strip_think"];
+	        this.deduplicate = source["deduplicate"];
+	        this.max_chars = source["max_chars"];
+	        this.min_answer_char = source["min_answer_char"];
+	        this.to_messages = source["to_messages"];
+	    }
+	}
+	export class OptimizeReport {
+	    format_type: string;
+	    total_lines: number;
+	    kept_lines: number;
+	    dropped_invalid: number;
+	    dropped_empty: number;
+	    dropped_duplicate: number;
+	    dropped_too_long: number;
+	    think_stripped: number;
+	    before_avg_chars: number;
+	    after_avg_chars: number;
+	    after_max_chars: number;
+	    output_path: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new OptimizeReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.format_type = source["format_type"];
+	        this.total_lines = source["total_lines"];
+	        this.kept_lines = source["kept_lines"];
+	        this.dropped_invalid = source["dropped_invalid"];
+	        this.dropped_empty = source["dropped_empty"];
+	        this.dropped_duplicate = source["dropped_duplicate"];
+	        this.dropped_too_long = source["dropped_too_long"];
+	        this.think_stripped = source["think_stripped"];
+	        this.before_avg_chars = source["before_avg_chars"];
+	        this.after_avg_chars = source["after_avg_chars"];
+	        this.after_max_chars = source["after_max_chars"];
+	        this.output_path = source["output_path"];
 	    }
 	}
 	export class TemplatePreview {
@@ -482,6 +572,15 @@ export namespace env {
 	    kb_model_ready: boolean;
 	    kb_model_name: string;
 	    kb_packages: string;
+	    asr_venv_ready: boolean;
+	    asr_packages: string;
+	    tts_venv_ready: boolean;
+	    tts_packages: string;
+	    espeak_found: boolean;
+	    espeak_path: string;
+	    vlm_venv_ready: boolean;
+	    vlm_version: string;
+	    torch_pillow_ready: boolean;
 	    ollama_path: string;
 	    platform: string;
 	    backend: string;
@@ -522,6 +621,15 @@ export namespace env {
 	        this.kb_model_ready = source["kb_model_ready"];
 	        this.kb_model_name = source["kb_model_name"];
 	        this.kb_packages = source["kb_packages"];
+	        this.asr_venv_ready = source["asr_venv_ready"];
+	        this.asr_packages = source["asr_packages"];
+	        this.tts_venv_ready = source["tts_venv_ready"];
+	        this.tts_packages = source["tts_packages"];
+	        this.espeak_found = source["espeak_found"];
+	        this.espeak_path = source["espeak_path"];
+	        this.vlm_venv_ready = source["vlm_venv_ready"];
+	        this.vlm_version = source["vlm_version"];
+	        this.torch_pillow_ready = source["torch_pillow_ready"];
 	        this.ollama_path = source["ollama_path"];
 	        this.platform = source["platform"];
 	        this.backend = source["backend"];
@@ -848,6 +956,138 @@ export namespace main {
 
 }
 
+export namespace media {
+	
+	export class ASRRequest {
+	    audio_path: string;
+	    model: string;
+	    language: string;
+	    device: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ASRRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.audio_path = source["audio_path"];
+	        this.model = source["model"];
+	        this.language = source["language"];
+	        this.device = source["device"];
+	    }
+	}
+	export class ASRSegment {
+	    start: number;
+	    end: number;
+	    text: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ASRSegment(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.start = source["start"];
+	        this.end = source["end"];
+	        this.text = source["text"];
+	    }
+	}
+	export class ASRResult {
+	    text: string;
+	    language: string;
+	    duration_sec: number;
+	    device_used: string;
+	    segments: ASRSegment[];
+	    srt: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ASRResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.text = source["text"];
+	        this.language = source["language"];
+	        this.duration_sec = source["duration_sec"];
+	        this.device_used = source["device_used"];
+	        this.segments = this.convertValues(source["segments"], ASRSegment);
+	        this.srt = source["srt"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class TTSRequest {
+	    text: string;
+	    voice: string;
+	    lang: string;
+	    speed: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new TTSRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.text = source["text"];
+	        this.voice = source["voice"];
+	        this.lang = source["lang"];
+	        this.speed = source["speed"];
+	    }
+	}
+	export class TTSResult {
+	    output_path: string;
+	    audio_data_url: string;
+	    sample_rate: number;
+	    duration_sec: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new TTSResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.output_path = source["output_path"];
+	        this.audio_data_url = source["audio_data_url"];
+	        this.sample_rate = source["sample_rate"];
+	        this.duration_sec = source["duration_sec"];
+	    }
+	}
+	export class TTSVoice {
+	    id: string;
+	    label: string;
+	    lang: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TTSVoice(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.label = source["label"];
+	        this.lang = source["lang"];
+	    }
+	}
+
+}
+
 export namespace model {
 	
 	export class ConvertRequest {
@@ -880,6 +1120,9 @@ export namespace model {
 	    last_modified: string;
 	    gated: boolean;
 	    private: boolean;
+	    params_total: number;
+	    quant_bits: number;
+	    est_size_bytes: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new HFModelItem(source);
@@ -896,7 +1139,72 @@ export namespace model {
 	        this.last_modified = source["last_modified"];
 	        this.gated = source["gated"];
 	        this.private = source["private"];
+	        this.params_total = source["params_total"];
+	        this.quant_bits = source["quant_bits"];
+	        this.est_size_bytes = source["est_size_bytes"];
 	    }
+	}
+	export class HFSearchOptions {
+	    query: string;
+	    category: string;
+	    min_params: number;
+	    max_params: number;
+	    min_bytes: number;
+	    max_bytes: number;
+	    page: number;
+	    page_size: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new HFSearchOptions(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.query = source["query"];
+	        this.category = source["category"];
+	        this.min_params = source["min_params"];
+	        this.max_params = source["max_params"];
+	        this.min_bytes = source["min_bytes"];
+	        this.max_bytes = source["max_bytes"];
+	        this.page = source["page"];
+	        this.page_size = source["page_size"];
+	    }
+	}
+	export class HFSearchPage {
+	    items: HFModelItem[];
+	    page: number;
+	    page_size: number;
+	    has_more: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new HFSearchPage(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.items = this.convertValues(source["items"], HFModelItem);
+	        this.page = source["page"];
+	        this.page_size = source["page_size"];
+	        this.has_more = source["has_more"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class ModelRecord {
 	    id: string;
@@ -959,6 +1267,22 @@ export namespace model {
 
 export namespace server {
 	
+	export class ChatAttachment {
+	    file_name: string;
+	    mime_type: string;
+	    size_bytes: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ChatAttachment(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.file_name = source["file_name"];
+	        this.mime_type = source["mime_type"];
+	        this.size_bytes = source["size_bytes"];
+	    }
+	}
 	export class Citation {
 	    doc_id: string;
 	    doc_name: string;
@@ -993,6 +1317,7 @@ export namespace server {
 	    tok_per_sec: number;
 	    model_label: string;
 	    citations?: Citation[];
+	    attachments?: ChatAttachment[];
 	    created_at: number;
 	
 	    static createFrom(source: any = {}) {
@@ -1010,6 +1335,7 @@ export namespace server {
 	        this.tok_per_sec = source["tok_per_sec"];
 	        this.model_label = source["model_label"];
 	        this.citations = this.convertValues(source["citations"], Citation);
+	        this.attachments = this.convertValues(source["attachments"], ChatAttachment);
 	        this.created_at = source["created_at"];
 	    }
 	
@@ -1035,11 +1361,13 @@ export namespace server {
 	    session_id: string;
 	    prompt: string;
 	    system_prompt: string;
+	    system_prompt_set?: boolean;
 	    temperature?: number;
 	    top_p: number;
 	    max_tokens: number;
 	    kb_id?: string;
 	    kb_top_k?: number;
+	    image_paths?: string[];
 	
 	    static createFrom(source: any = {}) {
 	        return new ChatRequest(source);
@@ -1050,11 +1378,13 @@ export namespace server {
 	        this.session_id = source["session_id"];
 	        this.prompt = source["prompt"];
 	        this.system_prompt = source["system_prompt"];
+	        this.system_prompt_set = source["system_prompt_set"];
 	        this.temperature = source["temperature"];
 	        this.top_p = source["top_p"];
 	        this.max_tokens = source["max_tokens"];
 	        this.kb_id = source["kb_id"];
 	        this.kb_top_k = source["kb_top_k"];
+	        this.image_paths = source["image_paths"];
 	    }
 	}
 	export class ChatSession {
@@ -1139,6 +1469,7 @@ export namespace server {
 	    pid: number;
 	    started_at: number;
 	    has_api_key: boolean;
+	    is_vlm: boolean;
 	    error_message: string;
 	
 	    static createFrom(source: any = {}) {
@@ -1155,6 +1486,7 @@ export namespace server {
 	        this.pid = source["pid"];
 	        this.started_at = source["started_at"];
 	        this.has_api_key = source["has_api_key"];
+	        this.is_vlm = source["is_vlm"];
 	        this.error_message = source["error_message"];
 	    }
 	}
@@ -1282,6 +1614,7 @@ export namespace train {
 	    it_per_sec: number;
 	    tok_per_sec: number;
 	    peak_mem_gb: number;
+	    ts?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new MetricPoint(source);
@@ -1296,6 +1629,7 @@ export namespace train {
 	        this.it_per_sec = source["it_per_sec"];
 	        this.tok_per_sec = source["tok_per_sec"];
 	        this.peak_mem_gb = source["peak_mem_gb"];
+	        this.ts = source["ts"];
 	    }
 	}
 	export class RunConfig {

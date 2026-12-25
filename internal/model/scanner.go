@@ -45,6 +45,19 @@ type ModelRecord struct {
 	CreatedAt  int64  `json:"created_at"`
 }
 
+// ScanSkippedItem 记录扫描 HF 缓存目录时被跳过的原因。
+type ScanSkippedItem struct {
+	RepoID string `json:"repo_id"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// ScanResult 汇总扫描到的有效模型与被跳过的缓存目录。
+type ScanResult struct {
+	Models  []ModelRecord     `json:"models"`
+	Skipped []ScanSkippedItem `json:"skipped"`
+}
+
 type modelInspection struct {
 	ModelType  string
 	QuantBits  int
@@ -106,8 +119,17 @@ func DetectModelFormat(localPath, repoID string) string {
 // ScanHFCacheDirs 扫描多个 HF 缓存根目录（models--org--name/snapshots/<hash>/），
 // 安全解引用符号链接、跳过悬空链接与残缺目录，并按唯一物理文件统计 SizeBytes。
 func ScanHFCacheDirs(dirs []string) []ModelRecord {
-	var records []ModelRecord
+	return ScanHFCacheDirsWithDetails(dirs).Models
+}
+
+// ScanHFCacheDirsWithDetails 扫描多个 HF 缓存根目录，除有效模型列表外同时返回被跳过的目录及原因。
+func ScanHFCacheDirsWithDetails(dirs []string) ScanResult {
+	var (
+		records []ModelRecord
+		skipped []ScanSkippedItem
+	)
 	seenCanonical := make(map[string]struct{})
+	seenSkipped := make(map[string]struct{})
 
 	for _, rawDir := range dirs {
 		root := strings.TrimSpace(rawDir)
@@ -128,8 +150,22 @@ func ScanHFCacheDirs(dirs []string) []ModelRecord {
 			if err != nil || !info.IsDir() {
 				continue
 			}
-			snapDir, insp, ok := pickValidSnapshot(repoDir)
+			repoID := parseRepoIDFromCacheDir(name)
+			snapDir, insp, skipReason, ok := pickValidSnapshotWithReason(repoDir)
 			if !ok {
+				canonRepo := canonicalPath(repoDir)
+				if _, dup := seenSkipped[canonRepo]; !dup {
+					seenSkipped[canonRepo] = struct{}{}
+					absRepo := repoDir
+					if abs, absErr := filepath.Abs(repoDir); absErr == nil {
+						absRepo = filepath.Clean(abs)
+					}
+					skipped = append(skipped, ScanSkippedItem{
+						RepoID: repoID,
+						Path:   absRepo,
+						Reason: skipReason,
+					})
+				}
 				continue
 			}
 			absSnap, err := filepath.Abs(snapDir)
@@ -143,7 +179,6 @@ func ScanHFCacheDirs(dirs []string) []ModelRecord {
 			}
 			seenCanonical[canon] = struct{}{}
 
-			repoID := parseRepoIDFromCacheDir(name)
 			records = append(records, ModelRecord{
 				RepoID:     repoID,
 				LocalPath:  absSnap,
@@ -163,7 +198,16 @@ func ScanHFCacheDirs(dirs []string) []ModelRecord {
 		}
 		return records[i].LocalPath < records[j].LocalPath
 	})
-	return records
+	sort.Slice(skipped, func(i, j int) bool {
+		if skipped[i].RepoID != skipped[j].RepoID {
+			return skipped[i].RepoID < skipped[j].RepoID
+		}
+		return skipped[i].Path < skipped[j].Path
+	})
+	return ScanResult{
+		Models:  records,
+		Skipped: skipped,
+	}
 }
 
 func parseRepoIDFromCacheDir(dirName string) string {
@@ -172,20 +216,33 @@ func parseRepoIDFromCacheDir(dirName string) string {
 }
 
 func pickValidSnapshot(repoDir string) (string, modelInspection, bool) {
+	snap, insp, _, ok := pickValidSnapshotWithReason(repoDir)
+	return snap, insp, ok
+}
+
+func pickValidSnapshotWithReason(repoDir string) (string, modelInspection, string, bool) {
+	incompleteHint := ""
+	if hasIncompleteBlobs(repoDir) {
+		incompleteHint = "；blobs 中仍有 .incomplete 未完成分片"
+	}
+
 	snapsRoot := filepath.Join(repoDir, "snapshots")
 	entries, err := os.ReadDir(snapsRoot)
 	if err != nil {
-		return "", modelInspection{}, false
+		return "", modelInspection{}, "缺少 snapshots 目录（可能尚未完成下载或缓存结构不完整）" + incompleteHint, false
 	}
 
+	var firstErr string
 	// 优先采用 refs/main 指向的有效快照。
 	if refData, err := os.ReadFile(filepath.Join(repoDir, "refs", "main")); err == nil {
 		refHash := strings.TrimSpace(string(refData))
 		if refHash != "" && !strings.ContainsAny(refHash, "/\\") {
 			candidate := filepath.Join(snapsRoot, refHash)
-			if insp, err := inspectModelDir(candidate, false); err == nil {
-				return candidate, insp, true
+			insp, inspErr := inspectModelDir(candidate, false)
+			if inspErr == nil {
+				return candidate, insp, "", true
 			}
+			firstErr = inspErr.Error()
 		}
 	}
 
@@ -215,11 +272,32 @@ func pickValidSnapshot(repoDir string) (string, modelInspection, bool) {
 	})
 
 	for _, c := range candidates {
-		if insp, err := inspectModelDir(c.path, false); err == nil {
-			return c.path, insp, true
+		insp, inspErr := inspectModelDir(c.path, false)
+		if inspErr == nil {
+			return c.path, insp, "", true
+		}
+		if firstErr == "" {
+			firstErr = inspErr.Error()
 		}
 	}
-	return "", modelInspection{}, false
+	if firstErr == "" {
+		firstErr = "snapshots 下无有效快照目录"
+	}
+	return "", modelInspection{}, firstErr + incompleteHint, false
+}
+
+func hasIncompleteBlobs(repoDir string) bool {
+	blobsDir := filepath.Join(repoDir, "blobs")
+	entries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(strings.ToLower(entry.Name()), ".incomplete") {
+			return true
+		}
+	}
+	return false
 }
 
 // inspectModelDir 校验模型目录完整性、安全解引用符号链接并提取元数据。
@@ -240,6 +318,10 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 		configPath     string
 		hasSafetensors bool
 		hasTokenizer   bool
+		hasGGUF        bool
+		hasPyTorchBin  bool
+		hasONNX        bool
+		danglingCount  int
 		totalSize      int64
 	)
 
@@ -259,11 +341,13 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 			entryPath := filepath.Join(curDir, entry.Name())
 			resolved, err := filepath.EvalSymlinks(entryPath)
 			if err != nil {
-				// 悬空或不可访问的符号链接安全跳过，避免崩溃。
+				// 悬空或不可访问的符号链接安全跳过，并计数便于透出原因。
+				danglingCount++
 				continue
 			}
 			stat, err := os.Stat(resolved)
 			if err != nil {
+				danglingCount++
 				continue
 			}
 			if stat.IsDir() {
@@ -288,6 +372,15 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 			if strings.HasSuffix(lowerName, ".safetensors") && stat.Size() > 0 {
 				hasSafetensors = true
 			}
+			if strings.HasSuffix(lowerName, ".gguf") && stat.Size() > 0 {
+				hasGGUF = true
+			}
+			if strings.HasSuffix(lowerName, ".bin") && strings.Contains(lowerName, "pytorch_model") && stat.Size() > 0 {
+				hasPyTorchBin = true
+			}
+			if strings.HasSuffix(lowerName, ".onnx") && stat.Size() > 0 {
+				hasONNX = true
+			}
 			if isRoot {
 				if _, ok := tokenizerCandidateFiles[lowerName]; ok && stat.Size() > 0 {
 					hasTokenizer = true
@@ -298,15 +391,33 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 
 	walk(dirPath, true)
 
+	formatHint := func() string {
+		var hints []string
+		if hasGGUF {
+			hints = append(hints, "检测到 GGUF（*.gguf）权重文件，本地模型库暂仅识别包含 config.json 与 *.safetensors 的目录")
+		} else if hasPyTorchBin {
+			hints = append(hints, "检测到 PyTorch .bin（pytorch_model.bin）权重，暂不支持直接入库（需要 *.safetensors）")
+		} else if hasONNX {
+			hints = append(hints, "检测到 ONNX（*.onnx）权重文件，暂不支持直接入库（需要 *.safetensors）")
+		}
+		if danglingCount > 0 {
+			hints = append(hints, fmt.Sprintf("检测到 %d 个失效/悬空符号链接", danglingCount))
+		}
+		if len(hints) == 0 {
+			return ""
+		}
+		return "；" + strings.Join(hints, "；")
+	}
+
 	if !hasConfig || configPath == "" {
-		return modelInspection{}, errors.New("缺少有效的 config.json 文件")
+		return modelInspection{}, errors.New("缺少有效的 config.json 文件" + formatHint())
 	}
 	parsedCfg, err := parseModelConfig(configPath)
 	if err != nil {
 		return modelInspection{}, err
 	}
 	if !hasSafetensors {
-		return modelInspection{}, errors.New("缺少非空的 *.safetensors 权重文件")
+		return modelInspection{}, errors.New("缺少非空的 *.safetensors 权重文件" + formatHint())
 	}
 	if requireTokenizer && !hasTokenizer {
 		return modelInspection{}, errors.New("缺少 tokenizer 文件（tokenizer.json / tokenizer.model / tokenizer_config.json / vocab.json）")

@@ -1,6 +1,6 @@
 # 第三方开源组件许可声明（THIRD_PARTY_NOTICES）
 
-**MLX 工作台（mlx-workbench）** 在构建与分发过程中使用了以下第三方开源软件与工具。各组件的许可证版本均已核对自项目 `go.mod`、`frontend/package.json` 及本地已安装的模块许可证文件。
+**TuneDesk（mlx-workbench）** 在构建与分发过程中使用了以下第三方开源软件与工具。各组件的许可证版本均已核对自项目 `go.mod`、`frontend/package.json` 及本地已安装的模块许可证文件。
 
 ---
 

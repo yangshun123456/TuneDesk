@@ -219,3 +219,57 @@ func TestValidateFile_SampleRowsCappedAtFive(t *testing.T) {
 		t.Fatalf("expected 5 sample rows, got %d", len(rep.SampleRows))
 	}
 }
+
+func TestValidateFile_AlpacaSchemaAndEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "alpaca.jsonl")
+	lines := []string{
+		`{"instruction":"你好","input":"","output":"<think>先想一下</think>\n你好！"}`,
+		`{"instruction":"翻译为英文","input":"早上好","output":"Good morning"}`,
+		`{"instruction":"写一首诗","output":"春风吹又生"}`,
+		`{"system":"你是专业助手","instruction":"解释 Go","input":null,"output":"Go 是静态类型语言","meta":"extra"}`,
+		`{"instruction":"缺 output"}`,
+		`{"output":"缺 instruction"}`,
+		`{"instruction":"   ","input":"","output":"空指令"}`,
+		`{"instruction":"空输出","input":"","output":"  "}`,
+		`{"instruction":"非法 input","input":123,"output":"ok"}`,
+		`{"system":42,"instruction":"非法 system","output":"ok"}`,
+		`{"instruction":"非法 output","output":null}`,
+		`{"input":"只有 input"}`,
+		`{"instruction":"混用","output":"ok","messages":[{"role":"user","content":"x"}]}`,
+		`{"messages":[{"role":"user","content":"跨行混用"}]}`,
+	}
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := ValidateFile(p)
+	if err != nil {
+		t.Fatalf("ValidateFile returned unexpected error: %v", err)
+	}
+	if rep.FormatType != FormatAlpaca {
+		t.Fatalf("expected format %q, got %q", FormatAlpaca, rep.FormatType)
+	}
+	if rep.ValidLines != 4 {
+		t.Fatalf("expected 4 valid alpaca lines, got %d (errors=%+v)", rep.ValidLines, rep.Errors)
+	}
+	wantErrLines := []int{5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+	if len(rep.Errors) != len(wantErrLines) {
+		t.Fatalf("expected %d errors at lines %v, got %d: %+v", len(wantErrLines), wantErrLines, len(rep.Errors), rep.Errors)
+	}
+	for i, wl := range wantErrLines {
+		got := rep.Errors[i]
+		if got.Line != wl {
+			t.Errorf("err[%d]: expected line %d, got %d (reason=%q)", i, wl, got.Line, got.Reason)
+		}
+		if !containsHan(got.Reason) {
+			t.Errorf("err[%d] line %d: expected Chinese reason, got %q", i, wl, got.Reason)
+		}
+	}
+	if !strings.Contains(rep.Errors[8].Reason, "混用") {
+		t.Errorf("expected line 13 reason to mention 混用, got %q", rep.Errors[8].Reason)
+	}
+	if !strings.Contains(rep.Errors[9].Reason, "混用") {
+		t.Errorf("expected line 14 reason to mention 混用, got %q", rep.Errors[9].Reason)
+	}
+}

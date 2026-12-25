@@ -125,14 +125,30 @@ const hoveredPoint = computed<MetricPoint | null>(() => {
   return validPoints.value[hoverIndex.value] ?? null
 })
 
+function formatPerplexity(loss: number): string {
+  if (!Number.isFinite(loss) || loss < 0) return '—'
+  if (loss > 9.2) return '>10000'
+  const ppl = Math.exp(loss)
+  return ppl >= 100 ? `≈ ${Math.round(ppl)}` : `≈ ${ppl.toFixed(1)}`
+}
+
+function describeLossLevel(loss: number): string {
+  if (!Number.isFinite(loss)) return ''
+  if (loss > 3.0) return '未学透 / 风格差异大'
+  if (loss >= 2.0) return '开放问答正常区间'
+  if (loss >= 1.0) return '表达较集中 / 拟合较好'
+  if (loss >= 0.5) return '高度贴合训练集'
+  return '留意背题过拟合'
+}
+
 const tooltipStyle = computed(() => {
   const pt = hoveredPoint.value
   if (!pt) return {}
   const x = xOf(pt.step)
-  const nearRight = x > width.value - 178
+  const nearRight = x > width.value - 210
   return {
-    left: nearRight ? `${Math.max(8, x - 168)}px` : `${x + 12}px`,
-    top: `${Math.max(8, Math.min(props.height - 96, yOf(pt.loss) - 20))}px`,
+    left: nearRight ? `${Math.max(8, x - 200)}px` : `${x + 12}px`,
+    top: `${Math.max(8, Math.min(props.height - 132, yOf(pt.loss) - 24))}px`,
   }
 })
 
@@ -168,11 +184,11 @@ function handleMouseLeave(): void {
     </div>
     <template v-else>
       <div class="chart-legend">
-        <span class="legend-item">
+        <span class="legend-item" title="训练集（练习题）上的误差，括号内为已记录的数据点数">
           <span class="legend-swatch train" />
           训练损失 ({{ trainPoints.length }})
         </span>
-        <span class="legend-item">
+        <span class="legend-item" title="验证集（未参与训练的模拟考）上的误差，选模型主要看它；括号内为已记录的数据点数">
           <span class="legend-swatch val" />
           验证损失 ({{ valPoints.length }})
         </span>
@@ -303,6 +319,11 @@ function handleMouseLeave(): void {
           <span class="tooltip-label">损失值</span>
           <span class="tooltip-val">{{ hoveredPoint.loss.toFixed(4) }}</span>
         </div>
+        <div class="tooltip-row">
+          <span class="tooltip-label">困惑度</span>
+          <span class="tooltip-val">{{ formatPerplexity(hoveredPoint.loss) }} 词</span>
+        </div>
+        <div class="tooltip-hint">{{ describeLossLevel(hoveredPoint.loss) }}</div>
         <div v-if="hoveredPoint.lr > 0" class="tooltip-row">
           <span class="tooltip-label">学习率</span>
           <span class="tooltip-val">{{ formatLR(hoveredPoint.lr) }}</span>
@@ -357,6 +378,8 @@ function handleMouseLeave(): void {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  pointer-events: auto;
+  cursor: help;
 }
 
 .legend-swatch {
@@ -386,7 +409,7 @@ function handleMouseLeave(): void {
 .chart-tooltip {
   position: absolute;
   z-index: 5;
-  width: 158px;
+  width: 188px;
   padding: 8px 10px;
   border-radius: var(--radius-control);
   background: rgba(255, 255, 255, 0.96);
@@ -394,6 +417,14 @@ function handleMouseLeave(): void {
   box-shadow: 0 6px 18px rgba(18, 25, 36, 0.1);
   pointer-events: none;
   font-size: 11.5px;
+}
+
+.tooltip-hint {
+  margin: 3px 0 4px;
+  padding-top: 3px;
+  border-top: 1px dashed var(--border-default);
+  font-size: 10.5px;
+  color: var(--accent-text);
 }
 
 .tooltip-head {

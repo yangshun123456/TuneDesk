@@ -172,7 +172,7 @@ func (s *Service) ImportSingleFile(name, srcPath string, trainPct, validPct, tes
 		ID:           id,
 		Name:         trimmedName,
 		DirPath:      destDir,
-		FormatType:   report.FormatType,
+		FormatType:   storedFormatType(report.FormatType),
 		TrainCount:   trainCount,
 		ValidCount:   validCount,
 		TestCount:    testCount,
@@ -322,7 +322,7 @@ func (s *Service) ImportDirectory(name, dirPath string) (DatasetRecord, error) {
 		ID:           id,
 		Name:         trimmedName,
 		DirPath:      destDir,
-		FormatType:   trainRep.FormatType,
+		FormatType:   storedFormatType(trainRep.FormatType),
 		TrainCount:   trainCount,
 		ValidCount:   validCount,
 		TestCount:    testCount,
@@ -995,7 +995,7 @@ func (s *Service) buildHFEnv() ([]string, error) {
 		}
 	}
 	envList := append([]string(nil), os.Environ()...)
-	envList = append(envList, "HF_ENDPOINT="+endpoint, "HF_HUB_DISABLE_TELEMETRY=1")
+	envList = append(envList, "HF_ENDPOINT="+endpoint, "HF_HUB_DISABLE_TELEMETRY=1", "HF_HUB_DISABLE_XET=1")
 	return envList, nil
 }
 
@@ -1133,14 +1133,19 @@ func copyCleanJSONL(srcPath, destPath, expectedFormat string) (int, error) {
 		if trimmed == "" {
 			return nil
 		}
-		if _, reason := validateJSONLLine(trimmed, expectedFormat); reason != "" {
+		rowFormat, reason := validateJSONLLine(trimmed, expectedFormat)
+		if reason != "" {
 			return errorsx.New(
 				errorsx.CodeJSONLFormat,
 				fmt.Sprintf("复制校验失败（第 %d 行）：%s", lineNum, reason),
 				trimmed,
 			)
 		}
-		if err := w.writeLine(trimmed); err != nil {
+		outLine, err := normalizeLineForStorage(trimmed, rowFormat)
+		if err != nil {
+			return err
+		}
+		if err := w.writeLine(outLine); err != nil {
 			return err
 		}
 		count++

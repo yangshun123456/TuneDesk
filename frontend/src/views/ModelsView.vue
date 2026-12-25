@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import {
+  AlertCircle,
   Boxes,
   Download,
   FolderOpen,
@@ -21,9 +22,12 @@ import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import {
   basenamePath,
+  estimateHFModelFit,
   formatBytes,
   formatCount,
+  formatModelCategory,
   formatModelSource,
+  formatParamsCount,
   formatQuantLabel,
 } from '@/lib/format'
 import { parseTaskConflict, wailsApi, type ModelRecord, type PresetModel } from '@/lib/wails'
@@ -46,10 +50,38 @@ const workbench = useWorkbench()
 const activeTab = ref<ModelsTab>('local')
 
 // 搜索与下载
-const searchQuery = ref('mlx-community Qwen')
-const searchQueryTouched = ref(false)
+const searchQuery = ref('')
+const searchCategory = ref('text-generation')
+const searchParamRange = ref<'all' | 'le1b' | '1b_4b' | '4b_9b' | '9b_20b' | 'gt20b'>('all')
+const searchSizeRange = ref<'all' | 'lt2g' | '2_6g' | '6_12g' | 'gt12g'>('all')
+const pageSize = ref(20)
 const downloadList = computed(() => Object.values(modelsStore.downloads).reverse())
 const downloadedRepoSet = computed(() => new Set(modelsStore.localModels.map((m) => m.repo_id)))
+
+const GIB = 1024 * 1024 * 1024
+
+const PARAM_RANGE_BOUNDS: Record<
+  'all' | 'le1b' | '1b_4b' | '4b_9b' | '9b_20b' | 'gt20b',
+  { min: number; max: number; label: string }
+> = {
+  all: { min: 0, max: 0, label: '全部参数量' },
+  le1b: { min: 0, max: 1_000_000_000, label: '≤ 1B' },
+  '1b_4b': { min: 1_000_000_001, max: 4_000_000_000, label: '1B ~ 4B' },
+  '4b_9b': { min: 4_000_000_001, max: 9_000_000_000, label: '4B ~ 9B' },
+  '9b_20b': { min: 9_000_000_001, max: 20_000_000_000, label: '9B ~ 20B' },
+  gt20b: { min: 20_000_000_001, max: 0, label: '> 20B' },
+}
+
+const SIZE_RANGE_BOUNDS: Record<
+  'all' | 'lt2g' | '2_6g' | '6_12g' | 'gt12g',
+  { min: number; max: number; label: string }
+> = {
+  all: { min: 0, max: 0, label: '全部体积' },
+  lt2g: { min: 0, max: 2 * GIB, label: '< 2 GB' },
+  '2_6g': { min: 2 * GIB + 1, max: 6 * GIB, label: '2 ~ 6 GB' },
+  '6_12g': { min: 6 * GIB + 1, max: 12 * GIB, label: '6 ~ 12 GB' },
+  gt12g: { min: 12 * GIB + 1, max: 0, label: '> 12 GB' },
+}
 
 watch(
   () => envStore.isTorch,
@@ -57,11 +89,17 @@ watch(
     if (isTorch && activeTab.value === 'convert') {
       activeTab.value = 'local'
     }
-    if (!searchQueryTouched.value) {
-      searchQuery.value = isTorch ? 'Qwen/Qwen2.5-0.5B-Instruct' : 'mlx-community Qwen'
-    }
   },
   { immediate: true },
+)
+
+watch(
+  () => activeTab.value,
+  (tab) => {
+    if (tab === 'search' && !modelsStore.searchHasLoaded && !modelsStore.searching) {
+      void modelsStore.searchHFPage(searchQuery.value, 1, pageSize.value)
+    }
+  },
 )
 
 // 导入本地目录弹窗
@@ -121,13 +159,81 @@ onMounted(async () => {
 
 async function handleScan(): Promise<void> {
   await modelsStore.scanAndList()
+  if (modelsStore.skippedModels.length > 0) {
+    workbench.notify(`已完成扫描，跳过 ${modelsStore.skippedModels.length} 个未识别或未完成目录`, 'warn')
+    return
+  }
   workbench.notify('已完成本地模型库扫描', 'ok')
 }
 
+function isDownloadUnrecognized(item: { status: string; message: string }): boolean {
+  return (
+    item.status === 'completed' &&
+    (item.message.includes('未加入本地模型库') || item.message.includes('自动扫描模型库失败'))
+  )
+}
+
+async function runSearch(query: string, page: number): Promise<void> {
+  const paramBounds = PARAM_RANGE_BOUNDS[searchParamRange.value]
+  const sizeBounds = SIZE_RANGE_BOUNDS[searchSizeRange.value]
+  await modelsStore.searchHFPageFiltered(
+    query.trim(),
+    searchCategory.value,
+    paramBounds.min,
+    paramBounds.max,
+    page,
+    pageSize.value,
+    sizeBounds.min,
+    sizeBounds.max,
+  )
+}
+
 async function handleSearch(): Promise<void> {
-  const q = searchQuery.value.trim()
-  if (!q) return
-  await modelsStore.searchHF(q, 24)
+  await runSearch(searchQuery.value, 1)
+}
+
+async function handleFilterChange(): Promise<void> {
+  await runSearch(searchQuery.value, 1)
+}
+
+async function handleClearSearch(): Promise<void> {
+  searchQuery.value = ''
+  await runSearch('', 1)
+}
+
+async function handleResetAllFilters(): Promise<void> {
+  searchQuery.value = ''
+  searchCategory.value = 'text-generation'
+  searchParamRange.value = 'all'
+  searchSizeRange.value = 'all'
+  await runSearch('', 1)
+}
+
+async function handleSearchPage(nextPage: number): Promise<void> {
+  if (nextPage < 1 || modelsStore.searching) return
+  await modelsStore.searchHFPageFiltered(
+    modelsStore.lastSearchQuery,
+    modelsStore.lastSearchCategory || searchCategory.value,
+    modelsStore.lastMinParams,
+    modelsStore.lastMaxParams,
+    nextPage,
+    pageSize.value,
+    modelsStore.lastMinBytes,
+    modelsStore.lastMaxBytes,
+  )
+}
+
+async function handlePageSizeChange(): Promise<void> {
+  await modelsStore.searchHFPageFiltered(
+    modelsStore.lastSearchQuery,
+    modelsStore.lastSearchCategory || searchCategory.value,
+    modelsStore.lastMinParams,
+    modelsStore.lastMaxParams,
+    1,
+    pageSize.value,
+    modelsStore.lastMinBytes,
+    modelsStore.lastMaxBytes,
+  )
 }
 
 async function handleDownload(repoId: string): Promise<void> {
@@ -355,6 +461,20 @@ async function submitConvert(): Promise<void> {
         </div>
       </div>
 
+      <div v-if="modelsStore.skippedModels.length > 0" class="banner banner-warn scan-skipped-banner">
+        <AlertCircle :size="15" class="banner-icon" />
+        <div class="banner-content">
+          <div class="scan-skipped-title">
+            扫描时已跳过 {{ modelsStore.skippedModels.length }} 个缓存目录：
+          </div>
+          <ul class="scan-skipped-list">
+            <li v-for="sk in modelsStore.skippedModels" :key="sk.path">
+              <strong>{{ sk.repo_id }}</strong>：{{ sk.reason }}
+            </li>
+          </ul>
+        </div>
+      </div>
+
       <div v-if="modelsStore.localModels.length === 0" class="empty-state">
         <div class="empty-state-icon"><Boxes :size="18" /></div>
         <h4 class="empty-state-title">
@@ -520,90 +640,296 @@ async function submitConvert(): Promise<void> {
         <div class="panel-header">
           <div>
             <h3 class="section-title">搜索 Hugging Face 模型</h3>
-            <p class="section-sub">优先使用当前设置的镜像端点，下载为并行轻任务，不阻塞训练</p>
+            <p class="section-sub">
+              <template v-if="modelsStore.lastSearchQuery">
+                当前关键词「{{ modelsStore.lastSearchQuery }}」（按下载量排序）
+              </template>
+              <template v-else-if="searchCategory === 'text-generation' && !envStore.isTorch">
+                留空默认展示 mlx-community 热门语言模型，按下载量排序；体积与内存为估算值
+              </template>
+              <template v-else>
+                按下载量排序；非语言模型可搜索并下载到缓存目录，当前微调与聊天仅支持语言模型
+              </template>
+              <template v-if="searchParamRange !== 'all' || searchSizeRange !== 'all'">
+                · 参数量/体积筛选最多扫描前 500 个热门候选（无元数据的仓库会被跳过）
+              </template>
+            </p>
           </div>
           <form class="search-form" @submit.prevent="handleSearch">
+            <select
+              v-model="searchCategory"
+              class="select select-sm filter-select"
+              title="按模型类别筛选"
+              @change="handleFilterChange"
+            >
+              <option value="all">全部类别</option>
+              <optgroup label="文本与语言">
+                <option value="text-generation">语言 / 对话模型</option>
+                <option value="text2text-generation">文本到文本生成</option>
+                <option value="fill-mask">掩码填充</option>
+                <option value="summarization">文本摘要</option>
+                <option value="translation">机器翻译</option>
+                <option value="question-answering">抽取式问答</option>
+                <option value="table-question-answering">表格问答</option>
+                <option value="text-classification">文本分类</option>
+                <option value="token-classification">序列标注 / NER</option>
+                <option value="zero-shot-classification">零样本分类</option>
+                <option value="feature-extraction">向量嵌入 (Embedding)</option>
+                <option value="sentence-similarity">句向量 / 相似度</option>
+              </optgroup>
+              <optgroup label="多模态 / 视觉语言">
+                <option value="image-text-to-text">识图对话 (VLM)</option>
+                <option value="visual-question-answering">视觉问答 (VQA)</option>
+                <option value="document-question-answering">文档问答 / 解析</option>
+                <option value="video-text-to-text">视频理解</option>
+                <option value="any-to-any">全模态 (Any-to-Any)</option>
+              </optgroup>
+              <optgroup label="图像与视觉">
+                <option value="text-to-image">文生图</option>
+                <option value="image-to-image">图生图 / 编辑</option>
+                <option value="image-to-text">图生文 / Caption</option>
+                <option value="object-detection">目标检测</option>
+                <option value="image-segmentation">图像分割</option>
+                <option value="image-classification">图像分类</option>
+                <option value="depth-estimation">深度估计</option>
+                <option value="zero-shot-image-classification">零样本图像分类</option>
+                <option value="image-feature-extraction">图像特征提取</option>
+                <option value="keypoint-detection">关键点检测</option>
+              </optgroup>
+              <optgroup label="语音与音频">
+                <option value="automatic-speech-recognition">语音识别 (ASR)</option>
+                <option value="text-to-speech">语音合成 (TTS)</option>
+                <option value="text-to-audio">文生音频 / 音效 / 音乐</option>
+                <option value="audio-classification">音频分类</option>
+                <option value="audio-to-audio">音频转换 / 分离</option>
+              </optgroup>
+              <optgroup label="视频与 3D">
+                <option value="text-to-video">文生视频</option>
+                <option value="image-to-video">图生视频</option>
+                <option value="video-classification">视频分类</option>
+                <option value="text-to-3d">文生 3D</option>
+                <option value="image-to-3d">图生 3D</option>
+              </optgroup>
+              <optgroup label="其他">
+                <option value="tabular-classification">表格分类</option>
+                <option value="tabular-regression">表格回归</option>
+                <option value="reinforcement-learning">强化学习</option>
+                <option value="graph-ml">图机器学习</option>
+                <option value="robotics">机器人 / VLA</option>
+              </optgroup>
+            </select>
+            <select
+              v-model="searchParamRange"
+              class="select select-sm filter-select filter-select-sm"
+              title="按参数量筛选"
+              @change="handleFilterChange"
+            >
+              <option value="all">全部参数量</option>
+              <option value="le1b">≤ 1B</option>
+              <option value="1b_4b">1B ~ 4B</option>
+              <option value="4b_9b">4B ~ 9B</option>
+              <option value="9b_20b">9B ~ 20B</option>
+              <option value="gt20b">&gt; 20B</option>
+            </select>
+            <select
+              v-model="searchSizeRange"
+              class="select select-sm filter-select filter-select-sm"
+              title="按估算下载体积筛选"
+              @change="handleFilterChange"
+            >
+              <option value="all">全部体积</option>
+              <option value="lt2g">&lt; 2 GB</option>
+              <option value="2_6g">2 ~ 6 GB</option>
+              <option value="6_12g">6 ~ 12 GB</option>
+              <option value="gt12g">&gt; 12 GB</option>
+            </select>
             <div class="search-input-wrap">
               <Search :size="13" class="search-icon" />
               <input
                 v-model="searchQuery"
                 type="text"
                 class="input input-sm search-input"
-                :placeholder="
-                  envStore.isTorch
-                    ? '输入 HF 仓库名或关键词，如 Qwen/Qwen2.5-0.5B-Instruct'
-                    : '输入关键词，如 mlx-community Qwen2.5'
-                "
-                @input="searchQueryTouched = true"
+                :class="{ 'has-clear': Boolean(searchQuery) }"
+                placeholder="留空浏览全部热门，或搜 Qwen / DeepSeek"
               />
+              <button
+                v-if="searchQuery"
+                type="button"
+                class="search-clear-btn"
+                title="清空并返回默认热门列表"
+                @click="handleClearSearch"
+              >
+                <X :size="12" />
+              </button>
             </div>
             <button
               type="submit"
               class="btn btn-sm btn-primary"
-              :disabled="modelsStore.searching || !searchQuery.trim()"
+              :disabled="modelsStore.searching"
             >
               <Loader2 v-if="modelsStore.searching" :size="12" class="spin" />
-              <span>{{ modelsStore.searching ? '搜索中…' : '搜索' }}</span>
+              <span>{{ modelsStore.searching ? '加载中…' : '搜索' }}</span>
             </button>
           </form>
         </div>
 
-        <div v-if="modelsStore.searchResults.length === 0" class="empty-state">
+        <div v-if="modelsStore.searching && modelsStore.searchResults.length === 0" class="empty-state">
+          <div class="empty-state-icon"><Loader2 :size="18" class="spin" /></div>
+          <h4 class="empty-state-title">正在加载模型列表…</h4>
+          <p class="empty-state-desc">正在从 Hugging Face / 镜像获取模型与参数规模信息。</p>
+        </div>
+
+        <div v-else-if="modelsStore.searchResults.length === 0" class="empty-state">
           <div class="empty-state-icon"><Search :size="18" /></div>
-          <h4 class="empty-state-title">输入关键词搜索更多模型</h4>
-          <p v-if="envStore.isTorch" class="empty-state-desc">
+          <h4 class="empty-state-title">
+            {{ modelsStore.searchHasLoaded ? '未找到匹配的模型' : '输入关键词或直接点「搜索」浏览热门模型' }}
+          </h4>
+          <p v-if="modelsStore.lastSearchQuery" class="empty-state-desc">
+            请尝试更短的关键词，或清空搜索查看默认热门模型列表。
+          </p>
+          <p v-else-if="envStore.isTorch" class="empty-state-desc">
             建议搜索标准 Hugging Face safetensors 仓库，如 <code>Qwen/Qwen2.5-0.5B-Instruct</code> 或 <code>Qwen/Qwen2.5-1.5B-Instruct</code>。
           </p>
           <p v-else class="empty-state-desc">
-            建议搜索包含 <code>mlx-community</code> 的 4-bit / 8-bit 量化仓库以获得更佳速度与内存表现。
+            建议搜索 <code>Qwen3</code>、<code>DeepSeek</code> 或清空搜索浏览 <code>mlx-community</code> 热门量化模型。
           </p>
+          <button
+            v-if="modelsStore.lastSearchQuery || searchParamRange !== 'all' || searchSizeRange !== 'all' || searchCategory !== 'text-generation'"
+            type="button"
+            class="btn btn-sm btn-secondary"
+            @click="handleResetAllFilters"
+          >
+            重置筛选，浏览热门语言模型
+          </button>
         </div>
 
-        <div v-else class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>仓库 ID</th>
-                <th>任务类型</th>
-                <th>下载量</th>
-                <th>点赞</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="item in modelsStore.searchResults" :key="item.repo_id">
-                <td>
-                  <div class="repo-row">
-                    <span class="model-name">{{ item.repo_id }}</span>
-                    <span v-if="item.gated" class="badge badge-warn" title="需要配置已获授权的 HF Token">
-                      <Lock :size="10" />
-                      受限仓库
+        <template v-else>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>模型 / 类型</th>
+                  <th>下载大小</th>
+                  <th>预计内存</th>
+                  <th>推荐程度</th>
+                  <th>下载 / 点赞</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in modelsStore.searchResults" :key="item.repo_id">
+                  <td>
+                    <div class="repo-row">
+                      <span class="model-name">{{ item.repo_id }}</span>
+                      <span
+                        class="badge"
+                        :class="formatModelCategory(item.pipeline_tag, item.tags).cls"
+                      >
+                        {{ formatModelCategory(item.pipeline_tag, item.tags).label }}
+                      </span>
+                      <span v-if="item.gated" class="badge badge-warn" title="需要配置已获授权的 HF Token">
+                        <Lock :size="10" />
+                        受限
+                      </span>
+                    </div>
+                    <div class="field-hint">
+                      作者：{{ item.author || '—' }}
+                      <template v-if="item.params_total > 0"> · 参数 {{ formatParamsCount(item.params_total) }}</template>
+                      <template v-if="item.quant_bits > 0"> · {{ item.quant_bits }}-bit</template>
+                    </div>
+                  </td>
+                  <td class="tabular-nums nowrap-cell">
+                    <span v-if="item.est_size_bytes > 0" title="基于 safetensors 参数元信息估算，实际以下载预查为准">
+                      ≈ {{ formatBytes(item.est_size_bytes) }}
                     </span>
-                  </div>
-                  <div class="field-hint">作者：{{ item.author || '—' }}</div>
-                </td>
-                <td><span class="badge badge-neutral">{{ item.pipeline_tag || '通用' }}</span></td>
-                <td class="tabular-nums">{{ formatCount(item.downloads) }}</td>
-                <td class="tabular-nums">
-                  <span class="like-cell">
-                    <Heart :size="12" />
-                    {{ formatCount(item.likes) }}
-                  </span>
-                </td>
-                <td>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    @click="handleDownload(item.repo_id)"
-                  >
-                    <Download :size="12" />
-                    <span>下载</span>
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+                    <span v-else class="field-hint">未知</span>
+                  </td>
+                  <td class="tabular-nums nowrap-cell">
+                    <template v-if="item.est_size_bytes > 0">
+                      <div class="mem-est-main">
+                        微调 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).trainGB.toFixed(1) }} GB
+                      </div>
+                      <div class="field-hint">
+                        推理 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).inferGB.toFixed(1) }} GB
+                      </div>
+                    </template>
+                    <span v-else class="field-hint">—</span>
+                  </td>
+                  <td class="nowrap-cell">
+                    <span
+                      class="badge"
+                      :class="estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).cls"
+                      :title="estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).detail"
+                    >
+                      {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).label }}
+                    </span>
+                  </td>
+                  <td class="tabular-nums nowrap-cell">
+                    <div class="mem-est-main">{{ formatCount(item.downloads) }}</div>
+                    <div class="like-cell field-hint">
+                      <Heart :size="11" />
+                      {{ formatCount(item.likes) }}
+                    </div>
+                  </td>
+                  <td class="nowrap-cell">
+                    <button
+                      v-if="downloadedRepoSet.has(item.repo_id)"
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      @click="activeTab = 'local'"
+                    >
+                      已下载
+                    </button>
+                    <button
+                      v-else
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      @click="handleDownload(item.repo_id)"
+                    >
+                      <Download :size="12" />
+                      <span>下载</span>
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="pagination-bar">
+            <div class="field-hint tabular-nums">
+              第 {{ modelsStore.searchPage }} 页 · 本页 {{ modelsStore.searchResults.length }} 条
+              <template v-if="modelsStore.searching"> · 正在加载…</template>
+            </div>
+            <div class="pagination-actions">
+              <select
+                v-model.number="pageSize"
+                class="select select-sm page-size-select"
+                :disabled="modelsStore.searching"
+                @change="handlePageSizeChange"
+              >
+                <option :value="10">10 条/页</option>
+                <option :value="20">20 条/页</option>
+                <option :value="50">50 条/页</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                :disabled="modelsStore.searching || modelsStore.searchPage <= 1"
+                @click="handleSearchPage(modelsStore.searchPage - 1)"
+              >
+                上一页
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                :disabled="modelsStore.searching || !modelsStore.searchHasMore"
+                @click="handleSearchPage(modelsStore.searchPage + 1)"
+              >
+                下一页
+              </button>
+            </div>
+          </div>
+        </template>
       </section>
     </template>
 
@@ -612,8 +938,17 @@ async function submitConvert(): Promise<void> {
       <div class="panel-header">
         <div>
           <h3 class="section-title">模型下载队列</h3>
-          <p class="section-sub">下载完成后会自动扫描并加入本地模型库；中途取消不影响已完成分片缓存</p>
+          <p class="section-sub">下载完成后会自动扫描并加入本地模型库；中途取消不影响已完成分片缓存，移除记录不会删除磁盘缓存</p>
         </div>
+        <button
+          v-if="modelsStore.hasFinishedDownloads"
+          type="button"
+          class="btn btn-sm btn-secondary"
+          @click="modelsStore.clearFinishedDownloads()"
+        >
+          <Trash2 :size="12" />
+          <span>清空已结束</span>
+        </button>
       </div>
 
       <div v-if="downloadList.length === 0" class="empty-state">
@@ -637,19 +972,23 @@ async function submitConvert(): Promise<void> {
                 class="badge"
                 :class="{
                   'badge-accent': item.status === 'running',
-                  'badge-ok': item.status === 'completed',
-                  'badge-warn': item.status === 'canceled',
+                  'badge-ok': item.status === 'completed' && !isDownloadUnrecognized(item),
+                  'badge-warn': item.status === 'canceled' || isDownloadUnrecognized(item),
                   'badge-err': item.status === 'failed',
                 }"
               >
                 {{
                   item.status === 'running'
-                    ? '下载中'
-                    : item.status === 'completed'
-                      ? '已完成'
-                      : item.status === 'canceled'
-                        ? '已取消'
-                        : '失败'
+                    ? item.progress >= 0.99
+                      ? '校验/落盘中'
+                      : '下载中'
+                    : isDownloadUnrecognized(item)
+                      ? '已完成（未入库）'
+                      : item.status === 'completed'
+                        ? '已完成'
+                        : item.status === 'canceled'
+                          ? '已取消'
+                          : '失败'
                 }}
               </span>
               <span class="pct-label tabular-nums">{{ Math.round(item.progress * 100) }}%</span>
@@ -662,14 +1001,24 @@ async function submitConvert(): Promise<void> {
                 <X :size="12" />
                 <span>取消</span>
               </button>
+              <button
+                v-else
+                type="button"
+                class="btn btn-sm btn-ghost"
+                title="仅从列表移除，不删除磁盘分片缓存"
+                @click="modelsStore.removeDownload(item.taskId)"
+              >
+                <Trash2 :size="12" />
+                <span>移除</span>
+              </button>
             </div>
           </div>
           <div class="progress-track">
             <div
               class="progress-fill"
               :class="{
-                ok: item.status === 'completed',
-                warn: item.status === 'canceled',
+                ok: item.status === 'completed' && !isDownloadUnrecognized(item),
+                warn: item.status === 'canceled' || isDownloadUnrecognized(item),
                 err: item.status === 'failed',
               }"
               :style="{ width: `${Math.max(0, Math.min(100, Math.round(item.progress * 100)))}%` }"
@@ -957,7 +1306,17 @@ async function submitConvert(): Promise<void> {
 .search-form {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
+}
+
+.filter-select {
+  width: 158px;
+}
+
+.filter-select-sm {
+  width: 112px;
 }
 
 .search-input-wrap {
@@ -978,10 +1337,68 @@ async function submitConvert(): Promise<void> {
   padding-left: 28px;
 }
 
+.search-input.has-clear {
+  padding-right: 26px;
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.search-clear-btn:hover {
+  background: rgba(28, 35, 45, 0.08);
+  color: var(--text-primary);
+}
+
 .repo-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.nowrap-cell {
+  white-space: nowrap;
+}
+
+.mem-est-main {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-topbar);
+  flex-wrap: wrap;
+}
+
+.pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-size-select {
+  width: 104px;
 }
 
 .like-cell {
@@ -1065,5 +1482,23 @@ async function submitConvert(): Promise<void> {
   margin: 0;
   font-size: 13px;
   color: var(--text-primary);
+}
+
+.scan-skipped-banner {
+  margin: 12px 16px 0;
+}
+
+.scan-skipped-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.scan-skipped-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
 }
 </style>

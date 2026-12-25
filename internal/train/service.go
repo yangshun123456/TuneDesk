@@ -362,6 +362,9 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 		)
 
 		recordMetric := func(pt MetricPoint) {
+			if pt.TS <= 0 {
+				pt.TS = time.Now().Unix()
+			}
 			if err := s.insertMetric(runID, pt); err != nil {
 				s.logLine(taskID, "stderr", fmt.Sprintf("记录训练指标失败: %v", err))
 			}
@@ -613,7 +616,7 @@ func (s *Service) GetMetrics(runID string) ([]MetricPoint, error) {
 		return nil, errors.New("训练任务 ID 不能为空")
 	}
 	rows, err := s.db.SQL().Query(
-		`SELECT step, split, loss, lr, it_per_sec, tok_per_sec, peak_mem_gb
+		`SELECT step, split, loss, lr, it_per_sec, tok_per_sec, peak_mem_gb, COALESCE(ts, 0)
 		 FROM training_metrics
 		 WHERE run_id = ?
 		 ORDER BY step ASC, id ASC`,
@@ -633,7 +636,7 @@ func (s *Service) GetMetrics(runID string) ([]MetricPoint, error) {
 			tokSec  sql.NullFloat64
 			peakMem sql.NullFloat64
 		)
-		if err := rows.Scan(&pt.Step, &pt.Split, &pt.Loss, &lr, &itSec, &tokSec, &peakMem); err != nil {
+		if err := rows.Scan(&pt.Step, &pt.Split, &pt.Loss, &lr, &itSec, &tokSec, &peakMem, &pt.TS); err != nil {
 			return nil, fmt.Errorf("解析训练指标失败: %w", err)
 		}
 		pt.LR = lr.Float64
@@ -793,6 +796,10 @@ func (s *Service) lookupRunAdapterDir(runID string) (string, error) {
 }
 
 func (s *Service) insertMetric(runID string, pt MetricPoint) error {
+	ts := pt.TS
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
 	_, err := s.db.SQL().Exec(
 		`INSERT INTO training_metrics (run_id, step, split, loss, lr, it_per_sec, tok_per_sec, peak_mem_gb, ts)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -804,7 +811,7 @@ func (s *Service) insertMetric(runID string, pt MetricPoint) error {
 		nullIfZero(pt.ItPerSec),
 		nullIfZero(pt.TokPerSec),
 		nullIfZero(pt.PeakMemGB),
-		time.Now().Unix(),
+		ts,
 	)
 	return err
 }

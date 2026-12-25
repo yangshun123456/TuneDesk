@@ -8,27 +8,211 @@
 """
 
 import argparse
+import base64
+import binascii
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 SSE_DONE = "data: [DONE]\n\n"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+_ALLOWED_IMAGE_MIMES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+}
+_VLM_MODEL_TYPES = {
+    "qwen2_vl",
+    "qwen2_5_vl",
+    "qwen3_vl",
+    "llava",
+    "llava_next",
+    "llava_onevision",
+    "gemma3",
+    "gemma3n",
+    "internvl",
+    "minicpmv",
+    "pixtral",
+    "mllama",
+    "paligemma",
+    "idefics",
+    "idefics2",
+    "idefics3",
+    "phi3_v",
+    "phi4mm",
+    "smolvlm",
+    "molmo",
+    "florence2",
+    "janus",
+    "deepseek_vl",
+    "vision_encoder_decoder",
+    "aria",
+    "aya_vision",
+    "mistral3",
+    "kimi_vl",
+}
+_VLM_ARCH_TOKENS = (
+    "vlfor",
+    "vision2seq",
+    "imagetexttotext",
+    "llava",
+    "mllama",
+    "paligemma",
+    "internvl",
+    "pixtral",
+    "idefics",
+    "gemma3forconditionalgeneration",
+    "qwen2vl",
+    "qwen2_5_vl",
+    "qwen3vl",
+    "smolvlm",
+    "minicpmv",
+    "phi3v",
+    "molmo",
+    "florence2",
+    "janus",
+    "deepseekvl",
+)
+
+
+def is_vlm_model_dir(model_path: str) -> bool:
+    """仅依据模型目录内 config.json 判断是否为原生多模态识图（VLM）模型。"""
+    if not model_path:
+        return False
+    cfg_path = os.path.join(model_path, "config.json")
+    if not os.path.isfile(cfg_path):
+        return False
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    model_type = str(cfg.get("model_type") or "").strip().lower()
+    if model_type in _VLM_MODEL_TYPES or model_type.endswith("_vl"):
+        return True
+    archs = cfg.get("architectures")
+    if isinstance(archs, list):
+        for arch in archs:
+            low = str(arch or "").strip().lower()
+            if any(tok in low for tok in _VLM_ARCH_TOKENS):
+                return True
+    return False
+
+
+def decode_image_data_url(data_url: str) -> Tuple[bytes, str]:
+    """校验并解码 base64 图片 data URL，返回 (bytes, 扩展名)。"""
+    raw_url = (data_url or "").strip()
+    if not raw_url.startswith("data:") or ";base64," not in raw_url:
+        raise ValueError("图片地址必须为合法的 data:image/*;base64,... 格式。")
+    header, b64_part = raw_url.split(";base64,", 1)
+    mime = header[len("data:") :].strip().lower()
+    ext = _ALLOWED_IMAGE_MIMES.get(mime)
+    if not ext:
+        raise ValueError(f"不支持的图片 MIME 类型 {mime!r}：仅支持 PNG / JPEG / WebP。")
+    try:
+        data = base64.b64decode(b64_part, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"图片 base64 编码无效：{exc}") from exc
+    if not data:
+        raise ValueError("图片数据为空。")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("单张图片大小超过 10 MiB 上限。")
+    return data, ext
+
+
+def parse_multimodal_messages(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """校验并规整 OpenAI 多模态 messages，返回 (normalized_messages, image_data_urls)。"""
+    normalized: List[Dict[str, Any]] = []
+    image_urls: List[str] = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            raise ValueError(f"messages[{idx}] 必须为 JSON 对象。")
+        role = str(msg.get("role") or "user")
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            normalized.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            raise ValueError(f"messages[{idx}].content 必须为字符串或内容块数组。")
+        parts: List[Dict[str, Any]] = []
+        for pidx, part in enumerate(content):
+            if not isinstance(part, dict):
+                raise ValueError(f"messages[{idx}].content[{pidx}] 必须为对象。")
+            ptype = str(part.get("type") or "").strip()
+            if ptype == "text":
+                parts.append({"type": "text", "text": str(part.get("text") or "")})
+            elif ptype == "image_url":
+                img_obj = part.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else ""
+                if not isinstance(url, str) or not url.strip():
+                    raise ValueError(f"messages[{idx}].content[{pidx}].image_url.url 缺失。")
+                # 触发严格 base64 / MIME / 10 MiB 校验
+                decode_image_data_url(url)
+                image_urls.append(url.strip())
+                parts.append({"type": "image"})
+            else:
+                raise ValueError(f"不支持的内容块类型：{ptype!r}")
+        normalized.append({"role": role, "content": parts})
+    return normalized, image_urls
+
+
+def materialize_data_urls_to_tempfiles(data_urls: Sequence[str], temp_dir: Optional[str] = None) -> List[str]:
+    """将 base64 图片 data URL 写入临时文件，若中途失败则立即清理已创建文件。"""
+    paths: List[str] = []
+    try:
+        for url in data_urls:
+            raw, ext = decode_image_data_url(url)
+            fd, path = tempfile.mkstemp(prefix="tunedesk-vlm-", suffix=ext, dir=temp_dir)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+            except Exception:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+            paths.append(path)
+        return paths
+    except Exception:
+        cleanup_temp_files(paths)
+        raise
+
+
+def cleanup_temp_files(paths: Sequence[str]) -> None:
+    """安全删除临时图片文件集合。"""
+    for p in paths:
+        if not p:
+            continue
+        try:
+            if os.path.exists(p):
+                os.unlink(p)
+        except OSError:
+            pass
 
 
 def build_chat_prompt(tokenizer: Any, messages: List[Dict[str, Any]]) -> str:
-    """优先使用 tokenizer.apply_chat_template 构造推理提示词，失败时回退简单拼接。"""
+    """优先使用 tokenizer（或 AutoProcessor.tokenizer）的 apply_chat_template 构造提示词，失败时回退简单拼接。"""
+    nested_tok = getattr(tokenizer, "tokenizer", None)
     has_template = bool(
         hasattr(tokenizer, "apply_chat_template")
-        and getattr(tokenizer, "chat_template", None)
+        and (getattr(tokenizer, "chat_template", None) or getattr(nested_tok, "chat_template", None))
     )
     if has_template:
         try:
@@ -148,12 +332,13 @@ def format_completion_response(
 
 
 def validate_chat_messages(messages: Any) -> Optional[str]:
-    """校验 /v1/chat/completions 的 messages 数组，合法返回 None，否则返回中文错误信息。"""
+    """校验 /v1/chat/completions 的 messages 数组（含多模态图片 base64 与体积上限）。"""
     if not isinstance(messages, list) or len(messages) == 0:
         return "messages 必须为非空数组。"
-    for idx, item in enumerate(messages):
-        if not isinstance(item, dict):
-            return f"messages[{idx}] 必须为 JSON 对象。"
+    try:
+        parse_multimodal_messages(messages)
+    except ValueError as exc:
+        return str(exc)
     return None
 
 
@@ -280,17 +465,40 @@ class _TorchModelState:
 
         self.device, self.provider = _resolve_device(torch, provider, gpu_index)
         self.dtype = resolve_torch_dtype(torch, self.provider)
+        self.is_vlm = is_vlm_model_dir(model_path)
+        self.processor = None
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
-        if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+        if self.is_vlm:
+            from transformers import AutoProcessor  # type: ignore
 
-        model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            torch_dtype=self.dtype,
-            low_cpu_mem_usage=True,
-            trust_remote_code=False,
-        )
+            try:
+                from transformers import AutoModelForImageTextToText as _VLMAutoModel  # type: ignore
+            except ImportError:
+                from transformers import AutoModelForVision2Seq as _VLMAutoModel  # type: ignore
+
+            self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=False)
+            self.tokenizer = getattr(self.processor, "tokenizer", None) or AutoTokenizer.from_pretrained(
+                model_path, trust_remote_code=False
+            )
+            if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+            model = _VLMAutoModel.from_pretrained(
+                model_path,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+                trust_remote_code=False,
+            )
+        else:
+            self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+            if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+
+            model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                torch_dtype=self.dtype,
+                low_cpu_mem_usage=True,
+                trust_remote_code=False,
+            )
         if adapter_path:
             from peft import PeftModel  # type: ignore
 
@@ -301,10 +509,32 @@ class _TorchModelState:
         self.created = int(time.time())
 
     def prepare_inputs(self, messages: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
+        norm_messages, image_urls = parse_multimodal_messages(messages)
+        if self.is_vlm and image_urls and self.processor is not None:
+            from PIL import Image  # type: ignore
+
+            pil_images = []
+            for url in image_urls:
+                raw, _ext = decode_image_data_url(url)
+                pil_images.append(Image.open(BytesIO(raw)).convert("RGB"))
+            prompt = build_chat_prompt(self.processor, norm_messages)
+            encoded = self.processor(text=[prompt], images=pil_images, return_tensors="pt")
+            payload: Dict[str, Any] = {}
+            for key, val in encoded.items():
+                if hasattr(val, "to"):
+                    if hasattr(val, "is_floating_point") and val.is_floating_point():
+                        payload[key] = val.to(device=self.device, dtype=self.dtype)
+                    else:
+                        payload[key] = val.to(self.device)
+                else:
+                    payload[key] = val
+            prompt_len = int(payload["input_ids"].shape[1]) if "input_ids" in payload else 0
+            return payload, prompt_len
+
         prompt = build_chat_prompt(self.tokenizer, messages)
         encoded = self.tokenizer(prompt, return_tensors="pt")
         input_ids = encoded["input_ids"].to(self.device)
-        payload: Dict[str, Any] = {"input_ids": input_ids}
+        payload = {"input_ids": input_ids}
         if "attention_mask" in encoded:
             payload["attention_mask"] = encoded["attention_mask"].to(self.device)
         return payload, int(input_ids.shape[1])
@@ -383,7 +613,11 @@ def _make_handler(state: _TorchModelState):
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                content_len = 0
+                self._send_error(400, "Content-Length 请求头无效。")
+                return
+            if content_len < 0 or content_len > MAX_REQUEST_BODY_BYTES:
+                self._send_error(413, "请求体大小超出上限（64 MiB）。")
+                return
             raw_body = self.rfile.read(content_len) if content_len > 0 else b""
             try:
                 req = json.loads(raw_body.decode("utf-8"))
@@ -398,6 +632,15 @@ def _make_handler(state: _TorchModelState):
             msg_err = validate_chat_messages(messages)
             if msg_err:
                 self._send_error(400, msg_err)
+                return
+
+            try:
+                _norm_msgs, img_urls = parse_multimodal_messages(messages)
+            except ValueError as exc:
+                self._send_error(400, str(exc))
+                return
+            if img_urls and not getattr(state, "is_vlm", False):
+                self._send_error(400, "当前加载的是纯文本模型，不支持 image_url 多模态输入。")
                 return
 
             stream = bool(req.get("stream", False))

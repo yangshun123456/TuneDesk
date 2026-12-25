@@ -219,9 +219,19 @@ func TestStartMetricsAndAdapterRegistration(t *testing.T) {
 	if len(metrics) != 3 {
 		t.Fatalf("got %d metrics, want 3: %+v", len(metrics), metrics)
 	}
+	for i, m := range metrics {
+		if m.TS <= 0 {
+			t.Errorf("metrics[%d].TS = %d, want > 0", i, m.TS)
+		}
+	}
 	mu.Lock()
 	if len(emitted) != 3 {
 		t.Errorf("onMetric called %d times, want 3", len(emitted))
+	}
+	for i, m := range emitted {
+		if m.TS <= 0 {
+			t.Errorf("emitted[%d].TS = %d, want > 0", i, m.TS)
+		}
 	}
 	mu.Unlock()
 

@@ -17,6 +17,7 @@ import {
   type FuseRequest,
   type MemoryEstimate,
   type MetricPoint,
+  type PruneResult,
   type RunConfig,
   type TaskEventPayload,
   type TrainingRunRecord,
@@ -229,6 +230,22 @@ export const useTrainStore = defineStore('train', () => {
     }
   }
 
+  async function pruneCheckpointsKeepTop(
+    id: string,
+    keepTop = 3,
+    keepFinal = true,
+  ): Promise<PruneResult | null> {
+    clearError()
+    try {
+      const res = await wailsApi.adapter.pruneCheckpointsKeepTop(id, keepTop, keepFinal)
+      await loadAdapters()
+      return res
+    } catch (err) {
+      setError(err)
+      return null
+    }
+  }
+
   async function deleteAdapter(id: string, deleteFiles: boolean): Promise<boolean> {
     clearError()
     try {
@@ -407,6 +424,7 @@ export const useTrainStore = defineStore('train', () => {
     importExternalAdapter,
     updateAdapterMeta,
     deleteAdapterCheckpoint,
+    pruneCheckpointsKeepTop,
     deleteAdapter,
     compareBaseVsLoRA,
     startFuse,

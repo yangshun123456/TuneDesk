@@ -19,6 +19,10 @@ export const useEnvStore = defineStore('env', () => {
   const downloadingGGUFScript = ref(false)
   const installingKB = ref(false)
   const downloadingKBModel = ref(false)
+  const installingASR = ref(false)
+  const installingTTS = ref(false)
+  const installingVLM = ref(false)
+  const installingTorchPillow = ref(false)
   const exportingDiagnostics = ref(false)
   const error = ref<FrontendError | null>(null)
 
@@ -45,6 +49,11 @@ export const useEnvStore = defineStore('env', () => {
   const ggufReady = computed(() => Boolean(status.value?.gguf_venv_ready))
   const kbReady = computed(() => Boolean(status.value?.kb_venv_ready))
   const kbModelReady = computed(() => Boolean(status.value?.kb_model_ready))
+  const asrReady = computed(() => Boolean(status.value?.asr_venv_ready))
+  const ttsReady = computed(() => Boolean(status.value?.tts_venv_ready))
+  const espeakFound = computed(() => Boolean(status.value?.espeak_found))
+  const vlmReady = computed(() => Boolean(status.value?.vlm_venv_ready))
+  const torchPillowReady = computed(() => Boolean(status.value?.torch_pillow_ready))
   const llamaReady = computed(
     () => Boolean(status.value?.llama_quantize_path && status.value?.convert_script_path),
   )
@@ -150,6 +159,66 @@ export const useEnvStore = defineStore('env', () => {
     }
   }
 
+  async function installASR(pypiMirror = ''): Promise<boolean> {
+    installingASR.value = true
+    clearError()
+    try {
+      await wailsApi.env.installASR(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingASR.value = false
+    }
+  }
+
+  async function installTTS(pypiMirror = ''): Promise<boolean> {
+    installingTTS.value = true
+    clearError()
+    try {
+      await wailsApi.env.installTTS(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingTTS.value = false
+    }
+  }
+
+  async function installVLM(pypiMirror = ''): Promise<boolean> {
+    installingVLM.value = true
+    clearError()
+    try {
+      await wailsApi.env.installVLM(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingVLM.value = false
+    }
+  }
+
+  async function installTorchPillow(pypiMirror = ''): Promise<boolean> {
+    installingTorchPillow.value = true
+    clearError()
+    try {
+      await wailsApi.env.installTorchPillow(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingTorchPillow.value = false
+    }
+  }
+
   async function exportDiagnostics(destPath: string): Promise<boolean> {
     exportingDiagnostics.value = true
     clearError()
@@ -173,6 +242,10 @@ export const useEnvStore = defineStore('env', () => {
     downloadingGGUFScript,
     installingKB,
     downloadingKBModel,
+    installingASR,
+    installingTTS,
+    installingVLM,
+    installingTorchPillow,
     exportingDiagnostics,
     error,
     archSupported,
@@ -190,6 +263,11 @@ export const useEnvStore = defineStore('env', () => {
     ggufReady,
     kbReady,
     kbModelReady,
+    asrReady,
+    ttsReady,
+    espeakFound,
+    vlmReady,
+    torchPillowReady,
     llamaReady,
     detect,
     installRuntime,
@@ -198,6 +276,10 @@ export const useEnvStore = defineStore('env', () => {
     installGGUF,
     installKB,
     downloadKBModel,
+    installASR,
+    installTTS,
+    installVLM,
+    installTorchPillow,
     exportDiagnostics,
     clearError,
   }

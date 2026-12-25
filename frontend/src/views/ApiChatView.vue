@@ -13,6 +13,7 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  ImagePlus,
   Loader2,
   MessageSquarePlus,
   Play,
@@ -69,6 +70,8 @@ const chatScrollEl = ref<HTMLDivElement | null>(null)
 const selectedKbId = ref('')
 const kbTopK = 4
 const expandedCitations = ref<Record<string, boolean>>({})
+const pendingImagePaths = ref<string[]>([])
+const lightboxImageURL = ref('')
 
 // 重命名 / 删除会话
 const renameTarget = ref<{ id: string; title: string } | null>(null)
@@ -152,6 +155,22 @@ const isServerRunning = computed(() => chatStore.serverStatus.state === 'running
 const isServerBusyState = computed(
   () => chatStore.serverBusy || chatStore.serverStatus.state === 'starting',
 )
+const sessionHasImages = computed(() =>
+  chatStore.messages.some((m) => Array.isArray(m.attachments) && m.attachments.length > 0),
+)
+const needsWindowsPillowBanner = computed(
+  () =>
+    envStore.isTorch &&
+    !envStore.torchPillowReady &&
+    (chatStore.isVLM || (chatStore.error?.userMessage || '').toLowerCase().includes('pillow')),
+)
+const needsMacVLMBanner = computed(
+  () =>
+    !envStore.isTorch &&
+    !envStore.vlmReady &&
+    ((chatStore.error?.userMessage || '').includes('mlx-vlm') ||
+      (chatStore.error?.userMessage || '').includes('vlm-venv')),
+)
 
 watch(
   () => serverForm.value.adapter_id,
@@ -168,18 +187,14 @@ watch(
 )
 
 watch(
-  () => chatStore.currentSession,
-  (sess) => {
-    if (sess && sess.system_prompt) {
-      systemPrompt.value = sess.system_prompt
-    }
-  },
-)
-
-watch(
   () => chatStore.currentSessionId,
   () => {
     expandedCitations.value = {}
+    pendingImagePaths.value = []
+    const sess = chatStore.currentSession
+    if (sess) {
+      systemPrompt.value = sess.system_prompt || ''
+    }
   },
 )
 
@@ -190,6 +205,22 @@ watch(
       selectedKbId.value = ''
     }
   },
+)
+
+watch(
+  () => chatStore.messages,
+  (list) => {
+    for (const msg of list) {
+      if (Array.isArray(msg.attachments)) {
+        for (const att of msg.attachments) {
+          if (att?.file_name && !chatStore.imageDataURLs[att.file_name]) {
+            void chatStore.ensureImageDataURL(att.file_name)
+          }
+        }
+      }
+    }
+  },
+  { immediate: true },
 )
 
 watch(
@@ -324,17 +355,68 @@ async function confirmDeleteSession(): Promise<void> {
   }
 }
 
+async function pickImages(): Promise<void> {
+  if (!isServerRunning.value || !chatStore.isVLM) {
+    workbench.notify('请先启动识图模型（VLM）后再上传图片', 'warn')
+    return
+  }
+  const remain = 4 - pendingImagePaths.value.length
+  if (remain <= 0) {
+    workbench.notify('单条消息最多附带 4 张图片', 'warn')
+    return
+  }
+  try {
+    const picked = await wailsApi.dialog.pickImageFiles()
+    if (!Array.isArray(picked) || picked.length === 0) return
+    const merged = [...pendingImagePaths.value]
+    for (const p of picked) {
+      if (p && !merged.includes(p)) {
+        merged.push(p)
+      }
+      if (merged.length >= 4) break
+    }
+    pendingImagePaths.value = merged
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '选择图片失败', 'err')
+  }
+}
+
+function removePendingImage(idx: number): void {
+  pendingImagePaths.value = pendingImagePaths.value.filter((_, i) => i !== idx)
+}
+
+async function handleInstallPillowFromChat(): Promise<void> {
+  const ok = await envStore.installTorchPillow(appStore.settings?.pypi_mirror || 'tsinghua')
+  if (ok) {
+    chatStore.clearError()
+    workbench.notify('已补装 pillow 识图依赖，请重新启动识图模型', 'ok')
+  }
+}
+
+async function handleInstallVLMFromChat(): Promise<void> {
+  const ok = await envStore.installVLM(appStore.settings?.pypi_mirror || 'tsinghua')
+  if (ok) {
+    chatStore.clearError()
+    workbench.notify('已安装 vlm-venv（mlx-vlm），请重新启动识图模型', 'ok')
+  }
+}
+
 async function handleSend(): Promise<void> {
   const prompt = draft.value.trim()
-  if (!prompt || chatStore.streaming) return
+  const images = [...pendingImagePaths.value]
+  if ((!prompt && images.length === 0) || chatStore.streaming) return
   if (!isServerRunning.value) {
     workbench.notify('请先启动顶部的本地 API 服务再发送消息', 'warn')
+    return
+  }
+  if (images.length > 0 && !chatStore.isVLM) {
+    workbench.notify('当前为纯文本模型，请切换并启动识图模型（VLM）后再发送图片', 'warn')
     return
   }
   let sessionId = chatStore.currentSessionId
   if (!sessionId) {
     const sess = await chatStore.createSession(
-      prompt.slice(0, 18),
+      (prompt || '图片对话').slice(0, 18),
       systemPrompt.value.trim(),
       chatStore.serverStatus.model_label,
     )
@@ -342,19 +424,25 @@ async function handleSend(): Promise<void> {
     sessionId = sess.id
   }
   draft.value = ''
+  pendingImagePaths.value = []
   const kbId = selectedKbId.value.trim() || undefined
-  await chatStore.sendMessage(
+  const sent = await chatStore.sendMessage(
     {
       session_id: sessionId,
       prompt,
       system_prompt: systemPrompt.value.trim(),
+      system_prompt_set: true,
       temperature: Number(temperature.value),
       top_p: Number(topP.value),
       max_tokens: Number(maxTokens.value),
+      ...(images.length > 0 ? { image_paths: images } : {}),
     },
     kbId,
     kbId ? kbTopK : undefined,
   )
+  if (!sent && images.length > 0) {
+    pendingImagePaths.value = images
+  }
 }
 
 function toggleCitations(msgId: string): void {
@@ -460,6 +548,9 @@ async function submitCurate(): Promise<void> {
           </span>
           <span v-if="chatStore.serverStatus.model_label && isServerRunning" class="badge badge-neutral">
             {{ chatStore.serverStatus.model_label }}
+          </span>
+          <span v-if="isServerRunning && chatStore.isVLM" class="badge badge-accent">
+            识图模型 (VLM)
           </span>
         </div>
 
@@ -634,6 +725,38 @@ async function submitCurate(): Promise<void> {
         </div>
       </div>
 
+      <div v-if="needsWindowsPillowBanner" class="banner banner-warn">
+        <AlertTriangle :size="14" class="banner-icon" />
+        <div class="banner-content">
+          当前 Windows PyTorch 环境缺少识图依赖 <code>pillow</code>（将使用 <code>torch_constraints.txt</code> 保护 GPU 版本）。
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="envStore.installingTorchPillow"
+          @click="handleInstallPillowFromChat"
+        >
+          <Loader2 v-if="envStore.installingTorchPillow" :size="12" class="spin" />
+          <span>{{ envStore.installingTorchPillow ? '补装中…' : '一键补装 pillow' }}</span>
+        </button>
+      </div>
+
+      <div v-if="needsMacVLMBanner" class="banner banner-warn">
+        <AlertTriangle :size="14" class="banner-icon" />
+        <div class="banner-content">
+          macOS 识图模型需独立安装 <code>vlm-venv</code>（<code>mlx-vlm</code>），不影响现有 MLX 训练环境。
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="envStore.installingVLM"
+          @click="handleInstallVLMFromChat"
+        >
+          <Loader2 v-if="envStore.installingVLM" :size="12" class="spin" />
+          <span>{{ envStore.installingVLM ? '安装中…' : '一键安装 vlm-venv' }}</span>
+        </button>
+      </div>
+
       <div v-if="serverForm.lan_enabled" class="banner banner-warn">
         <AlertTriangle :size="14" class="banner-icon" />
         <div class="banner-content">
@@ -773,6 +896,27 @@ async function submitCurate(): Promise<void> {
                 <summary>深度思考过程</summary>
                 <pre class="think-pre">{{ msg.reasoning }}</pre>
               </details>
+              <div
+                v-if="msg.attachments && msg.attachments.length > 0"
+                class="msg-images-grid"
+              >
+                <button
+                  v-for="att in msg.attachments"
+                  :key="att.file_name"
+                  type="button"
+                  class="msg-img-thumb"
+                  :title="`点击查看大图 (${att.file_name})`"
+                  @click="chatStore.imageDataURLs[att.file_name] && (lightboxImageURL = chatStore.imageDataURLs[att.file_name])"
+                >
+                  <img
+                    v-if="chatStore.imageDataURLs[att.file_name]"
+                    :src="chatStore.imageDataURLs[att.file_name]"
+                    :alt="att.file_name"
+                  />
+                  <span v-else-if="chatStore.failedImages[att.file_name]" class="msg-img-loading">图片已丢失</span>
+                  <span v-else class="msg-img-loading">加载图片…</span>
+                </button>
+              </div>
               <div class="msg-content">{{ msg.content }}</div>
               <div
                 v-if="msg.role === 'assistant' && msg.citations && msg.citations.length > 0"
@@ -878,6 +1022,31 @@ async function submitCurate(): Promise<void> {
             >
               仅关键词
             </span>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              :disabled="!isServerRunning || !chatStore.isVLM || pendingImagePaths.length >= 4"
+              :title="!isServerRunning ? '请先启动本地 API 服务' : chatStore.isVLM ? '上传图片（单条最多 4 张，每张不超过 10 MiB）' : '请切换并启动识图模型 (VLM) 后上传图片'"
+              @click="pickImages"
+            >
+              <ImagePlus :size="12" />
+              <span>上传图片{{ pendingImagePaths.length > 0 ? ` (${pendingImagePaths.length}/4)` : '' }}</span>
+            </button>
+            <span
+              v-if="isServerRunning && !chatStore.isVLM && sessionHasImages"
+              class="badge badge-neutral"
+              title="纯文本模型不接收历史图片，仅继续纯文本上下文"
+            >
+              已自动忽略历史图片
+            </span>
+          </div>
+          <div v-if="pendingImagePaths.length > 0" class="pending-images-bar">
+            <div v-for="(imgPath, idx) in pendingImagePaths" :key="imgPath" class="pending-img-chip">
+              <span class="pending-img-name font-mono">{{ basenamePath(imgPath) }}</span>
+              <button type="button" class="btn btn-ghost btn-icon chip-rm" @click="removePendingImage(idx)">
+                <X :size="11" />
+              </button>
+            </div>
           </div>
           <div class="chat-composer">
             <textarea
@@ -900,7 +1069,7 @@ async function submitCurate(): Promise<void> {
               v-else
               type="button"
               class="btn btn-primary composer-btn"
-              :disabled="!draft.trim() || !isServerRunning"
+              :disabled="(!draft.trim() && pendingImagePaths.length === 0) || !isServerRunning"
               @click="handleSend"
             >
               <Send :size="13" />
@@ -951,6 +1120,16 @@ async function submitCurate(): Promise<void> {
           <button type="button" class="btn btn-secondary" @click="deleteSessionId = ''">取消</button>
           <button type="button" class="btn btn-danger-solid" @click="confirmDeleteSession">确认删除</button>
         </div>
+      </div>
+    </div>
+
+    <!-- 历史图片灯箱预览 -->
+    <div v-if="lightboxImageURL" class="modal-backdrop" @click.self="lightboxImageURL = ''">
+      <div class="lightbox-dialog" role="dialog" aria-modal="true">
+        <button type="button" class="btn btn-ghost btn-icon lightbox-close" @click="lightboxImageURL = ''">
+          <X :size="16" />
+        </button>
+        <img :src="lightboxImageURL" alt="预览大图" class="lightbox-img" />
       </div>
     </div>
 
@@ -1520,6 +1699,95 @@ async function submitCurate(): Promise<void> {
 .confirm-text {
   margin: 0;
   font-size: 13px;
+}
+
+.msg-images-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.msg-img-thumb {
+  padding: 0;
+  width: 96px;
+  height: 96px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(0, 0, 0, 0.08);
+  cursor: zoom-in;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.msg-img-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.msg-img-loading {
+  font-size: 11px;
+  color: inherit;
+  opacity: 0.75;
+}
+
+.pending-images-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.pending-img-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 8px;
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11.5px;
+}
+
+.pending-img-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-rm {
+  width: 18px;
+  height: 18px;
+}
+
+.lightbox-dialog {
+  position: relative;
+  max-width: 90vw;
+  max-height: 90vh;
+  padding: 12px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-surface);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+}
+
+.lightbox-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.lightbox-img {
+  display: block;
+  max-width: 85vw;
+  max-height: 82vh;
+  object-fit: contain;
+  border-radius: 6px;
 }
 
 @media (max-width: 960px) {

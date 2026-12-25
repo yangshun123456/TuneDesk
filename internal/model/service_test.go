@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -663,5 +664,388 @@ func TestDelete_RejectsProtectedPaths(t *testing.T) {
 		if count != 1 {
 			t.Fatalf("expected model row %q preserved when deletion rejected", id)
 		}
+	}
+}
+
+func TestSearchHFPage_EmptyDefaultsAndPagination(t *testing.T) {
+	svc, paths, _, _, _, _ := newTestFixture(t)
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc.runtimePythonFn = func() string { return pyPath }
+
+	var capturedArgs []string
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		capturedArgs = append([]string(nil), spec.Args...)
+		onLine("stdout", `{"event":"done","items":[{"repo_id":"mlx-community/Qwen3-8B-4bit","author":"mlx-community","downloads":100,"likes":10}],"has_more":true}`)
+		return nil
+	}
+
+	// 1. macOS 空搜索默认浏览 mlx-community 文本生成模型，第 2 页 offset=20
+	svc.backendFn = func() string { return "mlx" }
+	page, err := svc.SearchHFPage(context.Background(), "   ", 2, 20)
+	if err != nil {
+		t.Fatalf("SearchHFPage mlx empty failed: %v", err)
+	}
+	if page.Page != 2 || page.PageSize != 20 || !page.HasMore || len(page.Items) != 1 {
+		t.Fatalf("unexpected mlx page: %+v", page)
+	}
+	joined := strings.Join(capturedArgs, " ")
+	for _, want := range []string{"--author mlx-community", "--filter text-generation", "--offset 20", "--limit 20"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected args %q to contain %q", joined, want)
+		}
+	}
+
+	// 2. Windows torch 空搜索默认过滤 text-generation，不限制 author
+	svc.backendFn = func() string { return "torch" }
+	_, err = svc.SearchHFPage(context.Background(), "", 1, 10)
+	if err != nil {
+		t.Fatalf("SearchHFPage torch empty failed: %v", err)
+	}
+	joined = strings.Join(capturedArgs, " ")
+	if strings.Contains(joined, "--author") || !strings.Contains(joined, "--filter text-generation") || !strings.Contains(joined, "--offset 0") {
+		t.Errorf("unexpected torch empty args: %q", joined)
+	}
+
+	// 3. 有关键词时不限制 author/filter，支持全局搜索
+	svc.backendFn = func() string { return "mlx" }
+	_, err = svc.SearchHFPage(context.Background(), "DeepSeek", 1, 20)
+	if err != nil {
+		t.Fatalf("SearchHFPage keyword failed: %v", err)
+	}
+	joined = strings.Join(capturedArgs, " ")
+	if strings.Contains(joined, "--author") || strings.Contains(joined, "--filter") || !strings.Contains(joined, "--query DeepSeek") {
+		t.Errorf("unexpected keyword args: %q", joined)
+	}
+}
+
+func TestSearchHFPageFiltered_CategoryAndParamRange(t *testing.T) {
+	svc, paths, _, _, _, _ := newTestFixture(t)
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc.runtimePythonFn = func() string { return pyPath }
+
+	var capturedArgs []string
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		capturedArgs = append([]string(nil), spec.Args...)
+		onLine("stdout", `{"event":"done","items":[],"has_more":false}`)
+		return nil
+	}
+	svc.backendFn = func() string { return "mlx" }
+
+	// 1. 非语言类别（如 ASR）即使空关键词也不得锁死 mlx-community，且透传参数量上下限
+	_, err := svc.SearchHFPageFiltered(context.Background(), HFSearchOptions{
+		Category:  "automatic-speech-recognition",
+		MinParams: 1_000_000_001,
+		MaxParams: 4_000_000_000,
+		Page:      1,
+		PageSize:  20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHFPageFiltered ASR failed: %v", err)
+	}
+	joined := strings.Join(capturedArgs, " ")
+	if strings.Contains(joined, "--author") {
+		t.Errorf("non-LLM category must not lock --author mlx-community: %q", joined)
+	}
+	for _, want := range []string{
+		"--filter automatic-speech-recognition",
+		"--min-params 1000000001",
+		"--max-params 4000000000",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected args %q to contain %q", joined, want)
+		}
+	}
+
+	// 2. category="all" 不传 --filter 或 --author
+	_, err = svc.SearchHFPageFiltered(context.Background(), HFSearchOptions{
+		Category:  "all",
+		MaxParams: 1_000_000_000,
+		Page:      1,
+		PageSize:  15,
+	})
+	if err != nil {
+		t.Fatalf("SearchHFPageFiltered all failed: %v", err)
+	}
+	joined = strings.Join(capturedArgs, " ")
+	if strings.Contains(joined, "--author") || strings.Contains(joined, "--filter") || !strings.Contains(joined, "--max-params 1000000000") {
+		t.Errorf("unexpected all-category args: %q", joined)
+	}
+
+	// 3. macOS 空关键词 + text-generation 仍默认浏览 mlx-community
+	_, err = svc.SearchHFPageFiltered(context.Background(), HFSearchOptions{
+		Category: "text-generation",
+		Page:     1,
+		PageSize: 20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHFPageFiltered mlx text-gen failed: %v", err)
+	}
+	joined = strings.Join(capturedArgs, " ")
+	if !strings.Contains(joined, "--author mlx-community") || !strings.Contains(joined, "--filter text-generation") {
+		t.Errorf("expected mlx-community + text-generation, got %q", joined)
+	}
+
+	// 4. 下载体积范围（MinBytes/MaxBytes）与参数量可组合透传
+	const twoGiB int64 = 2 * 1024 * 1024 * 1024
+	const sixGiB int64 = 6 * 1024 * 1024 * 1024
+	_, err = svc.SearchHFPageFiltered(context.Background(), HFSearchOptions{
+		Category:  "text-generation",
+		MinParams: 1_000_000_001,
+		MaxParams: 4_000_000_000,
+		MinBytes:  twoGiB + 1,
+		MaxBytes:  sixGiB,
+		Page:      1,
+		PageSize:  20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHFPageFiltered bytes range failed: %v", err)
+	}
+	joined = strings.Join(capturedArgs, " ")
+	for _, want := range []string{
+		"--min-params 1000000001",
+		"--max-params 4000000000",
+		"--min-bytes 2147483649",
+		"--max-bytes 6442450944",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected args %q to contain %q", joined, want)
+		}
+	}
+}
+
+func TestStartDownload_CapsProgressAt99AndShowsVerifyHintBeforeFinalize(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	cacheDir := filepath.Join(home, "hf-cache")
+	mustMkdirAll(t, cacheDir)
+
+	settings := config.NewStore(paths)
+	cfg := config.DefaultSettings(paths)
+	cfg.HFCacheDirs = []string{cacheDir}
+	if err := settings.Save(cfg); err != nil {
+		t.Fatalf("settings.Save: %v", err)
+	}
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+	database, err := db.Open(paths.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	var (
+		mu     sync.Mutex
+		events []task.Event
+	)
+	tasks := task.NewManager(func(ev task.Event) {
+		if ev.Type == task.EventProgress && ev.Kind == task.KindDownload {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}
+	})
+	envSvc := env.NewService(paths, settings, tokens, tasks)
+	svc := NewService(paths, settings, tokens, database, tasks, envSvc)
+
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatalf("chmod python: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(paths.ScriptsDir, "hf_helper.py"), []byte("# stub\n"))
+	svc.readSysmonFn = func(diskPath string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{FreeDiskBytes: 100 * 1024 * 1024 * 1024}, nil
+	}
+
+	releaseFinalize := make(chan struct{})
+	doneSnap := filepath.Join(cacheDir, "models--org--cap99", "snapshots", "rev-1")
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		if len(spec.Args) >= 2 && spec.Args[1] == "info" {
+			onLine("stdout", `{"event":"done","total_bytes":1000}`)
+			return nil
+		}
+		onLine("stdout", `{"event":"progress","downloaded":1000,"total":1000,"speed":500}`)
+		onLine("stdout", `{"event":"done","path":"`+doneSnap+`"}`)
+		<-releaseFinalize
+		makeFakeValidModelDir(t, doneSnap, "qwen2", 0, true)
+		return nil
+	}
+
+	taskID, err := svc.StartDownload(context.Background(), "org/cap99")
+	if err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+
+	// 等待收到至少 2 条 progress（满字节 + done 事件），此时子进程尚未退出。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	snapshot := append([]task.Event(nil), events...)
+	mu.Unlock()
+	if len(snapshot) < 2 {
+		close(releaseFinalize)
+		t.Fatalf("expected >= 2 progress events before exit, got %d: %+v", len(snapshot), snapshot)
+	}
+	for i, ev := range snapshot {
+		p, ok := ev.Payload.(task.ProgressPayload)
+		if !ok {
+			close(releaseFinalize)
+			t.Fatalf("unexpected payload type at %d: %T", i, ev.Payload)
+		}
+		if p.Progress >= 1.0 {
+			close(releaseFinalize)
+			t.Fatalf("progress event %d prematurely hit >=1.0 before finalize: %+v", i, p)
+		}
+		if !strings.Contains(p.Message, "校验/落盘") {
+			close(releaseFinalize)
+			t.Fatalf("progress event %d expected '校验/落盘' hint, got %q", i, p.Message)
+		}
+	}
+
+	close(releaseFinalize)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.dlMu.Lock()
+		_, running := svc.dlCancels[taskID]
+		svc.dlMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	lastEv := events[len(events)-1]
+	mu.Unlock()
+	last, ok := lastEv.Payload.(task.ProgressPayload)
+	if !ok || last.Progress != 1.0 || !strings.Contains(last.Message, "下载完成并已加入模型库") {
+		t.Fatalf("expected final event 1.0 + joined message, got %+v", lastEv.Payload)
+	}
+}
+
+func TestStartDownload_SurfacesSkippedReasonWhenModelUnrecognized(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	cacheDir := filepath.Join(home, "hf-cache")
+	mustMkdirAll(t, cacheDir)
+
+	settings := config.NewStore(paths)
+	cfg := config.DefaultSettings(paths)
+	cfg.HFCacheDirs = []string{cacheDir}
+	if err := settings.Save(cfg); err != nil {
+		t.Fatalf("settings.Save: %v", err)
+	}
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+	database, err := db.Open(paths.DBPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	var (
+		mu              sync.Mutex
+		lastProgress    task.ProgressPayload
+		callbackSkipped []ScanSkippedItem
+	)
+	tasks := task.NewManager(func(ev task.Event) {
+		if ev.Type == task.EventProgress && ev.Kind == task.KindDownload {
+			if p, ok := ev.Payload.(task.ProgressPayload); ok {
+				mu.Lock()
+				lastProgress = p
+				mu.Unlock()
+			}
+		}
+	})
+	envSvc := env.NewService(paths, settings, tokens, tasks)
+	svc := NewService(paths, settings, tokens, database, tasks, envSvc)
+
+	svc.SetOnScanSkipped(func(items []ScanSkippedItem) {
+		mu.Lock()
+		callbackSkipped = append([]ScanSkippedItem(nil), items...)
+		mu.Unlock()
+	})
+
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatalf("chmod python: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(paths.ScriptsDir, "hf_helper.py"), []byte("# stub\n"))
+	svc.readSysmonFn = func(diskPath string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{FreeDiskBytes: 100 * 1024 * 1024 * 1024}, nil
+	}
+
+	ggufSnap := filepath.Join(cacheDir, "models--bartowski--Only-GGUF", "snapshots", "rev-1")
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		if len(spec.Args) >= 2 && spec.Args[1] == "info" {
+			onLine("stdout", `{"event":"done","total_bytes":1000}`)
+			return nil
+		}
+		mustMkdirAll(t, ggufSnap)
+		mustWriteFile(t, filepath.Join(ggufSnap, "model-q4.gguf"), make([]byte, 1024))
+		onLine("stdout", `{"event":"done","path":"`+ggufSnap+`"}`)
+		return nil
+	}
+
+	taskID, err := svc.StartDownload(context.Background(), "bartowski/Only-GGUF")
+	if err != nil {
+		t.Fatalf("StartDownload: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.dlMu.Lock()
+		_, running := svc.dlCancels[taskID]
+		svc.dlMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotLast := lastProgress
+	gotCB := append([]ScanSkippedItem(nil), callbackSkipped...)
+	mu.Unlock()
+	if !strings.Contains(gotLast.Message, "未加入本地模型库") || !strings.Contains(gotLast.Message, "GGUF") {
+		t.Fatalf("expected final message to explain skipped GGUF model, got %+v", gotLast)
+	}
+	if len(gotCB) != 1 || gotCB[0].RepoID != "bartowski/Only-GGUF" {
+		t.Fatalf("expected onScanSkipped callback to contain bartowski/Only-GGUF, got %+v", gotCB)
+	}
+	if got := svc.LastScanSkipped(); len(got) != 1 || got[0].RepoID != "bartowski/Only-GGUF" {
+		t.Fatalf("expected LastScanSkipped to return bartowski/Only-GGUF, got %+v", got)
+	}
+	var joinedLogs strings.Builder
+	for _, line := range tasks.Logs(taskID) {
+		joinedLogs.WriteString(line.Line)
+		joinedLogs.WriteByte('\n')
+	}
+	if !strings.Contains(joinedLogs.String(), "GGUF") || !strings.Contains(joinedLogs.String(), "扫描跳过") {
+		t.Fatalf("expected task logs to include skip reason, got:\n%s", joinedLogs.String())
 	}
 }

@@ -43,6 +43,27 @@ func TestPathsForPlatformWindows(t *testing.T) {
 	if p.GGUFToolsDir != wantSupport+`\runtime\gguf-tools` {
 		t.Fatalf("GGUFToolsDir = %q, want %q", p.GGUFToolsDir, wantSupport+`\runtime\gguf-tools`)
 	}
+	if p.ASRVenvDir != wantSupport+`\runtime\asr-venv` {
+		t.Fatalf("ASRVenvDir = %q", p.ASRVenvDir)
+	}
+	if p.ASRModelsDir != wantSupport+`\runtime\asr-models` {
+		t.Fatalf("ASRModelsDir = %q", p.ASRModelsDir)
+	}
+	if p.TTSVenvDir != wantSupport+`\runtime\tts-venv` {
+		t.Fatalf("TTSVenvDir = %q", p.TTSVenvDir)
+	}
+	if p.TTSModelsDir != wantSupport+`\runtime\tts-models` {
+		t.Fatalf("TTSModelsDir = %q", p.TTSModelsDir)
+	}
+	if p.TTSOutputsDir != wantSupport+`\artifacts\tts` {
+		t.Fatalf("TTSOutputsDir = %q", p.TTSOutputsDir)
+	}
+	if p.VLMVenvDir != wantSupport+`\runtime\vlm-venv` {
+		t.Fatalf("VLMVenvDir = %q", p.VLMVenvDir)
+	}
+	if p.ChatImagesDir != wantSupport+`\artifacts\chat-images` {
+		t.Fatalf("ChatImagesDir = %q", p.ChatImagesDir)
+	}
 	if p.DefaultArtifactsDir != wantSupport+`\artifacts` {
 		t.Fatalf("DefaultArtifactsDir = %q, unexpected", p.DefaultArtifactsDir)
 	}
@@ -96,7 +117,7 @@ func TestPathsForPlatformDarwin(t *testing.T) {
 	if err := EnsureDirs(tp); err != nil {
 		t.Fatalf("EnsureDirs failed: %v", err)
 	}
-	for _, dir := range []string{tp.TorchVenvDir, tp.GGUFToolsDir} {
+	for _, dir := range []string{tp.TorchVenvDir, tp.GGUFToolsDir, tp.ASRVenvDir, tp.TTSVenvDir, tp.VLMVenvDir} {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected dir %q not to be pre-created, err=%v", dir, err)
 		}

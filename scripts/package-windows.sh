@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# MLX 工作台 windows/amd64 NSIS 打包脚本
+# TuneDesk windows/amd64 NSIS 打包脚本
 # 作用：
 #   1) 校验本地预置的 Windows x86_64 uv.exe（不自动联网下载，也不内置 PyTorch wheel）；
 #   2) 将 uv.exe、THIRD_PARTY_NOTICES.md、README.md 复制到 NSIS 暂存目录；
@@ -110,6 +110,6 @@ INSTALLER_SIZE="$(du -h "${INSTALLER_PATH}" | awk '{print $1}')"
 echo ""
 echo "打包完成："
 echo "  Installer: ${INSTALLER_PATH} (${INSTALLER_SIZE})"
-echo "  释放内容:  \$INSTDIR\\mlx-workbench.exe, \$INSTDIR\\resources\\bin\\uv.exe, \$INSTDIR\\README.md, \$INSTDIR\\THIRD_PARTY_NOTICES.md"
+echo "  释放内容:  \$INSTDIR\\TuneDesk.exe, \$INSTDIR\\resources\\bin\\uv.exe, \$INSTDIR\\README.md, \$INSTDIR\\THIRD_PARTY_NOTICES.md"
 echo "  说明:      安装包内置 WebView2 Evergreen 引导程序；若 Windows 10 目标机缺少 WebView2 运行时，首次安装时需联网下载。"
 echo "  说明:      安装包不包含 PyTorch wheel；首次运行后由应用内 uv.exe 按硬件档位按需安装到 %LOCALAPPDATA%\\MLXWorkbench\\runtime\\torch-venv。"

@@ -24,7 +24,7 @@ import {
   formatDurationMs,
   formatTime,
 } from '@/lib/format'
-import { parseTaskConflict, wailsApi, type AdapterRecord } from '@/lib/wails'
+import { parseTaskConflict, wailsApi, type AdapterRecord, type CheckpointInfo } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useEnvStore } from '@/stores/env'
 import { useModelsStore } from '@/stores/models'
@@ -57,6 +57,12 @@ const deleteAdapterTarget = ref<AdapterRecord | null>(null)
 const deleteAdapterFiles = ref(true)
 const deleteCkptTarget = ref<{ adapter: AdapterRecord; filename: string } | null>(null)
 const deleting = ref(false)
+
+// 检查点排序与仅保留 Top 3 清理
+const ckptSortMode = ref<'metric' | 'step'>('metric')
+const pruneOpen = ref(false)
+const pruneKeepFinal = ref(true)
+const pruning = ref(false)
 
 // 同屏对比
 const compareForm = ref({
@@ -107,6 +113,96 @@ const selectedAdapter = computed<AdapterRecord | null>(
   () => trainStore.adapters.find((a) => a.id === selectedAdapterId.value) ?? null,
 )
 
+const hasCheckpointMetrics = computed<boolean>(() =>
+  Boolean(selectedAdapter.value?.checkpoints?.some((c) => c.val_loss != null && !c.is_final)),
+)
+
+const rankedCheckpointsCount = computed<number>(() =>
+  (selectedAdapter.value?.checkpoints ?? []).filter(
+    (c) => !c.is_final && c.val_loss != null && (c.rank ?? 0) > 0,
+  ).length,
+)
+
+const prunableCount = computed<number>(() =>
+  (selectedAdapter.value?.checkpoints ?? []).filter(
+    (c) => !c.is_final && c.val_loss != null && (c.rank ?? 0) > 3,
+  ).length,
+)
+
+const finalCheckpointName = computed<string>(() => {
+  const found = selectedAdapter.value?.checkpoints?.find((c) => c.is_final)
+  return found?.filename || 'adapters.safetensors'
+})
+
+const sortedCheckpoints = computed<CheckpointInfo[]>(() => {
+  const list = [...(selectedAdapter.value?.checkpoints ?? [])]
+  if (ckptSortMode.value === 'metric' && hasCheckpointMetrics.value) {
+    return list.sort((a, b) => {
+      if (a.is_final !== b.is_final) return a.is_final ? 1 : -1
+      const aRanked = a.val_loss != null && (a.rank ?? 0) > 0
+      const bRanked = b.val_loss != null && (b.rank ?? 0) > 0
+      if (aRanked !== bRanked) return aRanked ? -1 : 1
+      if (aRanked && bRanked) {
+        const ra = a.rank ?? Number.MAX_SAFE_INTEGER
+        const rb = b.rank ?? Number.MAX_SAFE_INTEGER
+        if (ra !== rb) return ra - rb
+      }
+      if (a.step !== b.step) return a.step - b.step
+      return a.filename.localeCompare(b.filename)
+    })
+  }
+  return list.sort((a, b) => {
+    if (a.is_final !== b.is_final) return a.is_final ? 1 : -1
+    if (a.step !== b.step) return a.step - b.step
+    return a.filename.localeCompare(b.filename)
+  })
+})
+
+const prunePlan = computed(() => {
+  const ckpts = selectedAdapter.value?.checkpoints ?? []
+  const toKeep: CheckpointInfo[] = []
+  const toDelete: CheckpointInfo[] = []
+  for (const c of ckpts) {
+    if (c.is_final) {
+      if (!pruneKeepFinal.value && rankedCheckpointsCount.value > 0) {
+        toDelete.push(c)
+      } else {
+        toKeep.push(c)
+      }
+      continue
+    }
+    if (c.val_loss != null && (c.rank ?? 0) > 3) {
+      toDelete.push(c)
+    } else {
+      toKeep.push(c)
+    }
+  }
+  const sortPlan = (items: CheckpointInfo[]) =>
+    [...items].sort((a, b) => {
+      if (a.is_final !== b.is_final) return a.is_final ? 1 : -1
+      const aRank = a.rank ?? Number.MAX_SAFE_INTEGER
+      const bRank = b.rank ?? Number.MAX_SAFE_INTEGER
+      if (aRank !== bRank) return aRank - bRank
+      return a.step - b.step
+    })
+  const freedBytes = toDelete.reduce((sum, item) => sum + (item.size_bytes || 0), 0)
+  return {
+    toKeep: sortPlan(toKeep),
+    toDelete: sortPlan(toDelete),
+    freedBytes,
+  }
+})
+
+function checkpointOptionLabel(ckpt: CheckpointInfo): string {
+  if (ckpt.val_loss != null && (ckpt.rank ?? 0) > 0) {
+    return `${ckpt.filename} · val ${ckpt.val_loss.toFixed(4)} (#${ckpt.rank})`
+  }
+  if (ckpt.is_final) {
+    return `${ckpt.filename}（最终权重）`
+  }
+  return ckpt.filename
+}
+
 const isFusing = computed(
   () => fusing.value || tasksStore.activeTask?.kind === 'fuse',
 )
@@ -143,6 +239,9 @@ function syncSelectedAdapter(adapter: AdapterRecord | null): void {
 
 function selectAdapter(adapter: AdapterRecord): void {
   selectedAdapterId.value = adapter.id
+  ckptSortMode.value = adapter.checkpoints?.some((c) => c.val_loss != null && !c.is_final)
+    ? 'metric'
+    : 'step'
   syncSelectedAdapter(adapter)
 }
 
@@ -262,6 +361,39 @@ async function confirmDeleteCheckpoint(): Promise<void> {
     }
   } finally {
     deleting.value = false
+  }
+}
+
+function openPruneModal(): void {
+  pruneKeepFinal.value = true
+  pruneOpen.value = true
+}
+
+async function confirmPruneTop3(): Promise<void> {
+  if (!selectedAdapter.value || prunePlan.value.toDelete.length === 0) return
+  pruning.value = true
+  try {
+    const res = await trainStore.pruneCheckpointsKeepTop(
+      selectedAdapter.value.id,
+      3,
+      pruneKeepFinal.value,
+    )
+    if (res) {
+      pruneOpen.value = false
+      if (selectedAdapter.value) {
+        syncSelectedAdapter(selectedAdapter.value)
+      }
+      if (res.deleted.length > 0) {
+        workbench.notify(
+          `已清理 ${res.deleted.length} 个检查点，释放 ${formatBytes(res.freed_bytes)}`,
+          'ok',
+        )
+      } else {
+        workbench.notify('没有需要清理的检查点', 'info')
+      }
+    }
+  } finally {
+    pruning.value = false
   }
 }
 
@@ -508,8 +640,40 @@ async function submitFuse(): Promise<void> {
         <!-- 检查点表 -->
         <section class="panel">
           <div class="panel-header">
-            <h3 class="section-title">权重检查点</h3>
-            <span class="field-hint tabular-nums">共 {{ selectedAdapter.checkpoints?.length || 0 }} 个文件</span>
+            <div class="ckpt-header-meta">
+              <h3 class="section-title">权重检查点</h3>
+              <span class="field-hint tabular-nums">共 {{ selectedAdapter.checkpoints?.length || 0 }} 个文件</span>
+            </div>
+            <div class="page-toolbar-group">
+              <div v-if="hasCheckpointMetrics" class="segmented" role="group" aria-label="检查点排序方式">
+                <button
+                  type="button"
+                  class="segmented-item"
+                  :class="{ active: ckptSortMode === 'metric' }"
+                  @click="ckptSortMode = 'metric'"
+                >
+                  按效果
+                </button>
+                <button
+                  type="button"
+                  class="segmented-item"
+                  :class="{ active: ckptSortMode === 'step' }"
+                  @click="ckptSortMode = 'step'"
+                >
+                  按步数
+                </button>
+              </div>
+              <button
+                v-if="prunableCount > 0"
+                type="button"
+                class="btn btn-sm btn-secondary"
+                title="按验证损失保留最好的 3 个检查点，确认前会预览保留与删除清单"
+                @click="openPruneModal"
+              >
+                <Trash2 :size="13" />
+                <span>仅保留 Top 3</span>
+              </button>
+            </div>
           </div>
           <div v-if="!selectedAdapter.checkpoints?.length" class="empty-state compact-empty">
             <p class="empty-state-desc">当前目录下尚未检测到检查点文件。</p>
@@ -520,17 +684,21 @@ async function submitFuse(): Promise<void> {
                 <tr>
                   <th>文件名</th>
                   <th>步数</th>
+                  <th v-if="hasCheckpointMetrics" title="验证损失越低表示泛化效果越好">验证损失</th>
                   <th>体积</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="ckpt in selectedAdapter.checkpoints" :key="ckpt.filename">
+                <tr v-for="ckpt in sortedCheckpoints" :key="ckpt.filename">
                   <td>
                     <span class="font-mono ckpt-name">{{ ckpt.filename }}</span>
                     <span v-if="ckpt.is_final" class="badge badge-ok" style="margin-left: 6px">最终权重</span>
+                    <span v-else-if="ckpt.rank === 1" class="badge badge-ok" style="margin-left: 6px">最佳 #1</span>
+                    <span v-else-if="ckpt.rank === 2" class="badge badge-accent" style="margin-left: 6px">#2</span>
+                    <span v-else-if="ckpt.rank === 3" class="badge badge-neutral" style="margin-left: 6px">#3</span>
                     <span
-                      v-else-if="ckpt.filename === selectedAdapter.best_checkpoint"
+                      v-else-if="!ckpt.rank && ckpt.filename === selectedAdapter.best_checkpoint"
                       class="badge badge-accent"
                       style="margin-left: 6px"
                     >
@@ -538,6 +706,16 @@ async function submitFuse(): Promise<void> {
                     </span>
                   </td>
                   <td class="tabular-nums">{{ ckpt.step > 0 ? ckpt.step : '最终' }}</td>
+                  <td v-if="hasCheckpointMetrics" class="tabular-nums">
+                    <template v-if="ckpt.val_loss != null">
+                      <div class="ckpt-loss-val">{{ ckpt.val_loss.toFixed(4) }}</div>
+                      <div v-if="ckpt.train_loss != null" class="ckpt-loss-sub">
+                        训练 {{ ckpt.train_loss.toFixed(4) }}
+                      </div>
+                    </template>
+                    <span v-else-if="ckpt.is_final" class="field-hint">—</span>
+                    <span v-else class="field-hint" title="该步数没有对应的验证损失记录，清理时将默认保留">未评估</span>
+                  </td>
                   <td class="tabular-nums">{{ formatBytes(ckpt.size_bytes) }}</td>
                   <td>
                     <div class="cell-actions">
@@ -624,11 +802,11 @@ async function submitFuse(): Promise<void> {
                 <select v-model="compareForm.checkpoint" class="select">
                   <option value="">默认最终权重</option>
                   <option
-                    v-for="ckpt in selectedAdapter.checkpoints"
+                    v-for="ckpt in sortedCheckpoints"
                     :key="ckpt.filename"
                     :value="ckpt.filename"
                   >
-                    {{ ckpt.filename }}
+                    {{ checkpointOptionLabel(ckpt) }}
                   </option>
                 </select>
               </div>
@@ -789,11 +967,11 @@ async function submitFuse(): Promise<void> {
             <select v-model="fuseForm.checkpoint" class="select">
               <option value="">默认最终权重</option>
               <option
-                v-for="ckpt in selectedAdapter?.checkpoints"
+                v-for="ckpt in sortedCheckpoints"
                 :key="ckpt.filename"
                 :value="ckpt.filename"
               >
-                {{ ckpt.filename }}
+                {{ checkpointOptionLabel(ckpt) }}
               </option>
             </select>
           </div>
@@ -871,6 +1049,73 @@ async function submitFuse(): Promise<void> {
           <button type="button" class="btn btn-secondary" @click="deleteCkptTarget = null">取消</button>
           <button type="button" class="btn btn-danger-solid" :disabled="deleting" @click="confirmDeleteCheckpoint">
             确认删除
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 仅保留 Top 3 确认 -->
+    <div v-if="pruneOpen" class="modal-backdrop" @click.self="!pruning && (pruneOpen = false)">
+      <div class="modal-dialog prune-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 class="modal-title">仅保留 Top 3 检查点</h3>
+          <button type="button" class="btn btn-ghost btn-icon" :disabled="pruning" @click="pruneOpen = false">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-text">
+            将按验证损失保留排名前 3 的检查点，并自动保留没有验证损失的检查点。删除后磁盘文件不可恢复。
+          </p>
+          <label class="checkbox-label">
+            <input v-model="pruneKeepFinal" type="checkbox" :disabled="pruning" />
+            <span>保留最终权重 <code>{{ finalCheckpointName }}</code></span>
+          </label>
+          <div class="prune-section">
+            <div class="prune-section-title">
+              将保留（{{ prunePlan.toKeep.length }} 个）
+            </div>
+            <ul class="prune-list">
+              <li v-for="ckpt in prunePlan.toKeep" :key="`keep-${ckpt.filename}`" class="prune-item keep">
+                <span class="font-mono">{{ ckpt.filename }}</span>
+                <span class="prune-item-meta tabular-nums">
+                  <span v-if="ckpt.is_final" class="badge badge-ok">最终权重</span>
+                  <span v-else-if="ckpt.rank === 1" class="badge badge-ok">最佳 #1</span>
+                  <span v-else-if="ckpt.rank === 2" class="badge badge-accent">#2</span>
+                  <span v-else-if="ckpt.rank === 3" class="badge badge-neutral">#3</span>
+                  <span v-else class="badge badge-neutral">未评估</span>
+                  <span v-if="ckpt.val_loss != null">{{ ckpt.val_loss.toFixed(4) }}</span>
+                </span>
+              </li>
+            </ul>
+          </div>
+          <div class="prune-section">
+            <div class="prune-section-title danger">
+              将删除（{{ prunePlan.toDelete.length }} 个 · 预计释放 {{ formatBytes(prunePlan.freedBytes) }}）
+            </div>
+            <ul v-if="prunePlan.toDelete.length > 0" class="prune-list">
+              <li v-for="ckpt in prunePlan.toDelete" :key="`del-${ckpt.filename}`" class="prune-item del">
+                <span class="font-mono">{{ ckpt.filename }}</span>
+                <span class="prune-item-meta tabular-nums">
+                  <span v-if="ckpt.val_loss != null">val {{ ckpt.val_loss.toFixed(4) }} (#{{ ckpt.rank }})</span>
+                  <span v-else-if="ckpt.is_final">最终权重</span>
+                  <span>{{ formatBytes(ckpt.size_bytes) }}</span>
+                </span>
+              </li>
+            </ul>
+            <p v-else class="field-hint">当前没有需要删除的文件。</p>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" :disabled="pruning" @click="pruneOpen = false">取消</button>
+          <button
+            type="button"
+            class="btn btn-danger-solid"
+            :disabled="pruning || prunePlan.toDelete.length === 0"
+            @click="confirmPruneTop3"
+          >
+            <Loader2 v-if="pruning" :size="14" class="spin" />
+            <span>{{ pruning ? '清理中…' : `确认删除（释放 ${formatBytes(prunePlan.freedBytes)}）` }}</span>
           </button>
         </div>
       </div>
@@ -984,6 +1229,84 @@ async function submitFuse(): Promise<void> {
 .ckpt-name {
   font-size: 12px;
   color: var(--text-primary);
+}
+
+.ckpt-header-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ckpt-loss-val {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.ckpt-loss-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.prune-dialog {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.prune-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.prune-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.prune-section-title.danger {
+  color: var(--status-err);
+}
+
+.prune-list {
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.prune-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+.prune-item.keep {
+  background: #f5f9f6;
+}
+
+.prune-item.del {
+  background: var(--status-err-bg);
+}
+
+.prune-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .header-with-icon {

@@ -858,3 +858,217 @@ func TestStartFuse_OutputDirSafetyGuards(t *testing.T) {
 		t.Fatalf("heavy task lock must not be acquired on rejected OutputDir: %+v", te.tasks.Active())
 	}
 }
+
+func insertTestRunWithAdapter(t *testing.T, te *testEnv, runID, adapterID, name, adapterDir, bestCkpt string) {
+	t.Helper()
+	now := time.Now().Unix()
+	if _, err := te.database.SQL().Exec(
+		`INSERT INTO training_runs (id, name, base_model_id, adapter_dir, config_yaml, mode, status, started_at)
+		 VALUES (?, ?, ?, ?, '', 'lora', 'stopped', ?)`,
+		runID, name, te.baseID, adapterDir, now,
+	); err != nil {
+		t.Fatalf("insert training_run %q failed: %v", runID, err)
+	}
+	if _, err := te.database.SQL().Exec(
+		`INSERT INTO adapters (id, name, run_id, base_model_id, adapter_path, best_checkpoint, notes, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, '', ?)`,
+		adapterID, name, runID, te.baseID, adapterDir, bestCkpt, now,
+	); err != nil {
+		t.Fatalf("insert adapter %q failed: %v", adapterID, err)
+	}
+}
+
+func insertMetric(t *testing.T, te *testEnv, runID string, step int, split string, loss float64) {
+	t.Helper()
+	if _, err := te.database.SQL().Exec(
+		`INSERT INTO training_metrics (run_id, step, split, loss, ts) VALUES (?, ?, ?, ?, ?)`,
+		runID, step, split, loss, time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert metric run=%s step=%d split=%s loss=%v failed: %v", runID, step, split, loss, err)
+	}
+}
+
+func TestList_EnrichesCheckpointsWithMetricsAndRank(t *testing.T) {
+	te := setupTestEnv(t)
+	adapterDir := makeAdapterDir(t, t.TempDir(), "run-metrics", map[string]string{
+		"adapter_config.json":          `{"lora_layers": 16}`,
+		"0000200_adapters.safetensors": "w200",
+		"0000400_adapters.safetensors": "w400",
+		"0000600_adapters.safetensors": "w600",
+		"0000800_adapters.safetensors": "w800",
+		"0001000_adapters.safetensors": "w1000",
+		"0001200_adapters.safetensors": "w1200",
+		"adapters.safetensors":         "final",
+	})
+	insertTestRunWithAdapter(t, te, "run-1", "ad-1", "指标排名测试", adapterDir, "adapters.safetensors")
+
+	// 插入验证与训练损失；step 400 与 step 1000 相同验证损失测试并列按步数较小者优先；step 600 重复记录取最新值；step 1200 缺失验证损失。
+	insertMetric(t, te, "run-1", 200, "train", 2.41)
+	insertMetric(t, te, "run-1", 200, "val", 2.259)
+	insertMetric(t, te, "run-1", 400, "val", 2.174)
+	insertMetric(t, te, "run-1", 400, "train", 2.20)
+	insertMetric(t, te, "run-1", 600, "val", 2.900)
+	insertMetric(t, te, "run-1", 600, "val", 2.321) // 最新值覆盖旧值
+	insertMetric(t, te, "run-1", 800, "val", 2.152) // Rank 1
+	insertMetric(t, te, "run-1", 800, "train", 2.08)
+	insertMetric(t, te, "run-1", 1000, "val", 2.174) // 与 400 并列，步数更大 -> Rank 3
+	insertMetric(t, te, "run-1", 1200, "train", 2.01)
+
+	list, err := te.svc.List()
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 adapter, got %d", len(list))
+	}
+
+	byName := make(map[string]CheckpointInfo, len(list[0].Checkpoints))
+	for _, c := range list[0].Checkpoints {
+		byName[c.Filename] = c
+	}
+
+	checkRank := func(name string, wantRank int, wantVal *float64, wantTrain *float64) {
+		t.Helper()
+		got, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing checkpoint %s", name)
+		}
+		if got.Rank != wantRank {
+			t.Fatalf("%s rank mismatch: got=%d want=%d", name, got.Rank, wantRank)
+		}
+		if (got.ValLoss == nil) != (wantVal == nil) || (wantVal != nil && *got.ValLoss != *wantVal) {
+			t.Fatalf("%s val_loss mismatch: got=%v want=%v", name, got.ValLoss, wantVal)
+		}
+		if (got.TrainLoss == nil) != (wantTrain == nil) || (wantTrain != nil && *got.TrainLoss != *wantTrain) {
+			t.Fatalf("%s train_loss mismatch: got=%v want=%v", name, got.TrainLoss, wantTrain)
+		}
+	}
+	f := func(v float64) *float64 { return &v }
+
+	checkRank("0000800_adapters.safetensors", 1, f(2.152), f(2.08))
+	checkRank("0000400_adapters.safetensors", 2, f(2.174), f(2.20))
+	checkRank("0001000_adapters.safetensors", 3, f(2.174), nil)
+	checkRank("0000200_adapters.safetensors", 4, f(2.259), f(2.41))
+	checkRank("0000600_adapters.safetensors", 5, f(2.321), nil)
+	checkRank("0001200_adapters.safetensors", 0, nil, f(2.01))
+	checkRank("adapters.safetensors", 0, nil, nil)
+}
+
+func TestPruneCheckpointsKeepTop_KeepsTop3FinalAndUnevaluated(t *testing.T) {
+	te := setupTestEnv(t)
+	adapterDir := makeAdapterDir(t, t.TempDir(), "prune-top3", map[string]string{
+		"adapter_config.json":          `{"lora_layers": 16}`,
+		"0000200_adapters.safetensors": "22222",      // val 2.259 -> Rank 4 (del)
+		"0000400_adapters.safetensors": "4444",       // val 2.183 -> Rank 3 (keep)
+		"0000600_adapters.safetensors": "6666666",    // val 2.321 -> Rank 5 (del)
+		"0000800_adapters.safetensors": "88888888",   // val 2.152 -> Rank 1 (keep)
+		"0001000_adapters.safetensors": "1010101010", // val 2.174 -> Rank 2 (keep)
+		"0001200_adapters.safetensors": "121212",     // 无 val_loss (keep)
+		"adapters.safetensors":         "final",      // final (keep when keepFinal=true)
+	})
+	insertTestRunWithAdapter(t, te, "run-prune", "ad-prune", "清理Top3", adapterDir, "adapters.safetensors")
+	insertMetric(t, te, "run-prune", 200, "val", 2.259)
+	insertMetric(t, te, "run-prune", 400, "val", 2.183)
+	insertMetric(t, te, "run-prune", 600, "val", 2.321)
+	insertMetric(t, te, "run-prune", 800, "val", 2.152)
+	insertMetric(t, te, "run-prune", 1000, "val", 2.174)
+
+	res, err := te.svc.PruneCheckpointsKeepTop("ad-prune", 3, true)
+	if err != nil {
+		t.Fatalf("PruneCheckpointsKeepTop failed: %v", err)
+	}
+	wantDeleted := []string{"0000200_adapters.safetensors", "0000600_adapters.safetensors"}
+	if !reflect.DeepEqual(res.Deleted, wantDeleted) {
+		t.Fatalf("deleted mismatch: got=%v want=%v", res.Deleted, wantDeleted)
+	}
+	if res.KeptCount != 5 {
+		t.Fatalf("expected KeptCount=5, got %d", res.KeptCount)
+	}
+	wantFreed := int64(len("22222") + len("6666666"))
+	if res.FreedBytes != wantFreed {
+		t.Fatalf("expected FreedBytes=%d, got %d", wantFreed, res.FreedBytes)
+	}
+
+	for _, name := range wantDeleted {
+		if _, err := os.Stat(filepath.Join(adapterDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s deleted, stat err=%v", name, err)
+		}
+	}
+	for _, keep := range []string{
+		"0000400_adapters.safetensors",
+		"0000800_adapters.safetensors",
+		"0001000_adapters.safetensors",
+		"0001200_adapters.safetensors",
+		"adapters.safetensors",
+		"adapter_config.json",
+	} {
+		if _, err := os.Stat(filepath.Join(adapterDir, keep)); err != nil {
+			t.Fatalf("expected %s kept, stat err=%v", keep, err)
+		}
+	}
+}
+
+func TestPruneCheckpointsKeepTop_NoOpAndKeepFinalFalse(t *testing.T) {
+	te := setupTestEnv(t)
+
+	// 1. 外部导入（无 run_id / val_loss）：安全无操作，不删除任何文件（即使 keepFinal=false）
+	extDir := makeAdapterDir(t, t.TempDir(), "ext-no-metrics", map[string]string{
+		"adapter_config.json":          `{"lora_layers": 8}`,
+		"0000100_adapters.safetensors": "w100",
+		"0000200_adapters.safetensors": "w200",
+		"0000300_adapters.safetensors": "w300",
+		"0000400_adapters.safetensors": "w400",
+		"adapters.safetensors":         "final",
+	})
+	extRec, err := te.svc.ImportExternal("外部无指标", te.baseID, extDir, "")
+	if err != nil {
+		t.Fatalf("ImportExternal failed: %v", err)
+	}
+	extRes, err := te.svc.PruneCheckpointsKeepTop(extRec.ID, 3, false)
+	if err != nil {
+		t.Fatalf("PruneCheckpointsKeepTop external failed: %v", err)
+	}
+	if len(extRes.Deleted) != 0 || extRes.FreedBytes != 0 || extRes.KeptCount != 5 {
+		t.Fatalf("expected no-op for external adapter, got %+v", extRes)
+	}
+
+	// 2. 评估步数 <= 3：保留全部评估检查点；keepFinal=true 时无删除
+	smallDir := makeAdapterDir(t, t.TempDir(), "small-metrics", map[string]string{
+		"adapter_config.json":          `{"lora_layers": 8}`,
+		"0000100_adapters.safetensors": "w100",
+		"0000200_adapters.safetensors": "w200",
+		"adapters.safetensors":         "final",
+	})
+	insertTestRunWithAdapter(t, te, "run-small", "ad-small", "少量检查点", smallDir, "adapters.safetensors")
+	insertMetric(t, te, "run-small", 100, "val", 2.5)
+	insertMetric(t, te, "run-small", 200, "val", 2.1)
+
+	resKeepFinal, err := te.svc.PruneCheckpointsKeepTop("ad-small", 3, true)
+	if err != nil {
+		t.Fatalf("PruneCheckpointsKeepTop small keepFinal=true failed: %v", err)
+	}
+	if len(resKeepFinal.Deleted) != 0 || resKeepFinal.KeptCount != 3 || resKeepFinal.FreedBytes != 0 {
+		t.Fatalf("expected no-op when ranked<=3 and keepFinal=true, got %+v", resKeepFinal)
+	}
+
+	// 3. keepFinal=false 时删除 final 并把 best_checkpoint 更新为 Rank #1（步数 200）
+	resDropFinal, err := te.svc.PruneCheckpointsKeepTop("ad-small", 3, false)
+	if err != nil {
+		t.Fatalf("PruneCheckpointsKeepTop small keepFinal=false failed: %v", err)
+	}
+	if !reflect.DeepEqual(resDropFinal.Deleted, []string{"adapters.safetensors"}) || resDropFinal.KeptCount != 2 {
+		t.Fatalf("expected final dropped and 2 kept, got %+v", resDropFinal)
+	}
+	if resDropFinal.FreedBytes != int64(len("final")) {
+		t.Fatalf("expected FreedBytes=%d, got %d", len("final"), resDropFinal.FreedBytes)
+	}
+	list, err := te.svc.List()
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	for _, a := range list {
+		if a.ID == "ad-small" && a.BestCheckpoint != "0000200_adapters.safetensors" {
+			t.Fatalf("expected best_checkpoint updated to 0000200_adapters.safetensors, got %q", a.BestCheckpoint)
+		}
+	}
+}

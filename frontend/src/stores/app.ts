@@ -20,6 +20,7 @@ export type WorkbenchRoute =
   | 'adapters'
   | 'export'
   | 'kb'
+  | 'voice'
   | 'server'
   | 'chat'
   | 'settings'

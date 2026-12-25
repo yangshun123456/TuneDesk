@@ -26,6 +26,7 @@ const defaultServerStatus = (): ServerStatus => ({
   pid: 0,
   started_at: 0,
   has_api_key: false,
+  is_vlm: false,
   error_message: '',
 })
 
@@ -43,7 +44,10 @@ export const useChatStore = defineStore('chat', () => {
   const streamingContent = ref('')
   const loadingSessions = ref(false)
   const loadingMessages = ref(false)
+  const imageDataURLs = ref<Record<string, string>>({})
+  const failedImages = ref<Record<string, boolean>>({})
   const error = ref<FrontendError | null>(null)
+  const inflightImages = new Set<string>()
 
   let unsubs: Array<() => void> = []
   let initialized = false
@@ -53,6 +57,29 @@ export const useChatStore = defineStore('chat', () => {
   const currentSession = computed<ChatSession | null>(
     () => sessions.value.find((s) => s.id === currentSessionId.value) ?? null,
   )
+  const isVLM = computed(() => Boolean(serverStatus.value?.is_vlm))
+
+  async function ensureImageDataURL(fileName: string): Promise<string> {
+    const clean = (fileName || '').trim()
+    if (!clean || !isWailsAvailable()) return ''
+    if (imageDataURLs.value[clean]) return imageDataURLs.value[clean]
+    if (failedImages.value[clean] || inflightImages.has(clean)) return ''
+    inflightImages.add(clean)
+    try {
+      const url = await wailsApi.chat.readImageDataURL(clean)
+      if (url) {
+        imageDataURLs.value = { ...imageDataURLs.value, [clean]: url }
+      } else {
+        failedImages.value = { ...failedImages.value, [clean]: true }
+      }
+      return url
+    } catch {
+      failedImages.value = { ...failedImages.value, [clean]: true }
+      return ''
+    } finally {
+      inflightImages.delete(clean)
+    }
+  }
 
   function clearError(): void {
     error.value = null
@@ -370,6 +397,9 @@ export const useChatStore = defineStore('chat', () => {
     sessions,
     currentSessionId,
     currentSession,
+    isVLM,
+    imageDataURLs,
+    failedImages,
     messages,
     streaming,
     streamingSessionId,
@@ -393,6 +423,7 @@ export const useChatStore = defineStore('chat', () => {
     clearSession,
     sendMessage,
     stopStream,
+    ensureImageDataURL,
     clearError,
   }
 })

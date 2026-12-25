@@ -6,15 +6,18 @@
 """
 
 import argparse
+import itertools
 import json
 import os
+import re
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-# 必须在导入 huggingface_hub 之前关闭遥测
+# 必须在导入 huggingface_hub 之前关闭遥测，并默认禁用 Xet 协议以改善国内镜像大文件下载稳定性
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 _REAL_STDOUT = sys.stdout
 _EMIT_LOCK = threading.Lock()
@@ -219,18 +222,176 @@ def _is_auth_or_gated_error(exc: Exception) -> bool:
     return False
 
 
+_RE_QUANT_BITS = re.compile(r"(?:^|[-_./\s])([234568])\s*-?\s*bit(?:$|[-_./\s])", re.I)
+_RE_PARAMS_TOKEN = re.compile(r"(?:^|[-_./\s])(\d+(?:\.\d+)?)\s*([bBmM])(?:$|[-_./\s])")
+
+
+def _detect_quant_bits(repo_id: str, tags: List[str]) -> int:
+    lower_tags = [str(t).lower() for t in tags]
+    for tag in lower_tags:
+        if tag in ("2-bit", "2bit"):
+            return 2
+        if tag in ("3-bit", "3bit"):
+            return 3
+        if tag in ("4-bit", "4bit", "mxfp4", "nf4", "fp4"):
+            return 4
+        if tag in ("5-bit", "5bit"):
+            return 5
+        if tag in ("6-bit", "6bit"):
+            return 6
+        if tag in ("8-bit", "8bit", "int8", "fp8"):
+            return 8
+    m = _RE_QUANT_BITS.search(repo_id or "")
+    if m:
+        return int(m.group(1))
+    if "mxfp4" in (repo_id or "").lower() or "int4" in (repo_id or "").lower():
+        return 4
+    if "int8" in (repo_id or "").lower() or "fp8" in (repo_id or "").lower():
+        return 8
+    return 0
+
+
+def _bits_per_quant_param(quant_bits: int) -> float:
+    return {
+        2: 2.5,
+        3: 3.5,
+        4: 4.56,
+        5: 5.5,
+        6: 6.5,
+        8: 8.5,
+    }.get(quant_bits, 4.56)
+
+
+def _estimate_model_size(repo_id: str, tags: List[str], st_info: Any) -> tuple[int, int, int]:
+    """根据 safetensors 参数分布与量化标识估算 (params_total, quant_bits, est_size_bytes)。"""
+    quant_bits = _detect_quant_bits(repo_id, tags)
+    params_total = 0
+    est_bytes = 0.0
+
+    if st_info is not None:
+        raw_total = getattr(st_info, "total", None)
+        if raw_total is None and isinstance(st_info, dict):
+            raw_total = st_info.get("total")
+        if raw_total:
+            try:
+                params_total = int(raw_total)
+            except (TypeError, ValueError):
+                params_total = 0
+
+        raw_params = getattr(st_info, "parameters", None)
+        if raw_params is None and isinstance(st_info, dict):
+            raw_params = st_info.get("parameters")
+        if isinstance(raw_params, dict) and raw_params:
+            dtype_sum = 0
+            for dtype_name, cnt_raw in raw_params.items():
+                try:
+                    cnt = int(cnt_raw or 0)
+                except (TypeError, ValueError):
+                    continue
+                if cnt <= 0:
+                    continue
+                dtype_sum += cnt
+                dt = str(dtype_name).upper()
+                if dt in ("BF16", "F16", "FP16"):
+                    est_bytes += cnt * 2.0
+                elif dt in ("F32", "FP32", "I32"):
+                    est_bytes += cnt * 4.0
+                elif dt in ("F64", "I64"):
+                    est_bytes += cnt * 8.0
+                elif dt in ("F8_E4M3", "F8_E5M2", "F8_E8M0", "I8", "U8", "BOOL"):
+                    est_bytes += cnt * 1.0
+                elif dt == "U32":
+                    bpp = _bits_per_quant_param(quant_bits) / 8.0 if (quant_bits > 0 or "mlx" in (repo_id or "").lower() or "mlx" in [str(t).lower() for t in tags]) else 4.0
+                    est_bytes += cnt * bpp
+                elif dt == "I16" or dt == "U16":
+                    est_bytes += cnt * 2.0
+                else:
+                    est_bytes += cnt * 2.0
+            if params_total <= 0:
+                params_total = dtype_sum
+
+    if est_bytes <= 0 and params_total <= 0:
+        # safetensors 元信息缺失时，回退解析仓库名中的参数量标记（如 3B / 0.5B / 7B / 500M）
+        for m in _RE_PARAMS_TOKEN.finditer(repo_id or ""):
+            val = float(m.group(1))
+            unit = m.group(2).lower()
+            cand = int(val * (1e9 if unit == "b" else 1e6))
+            if cand >= 50_000_000:
+                params_total = cand
+                break
+
+    if est_bytes <= 0 and params_total > 0:
+        bpp = (_bits_per_quant_param(quant_bits) / 8.0) if quant_bits > 0 else 2.0
+        est_bytes = params_total * bpp
+
+    return int(params_total), int(quant_bits), int(round(est_bytes))
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     HfApi, _ = import_hf_hub()
     endpoint, token = read_hf_config()
     api = HfApi(endpoint=endpoint, token=token)
     query = (args.query or "").strip() or None
+    author = (getattr(args, "author", "") or "").strip() or None
+    filters = [f.strip() for f in (getattr(args, "filter", None) or []) if f and f.strip()]
+    offset = max(0, int(getattr(args, "offset", 0) or 0))
     limit = max(1, min(int(args.limit or 20), 100))
+    min_params = max(0, int(getattr(args, "min_params", 0) or 0))
+    max_params = max(0, int(getattr(args, "max_params", 0) or 0))
+    min_bytes = max(0, int(getattr(args, "min_bytes", 0) or 0))
+    max_bytes = max(0, int(getattr(args, "max_bytes", 0) or 0))
+    has_size_filter = min_params > 0 or max_params > 0 or min_bytes > 0 or max_bytes > 0
+    # 启用参数量筛选时扩大单次扫描候选集，以便过滤后尽量填满当前页
+    fetch_cap = min(max(500, offset + limit + 1), 1000) if has_size_filter else min(offset + limit + 1, 520)
 
-    models = api.list_models(search=query, limit=limit, sort="downloads")
-    items = []
-    for m in models:
+    list_kwargs: Dict[str, Any] = {
+        "search": query,
+        "limit": fetch_cap,
+        "sort": "downloads",
+    }
+    if author:
+        list_kwargs["author"] = author
+    if filters:
+        list_kwargs["filter"] = filters if len(filters) > 1 else filters[0]
+
+    expand_fields = [
+        "author",
+        "downloads",
+        "likes",
+        "pipeline_tag",
+        "tags",
+        "safetensors",
+        "gated",
+        "private",
+    ]
+    try:
+        models_iter = api.list_models(**list_kwargs, expand=expand_fields)
+    except TypeError:
+        # 兼容较旧版本 huggingface_hub 不支持 expand 参数
+        models_iter = api.list_models(**list_kwargs)
+
+    target_count = offset + limit + 1
+    matched_items = []
+    for m in models_iter:
         repo_id = getattr(m, "id", "") or ""
-        author = getattr(m, "author", None) or (
+        tags = list(getattr(m, "tags", None) or [])
+        params_total, quant_bits, est_size_bytes = _estimate_model_size(
+            repo_id, tags, getattr(m, "safetensors", None)
+        )
+        if has_size_filter:
+            if (min_params > 0 or max_params > 0) and params_total <= 0:
+                continue
+            if min_params > 0 and params_total < min_params:
+                continue
+            if max_params > 0 and params_total > max_params:
+                continue
+            if (min_bytes > 0 or max_bytes > 0) and est_size_bytes <= 0:
+                continue
+            if min_bytes > 0 and est_size_bytes < min_bytes:
+                continue
+            if max_bytes > 0 and est_size_bytes > max_bytes:
+                continue
+        m_author = getattr(m, "author", None) or (
             repo_id.split("/", 1)[0] if "/" in repo_id else ""
         )
         last_mod = getattr(m, "last_modified", None)
@@ -240,11 +401,10 @@ def cmd_search(args: argparse.Namespace) -> None:
             last_mod_str = str(last_mod)
         else:
             last_mod_str = ""
-        tags = list(getattr(m, "tags", None) or [])
-        items.append(
+        matched_items.append(
             {
                 "repo_id": repo_id,
-                "author": author,
+                "author": m_author,
                 "downloads": int(getattr(m, "downloads", 0) or 0),
                 "likes": int(getattr(m, "likes", 0) or 0),
                 "pipeline_tag": getattr(m, "pipeline_tag", None) or "",
@@ -252,9 +412,17 @@ def cmd_search(args: argparse.Namespace) -> None:
                 "last_modified": last_mod_str,
                 "gated": bool(getattr(m, "gated", False)),
                 "private": bool(getattr(m, "private", False)),
+                "params_total": params_total,
+                "quant_bits": quant_bits,
+                "est_size_bytes": est_size_bytes,
             }
         )
-    emit({"event": "done", "items": items})
+        if len(matched_items) >= target_count:
+            break
+
+    has_more = len(matched_items) > offset + limit and (offset + limit) < 500
+    items = matched_items[offset : offset + limit]
+    emit({"event": "done", "items": items, "has_more": has_more})
 
 
 def cmd_info(args: argparse.Namespace) -> None:
@@ -299,12 +467,19 @@ def cmd_download(args: argparse.Namespace) -> None:
     reporter = ProgressReporter(expected_total=expected_total, interval=0.3)
     progress_cls = make_tqdm_class(reporter)
 
-    local_path = snapshot_download(
-        repo_id=repo_id,
-        cache_dir=cache_dir,
-        token=token,
-        tqdm_class=progress_cls,
-    )
+    dl_kwargs: Dict[str, Any] = {
+        "repo_id": repo_id,
+        "cache_dir": cache_dir,
+        "token": token,
+        "tqdm_class": progress_cls,
+    }
+    if endpoint:
+        dl_kwargs["endpoint"] = endpoint
+    try:
+        local_path = snapshot_download(**dl_kwargs)
+    except TypeError:
+        dl_kwargs.pop("endpoint", None)
+        local_path = snapshot_download(**dl_kwargs)
     reporter.flush()
     emit({"event": "done", "path": local_path})
 
@@ -315,7 +490,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_search = sub.add_parser("search", help="搜索模型")
     p_search.add_argument("--query", default="", help="搜索关键词")
+    p_search.add_argument("--author", default="", help="按作者/组织过滤（可选）")
+    p_search.add_argument("--filter", action="append", default=[], help="按标签或任务过滤（可重复）")
+    p_search.add_argument("--offset", type=int, default=0, help="分页偏移量")
     p_search.add_argument("--limit", type=int, default=20, help="返回条数上限")
+    p_search.add_argument("--min-params", type=int, default=0, help="最小参数量（0 表示不限）")
+    p_search.add_argument("--max-params", type=int, default=0, help="最大参数量（0 表示不限）")
+    p_search.add_argument("--min-bytes", type=int, default=0, help="最小估算下载字节数（0 表示不限）")
+    p_search.add_argument("--max-bytes", type=int, default=0, help="最大估算下载字节数（0 表示不限）")
     p_search.set_defaults(func=cmd_search)
 
     p_info = sub.add_parser("info", help="查询模型元信息与大小")

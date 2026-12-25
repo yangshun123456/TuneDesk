@@ -1,18 +1,18 @@
 {
   "$schema": "https://wails.io/schemas/config.v2.json",
   "name": "mlx-workbench",
-  "outputfilename": "MLX 工作台",
+  "outputfilename": "TuneDesk",
   "frontend:install": "pnpm install",
   "frontend:build": "pnpm build",
   "frontend:dev:watcher": "pnpm dev",
   "frontend:dev:serverUrl": "auto",
   "author": {
-    "name": "MLX Workbench",
+    "name": "TuneDesk",
     "email": ""
   },
   "info": {
-    "productName": "MLX 工作台",
+    "productName": "TuneDesk",
     "productVersion": "0.1.0",
-    "comments": "Apple Silicon mlx-lm 桌面微调工作台"
+    "comments": "跨平台本地大模型微调桌面工作台"
   }
 }

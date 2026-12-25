@@ -13,6 +13,7 @@ import {
   Loader2,
   Pencil,
   RefreshCw,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -29,6 +30,7 @@ import {
   onFileDrop,
   wailsApi,
   type DatasetRecord,
+  type OptimizeReport,
   type TokenStats,
 } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
@@ -78,6 +80,62 @@ const renaming = ref(false)
 const deleteTarget = ref<DatasetRecord | null>(null)
 const deleteFiles = ref(true)
 const deleting = ref(false)
+
+// 小模型 JSONL 优化弹窗
+const optimizeModalOpen = ref(false)
+const optStripThink = ref(true)
+const optDeduplicate = ref(true)
+const optToMessages = ref(true)
+const optMaxChars = ref(1500)
+const optMinAnswerChar = ref(10)
+const optimizing = ref(false)
+const optimizeReport = ref<OptimizeReport | null>(null)
+
+function openOptimizeModal(): void {
+  optimizeReport.value = null
+  optimizeModalOpen.value = true
+}
+
+async function handleRunOptimize(): Promise<void> {
+  if (!pendingFilePath.value) return
+  try {
+    const dest = await wailsApi.dialog.saveFile(
+      '另存优化后的 JSONL 文件',
+      `${importName.value || 'dataset'}-small.jsonl`,
+      ['*.jsonl'],
+    )
+    if (!dest) return
+    optimizing.value = true
+    const rep = await datasetsStore.optimizeJSONL(pendingFilePath.value, dest, {
+      strip_think: optStripThink.value,
+      deduplicate: optDeduplicate.value,
+      max_chars: Math.max(0, Number(optMaxChars.value) || 0),
+      min_answer_char: Math.max(0, Number(optMinAnswerChar.value) || 0),
+      to_messages: optToMessages.value,
+    })
+    if (rep) {
+      optimizeReport.value = rep
+      workbench.notify(
+        `优化完成：保留 ${rep.kept_lines} 条，平均长度 ${rep.before_avg_chars} → ${rep.after_avg_chars} 字符`,
+        'ok',
+      )
+    }
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '优化 JSONL 失败', 'err')
+  } finally {
+    optimizing.value = false
+  }
+}
+
+async function applyOptimizedFile(): Promise<void> {
+  if (!optimizeReport.value?.output_path) return
+  const outPath = optimizeReport.value.output_path
+  pendingFilePath.value = outPath
+  const baseName = outPath.split(/[/\\]/).pop()?.replace(/\.jsonl$/i, '') || `${importName.value || 'dataset'}-small`
+  importName.value = baseName
+  optimizeModalOpen.value = false
+  await datasetsStore.validateFile(outPath)
+}
 
 const selectedDataset = computed<DatasetRecord | null>(
   () => datasetsStore.datasets.find((d) => d.id === selectedDatasetId.value) ?? null,
@@ -369,7 +427,7 @@ async function confirmDelete(): Promise<void> {
       <div class="panel-header">
         <div>
           <h3 class="section-title">导入与校验 JSONL 数据集</h3>
-          <p class="section-sub">支持 messages（多轮对话）、text（纯文本）与 prompt_completion（问答对）三种 mlx-lm 格式</p>
+          <p class="section-sub">支持 messages、text、prompt_completion 与 Alpaca（导入时自动转为 messages）</p>
         </div>
         <div class="page-toolbar-group">
           <button type="button" class="btn btn-secondary" @click="dirModalOpen = true">
@@ -435,6 +493,15 @@ async function confirmDelete(): Promise<void> {
           </div>
 
           <div
+            v-if="datasetsStore.validationReport.format_type === 'alpaca' && datasetsStore.validationReport.valid_lines > 0"
+            class="banner banner-info"
+          >
+            <div class="banner-content">
+              检测到 Alpaca 格式（instruction / input / output），导入时将自动转换为 <strong>messages</strong> 对话格式，可直接用于 macOS mlx-lm 与 Windows PyTorch 训练。
+            </div>
+          </div>
+
+          <div
             v-if="datasetsStore.validationReport.errors?.length"
             class="error-table-box"
           >
@@ -443,7 +510,13 @@ async function confirmDelete(): Promise<void> {
                 <AlertTriangle :size="14" />
                 <span>发现 {{ datasetsStore.validationReport.errors.length }} 行异常数据</span>
               </div>
-              <button type="button" class="btn btn-sm btn-secondary" @click="handleExportCleanCopy">
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                :disabled="datasetsStore.validationReport.valid_lines === 0"
+                :title="datasetsStore.validationReport.valid_lines === 0 ? '没有可导出的合法样本' : undefined"
+                @click="handleExportCleanCopy"
+              >
                 导出合法副本
               </button>
             </div>
@@ -506,6 +579,16 @@ async function confirmDelete(): Promise<void> {
                 </span>
               </div>
               <div class="page-toolbar-group">
+                <button
+                  type="button"
+                  class="btn btn-soft"
+                  :disabled="!datasetsStore.validationReport.valid_lines"
+                  :title="!datasetsStore.validationReport.valid_lines ? '没有可优化的合法样本' : '去 <think>、去重并过滤超长/过短样本'"
+                  @click="openOptimizeModal"
+                >
+                  <Sparkles :size="14" />
+                  <span>优化为小模型训练集</span>
+                </button>
                 <button
                   type="button"
                   class="btn btn-secondary"
@@ -667,7 +750,7 @@ async function confirmDelete(): Promise<void> {
             </select>
           </div>
           <div class="form-field analyze-seq">
-            <label class="field-label">最大序列长度（max_seq_length）</label>
+            <label class="field-label" title="max_seq_length">最大序列长度</label>
             <input v-model.number="maxSeqLength" type="number" min="128" step="128" class="input tabular-nums" />
           </div>
           <div class="analyze-btns">
@@ -923,6 +1006,108 @@ async function confirmDelete(): Promise<void> {
         </div>
       </div>
     </div>
+
+    <!-- 小模型 JSONL 优化弹窗 -->
+    <div v-if="optimizeModalOpen" class="modal-backdrop" @click.self="!optimizing && (optimizeModalOpen = false)">
+      <div class="modal-dialog wide" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 class="modal-title">优化 JSONL（适配小模型训练）</h3>
+          <button type="button" class="btn btn-ghost btn-icon" :disabled="optimizing" @click="optimizeModalOpen = false">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body form-stack">
+          <p class="section-sub">
+            不会修改原文件，而是按下方策略生成新的干净 JSONL。推荐用于 0.5B–3B 小模型，避免长思考链截断、重复样本与空答案拖慢训练。
+          </p>
+
+          <div class="opt-checks">
+            <label class="checkbox-label">
+              <input v-model="optStripThink" type="checkbox" />
+              <span>去除 &lt;think&gt;...&lt;/think&gt; 思考过程（含未闭合尾部）</span>
+            </label>
+            <label class="checkbox-label">
+              <input v-model="optDeduplicate" type="checkbox" />
+              <span>按提问内容精确去重（保留首条）</span>
+            </label>
+            <label class="checkbox-label">
+              <input v-model="optToMessages" type="checkbox" />
+              <span>统一转换为标准 messages 对话格式（text 格式保持不变）</span>
+            </label>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label class="field-label">单条总字符上限（0 为不限）</label>
+              <input v-model.number="optMaxChars" type="number" min="0" step="100" class="input tabular-nums" />
+              <span class="field-hint">中文约 1500 字符 ≈ 1000 tokens，配合 max_seq_length=2048 可显著减少截断</span>
+            </div>
+            <div class="form-field">
+              <label class="field-label">最小回答字符数（0 为仅过滤空白）</label>
+              <input v-model.number="optMinAnswerChar" type="number" min="0" step="1" class="input tabular-nums" />
+              <span class="field-hint">可顺手剔除剥离 &lt;think&gt; 后变为空白或仅一两个字的无效回答</span>
+            </div>
+          </div>
+
+          <div v-if="optimizeReport" class="opt-report-box">
+            <div class="kpi-strip">
+              <div class="kpi-card">
+                <div class="kpi-label">保留样本</div>
+                <div class="kpi-value ok-text">{{ optimizeReport.kept_lines }}</div>
+                <div class="kpi-sub tabular-nums">总计 {{ optimizeReport.total_lines }} 行</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">已去 &lt;think&gt;</div>
+                <div class="kpi-value">{{ optimizeReport.think_stripped }}</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">去重剔除</div>
+                <div class="kpi-value warn-text">{{ optimizeReport.dropped_duplicate }}</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">空/过短/超长</div>
+                <div class="kpi-value warn-text">
+                  {{ optimizeReport.dropped_empty }} / {{ optimizeReport.dropped_too_long }}
+                </div>
+                <div class="kpi-sub tabular-nums">异常行 {{ optimizeReport.dropped_invalid }}</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">平均字符变化</div>
+                <div class="kpi-value kpi-sm tabular-nums">
+                  {{ optimizeReport.before_avg_chars }} → {{ optimizeReport.after_avg_chars }}
+                </div>
+                <div class="kpi-sub tabular-nums">最长 {{ optimizeReport.after_max_chars }} 字符</div>
+              </div>
+            </div>
+            <div class="path-text">{{ optimizeReport.output_path }}</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" :disabled="optimizing" @click="optimizeModalOpen = false">
+            关闭
+          </button>
+          <button
+            v-if="optimizeReport && optimizeReport.kept_lines > 0"
+            type="button"
+            class="btn btn-soft"
+            :disabled="optimizing"
+            @click="applyOptimizedFile"
+          >
+            加载优化结果并去导入
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="optimizing"
+            @click="handleRunOptimize"
+          >
+            <Loader2 v-if="optimizing" :size="14" class="spin" />
+            <Sparkles v-else :size="14" />
+            <span>{{ optimizing ? '正在优化…' : '选择保存位置并优化' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1112,5 +1297,25 @@ async function confirmDelete(): Promise<void> {
 .confirm-text {
   margin: 0;
   font-size: 13px;
+}
+
+.opt-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.opt-report-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--status-ok-bg);
+  border: 1px solid #b7e4c7;
 }
 </style>

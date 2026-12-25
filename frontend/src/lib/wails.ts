@@ -7,6 +7,7 @@ import type {
   env,
   kb,
   main,
+  media,
   model,
   server,
   sysmon,
@@ -20,11 +21,13 @@ export const EVENTS = {
   TASK_EVENT: 'task:event',
   TASK_LOG: 'task:log',
   DOWNLOAD_PROGRESS: 'download:progress',
+  MODEL_SCAN_SKIPPED: 'models:scan_skipped',
   TRAIN_METRIC: 'train:metric',
   SERVER_STATUS: 'server:status',
   CHAT_DELTA: 'chat:delta',
   CHAT_DONE: 'chat:done',
   CHAT_ERROR: 'chat:error',
+  MEDIA_ASR_EVENT: 'media:asr_event',
 } as const
 
 export type EventName = (typeof EVENTS)[keyof typeof EVENTS]
@@ -207,6 +210,20 @@ export function offFileDrop(): void {
   WailsRuntime.OnFileDropOff()
 }
 
+export function toggleWindowMaximise(): void {
+  if (!isWailsRuntimeAvailable()) {
+    return
+  }
+  WailsRuntime.WindowToggleMaximise()
+}
+
+export async function isWindowMaximised(): Promise<boolean> {
+  if (!isWailsRuntimeAvailable()) {
+    return false
+  }
+  return WailsRuntime.WindowIsMaximised()
+}
+
 // 强类型 DTO 重导出（使用纯类型避免调用方手动 new Wails 生成类）。
 export type Settings = config.Settings
 export type TokenStatus = main.TokenStatus
@@ -219,11 +236,15 @@ export type ActiveTask = task.ActiveTask
 export type LogLine = task.LogLine
 export type PresetModel = model.PresetModel
 export type HFModelItem = model.HFModelItem
+export type HFSearchOptions = model.HFSearchOptions
+export type HFSearchPage = model.HFSearchPage
 export type ModelRecord = model.ModelRecord
 export type ConvertRequest = model.ConvertRequest
 export type ChatTurn = dataset.ChatTurn
 export type LineError = dataset.LineError
 export type ValidationReport = dataset.ValidationReport
+export type OptimizeOptions = dataset.OptimizeOptions
+export type OptimizeReport = dataset.OptimizeReport
 export type DatasetRecord = dataset.DatasetRecord
 export type TokenStats = dataset.TokenStats
 export type TemplatePreview = dataset.TemplatePreview
@@ -232,6 +253,7 @@ export type MemoryEstimate = train.MemoryEstimate
 export type MetricPoint = train.MetricPoint
 export type TrainingRunRecord = train.TrainingRunRecord
 export type CheckpointInfo = adapter.CheckpointInfo
+export type PruneResult = adapter.PruneResult
 export type AdapterRecord = adapter.AdapterRecord
 export type CompareRequest = adapter.CompareRequest
 export type CompareResult = adapter.CompareResult
@@ -243,8 +265,15 @@ export type ServerConfig = server.ServerConfig
 export type ServerStatus = server.Status
 export type CodeSnippets = server.CodeSnippets
 export type ChatSession = server.ChatSession
+export type ChatAttachment = server.ChatAttachment
 export type ChatMessage = Omit<server.ChatMessage, 'convertValues'>
 export type ChatRequest = server.ChatRequest
+export type ASRRequest = media.ASRRequest
+export type ASRSegment = media.ASRSegment
+export type ASRResult = media.ASRResult
+export type TTSRequest = media.TTSRequest
+export type TTSResult = media.TTSResult
+export type TTSVoice = media.TTSVoice
 export type KBBase = kb.KBBase
 export type KBDocument = kb.KBDocument
 export type Citation = kb.Citation
@@ -283,6 +312,12 @@ export interface DownloadProgressEventPayload {
   payload: TaskProgressPayload
 }
 
+export interface ScanSkippedItem {
+  repo_id: string
+  path: string
+  reason: string
+}
+
 export interface TrainMetricEventPayload {
   run_id: string
   point: MetricPoint
@@ -301,6 +336,16 @@ export interface ChatErrorPayload {
   code: string
   user_message: string
   raw_detail: string
+}
+
+export interface ASREventPayload {
+  event: 'progress' | 'warning' | 'segment' | 'done' | 'error' | string
+  message?: string
+  start?: number
+  end?: number
+  text?: string
+  language?: string
+  device_used?: string
 }
 
 // 分组强类型 RPC 客户端。
@@ -324,6 +369,14 @@ export const wailsApi = {
     installKB: (pypiMirror: string): Promise<void> =>
       call(() => WailsApp.EnvInstallKB(pypiMirror)),
     downloadKBModel: (): Promise<void> => call(() => WailsApp.EnvDownloadKBModel()),
+    installASR: (pypiMirror: string): Promise<void> =>
+      call(() => WailsApp.EnvInstallASR(pypiMirror)),
+    installTTS: (pypiMirror: string): Promise<void> =>
+      call(() => WailsApp.EnvInstallTTS(pypiMirror)),
+    installVLM: (pypiMirror: string): Promise<void> =>
+      call(() => WailsApp.EnvInstallVLM(pypiMirror)),
+    installTorchPillow: (pypiMirror: string): Promise<void> =>
+      call(() => WailsApp.EnvInstallTorchPillow(pypiMirror)),
     exportDiagnostics: (destPath: string): Promise<void> =>
       call(() => WailsApp.EnvExportDiagnostics(destPath)),
   },
@@ -343,6 +396,8 @@ export const wailsApi = {
     selectFiles: (title: string, patterns: string[] = []): Promise<string[]> =>
       call(() => WailsApp.SelectFiles(title, patterns)),
     pickGGUFFile: (): Promise<string> => call(() => WailsApp.DialogPickGGUFFile()),
+    pickAudioFile: (): Promise<string> => call(() => WailsApp.DialogPickAudioFile()),
+    pickImageFiles: (): Promise<string[]> => call(() => WailsApp.DialogPickImageFiles()),
     saveFile: (title: string, defaultFilename: string, patterns: string[] = []): Promise<string> =>
       call(() => WailsApp.SaveFile(title, defaultFilename, patterns)),
   },
@@ -359,6 +414,10 @@ export const wailsApi = {
     presets: (): Promise<PresetModel[]> => call(() => WailsApp.ModelPresets()),
     searchHF: (query: string, limit = 20): Promise<HFModelItem[]> =>
       call(() => WailsApp.ModelSearchHF(query, limit)),
+    searchHFPage: (query: string, page = 1, pageSize = 20): Promise<HFSearchPage> =>
+      call(() => WailsApp.ModelSearchHFPage(query, page, pageSize)),
+    searchHFFiltered: (opts: HFSearchOptions): Promise<HFSearchPage> =>
+      call(() => WailsApp.ModelSearchHFFiltered(opts)),
     startDownload: (repoId: string): Promise<string> =>
       call(() => WailsApp.ModelStartDownload(repoId)),
     cancelDownload: (taskId: string): Promise<void> =>
@@ -400,6 +459,12 @@ export const wailsApi = {
       call(() => WailsApp.DatasetImportDirectory(name, dirPath)),
     exportCleanCopy: (srcPath: string, destPath: string): Promise<CleanCopyResult> =>
       call(() => WailsApp.DatasetExportCleanCopy(srcPath, destPath)),
+    optimizeJSONL: (
+      srcPath: string,
+      destPath: string,
+      opts: OptimizeOptions,
+    ): Promise<OptimizeReport> =>
+      call(() => WailsApp.DatasetOptimizeJSONL(srcPath, destPath, opts)),
     appendPendingMessage: (datasetId: string, messages: ChatTurn[]): Promise<void> =>
       call(() => WailsApp.DatasetAppendPendingMessage(datasetId, messages)),
     mergePending: (
@@ -456,6 +521,12 @@ export const wailsApi = {
       call(() => WailsApp.AdapterUpdateMeta(id, name, notes)),
     deleteCheckpoint: (id: string, filename: string): Promise<void> =>
       call(() => WailsApp.AdapterDeleteCheckpoint(id, filename)),
+    pruneCheckpointsKeepTop: (
+      id: string,
+      keepTop: number,
+      keepFinal: boolean,
+    ): Promise<PruneResult> =>
+      call(() => WailsApp.AdapterPruneCheckpointsKeepTop(id, keepTop, keepFinal)),
     delete: (id: string, deleteFiles: boolean): Promise<void> =>
       call(() => WailsApp.AdapterDelete(id, deleteFiles)),
     compareBaseVsLoRA: (req: CompareRequest): Promise<CompareResult> =>
@@ -520,6 +591,22 @@ export const wailsApi = {
       call(() => WailsApp.ChatClearSession(sessionId)),
     sendStream: (req: ChatRequest): Promise<ChatMessage> =>
       call(() => WailsApp.ChatSendStream(req)),
+    readImageDataURL: (fileName: string): Promise<string> =>
+      call(() => WailsApp.ChatReadImageDataURL(fileName)),
     stop: (): Promise<void> => call(() => WailsApp.ChatStop()),
+  },
+
+  media: {
+    transcribe: (req: ASRRequest): Promise<ASRResult> =>
+      call(() => WailsApp.ASRTranscribe(req)),
+    stopASR: (): Promise<void> => call(() => WailsApp.ASRStop()),
+    synthesize: (req: TTSRequest): Promise<TTSResult> =>
+      call(() => WailsApp.TTSSynthesize(req)),
+    stopTTS: (): Promise<void> => call(() => WailsApp.TTSStop()),
+    saveAudio: (srcPath: string, destPath: string): Promise<void> =>
+      call(() => WailsApp.TTSSaveAudio(srcPath, destPath)),
+    saveText: (destPath: string, content: string): Promise<void> =>
+      call(() => WailsApp.ASRSaveText(destPath, content)),
+    listVoices: (): Promise<TTSVoice[]> => call(() => WailsApp.TTSListVoices()),
   },
 }

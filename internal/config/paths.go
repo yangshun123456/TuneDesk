@@ -26,6 +26,13 @@ type Paths struct {
 	KBModelsDir         string `json:"kb_models_dir"`
 	TorchVenvDir        string `json:"torch_venv_dir"`
 	GGUFToolsDir        string `json:"gguf_tools_dir"`
+	ASRVenvDir          string `json:"asr_venv_dir"`
+	ASRModelsDir        string `json:"asr_models_dir"`
+	TTSVenvDir          string `json:"tts_venv_dir"`
+	TTSModelsDir        string `json:"tts_models_dir"`
+	TTSOutputsDir       string `json:"tts_outputs_dir"`
+	VLMVenvDir          string `json:"vlm_venv_dir"`
+	ChatImagesDir       string `json:"chat_images_dir"`
 	DefaultArtifactsDir string `json:"default_artifacts_dir"`
 	DefaultHFCacheDir   string `json:"default_hf_cache_dir"`
 }
@@ -57,6 +64,7 @@ func PathsForPlatform(goos, home, localAppData, hfHome string) Paths {
 	}
 
 	runtimeDir := joinForOS(goos, appSupport, "runtime")
+	defaultArtifactsDir := joinForOS(goos, appSupport, "artifacts")
 	defaultHFCache := joinForOS(goos, home, ".cache", "huggingface", "hub")
 	if trimmedHF := strings.TrimSpace(hfHome); trimmedHF != "" {
 		defaultHFCache = joinForOS(goos, trimmedHF, "hub")
@@ -74,7 +82,14 @@ func PathsForPlatform(goos, home, localAppData, hfHome string) Paths {
 		KBModelsDir:         joinForOS(goos, runtimeDir, "kb-models"),
 		TorchVenvDir:        joinForOS(goos, runtimeDir, "torch-venv"),
 		GGUFToolsDir:        joinForOS(goos, runtimeDir, "gguf-tools"),
-		DefaultArtifactsDir: joinForOS(goos, appSupport, "artifacts"),
+		ASRVenvDir:          joinForOS(goos, runtimeDir, "asr-venv"),
+		ASRModelsDir:        joinForOS(goos, runtimeDir, "asr-models"),
+		TTSVenvDir:          joinForOS(goos, runtimeDir, "tts-venv"),
+		TTSModelsDir:        joinForOS(goos, runtimeDir, "tts-models"),
+		TTSOutputsDir:       joinForOS(goos, defaultArtifactsDir, "tts"),
+		VLMVenvDir:          joinForOS(goos, runtimeDir, "vlm-venv"),
+		ChatImagesDir:       joinForOS(goos, defaultArtifactsDir, "chat-images"),
+		DefaultArtifactsDir: defaultArtifactsDir,
 		DefaultHFCacheDir:   defaultHFCache,
 	}
 }
@@ -226,14 +241,16 @@ func IsSameOrAncestorForOS(goos, candidate, target string) bool {
 }
 
 // EnsureDirs 创建应用运行所需的基础目录。
-// 不预先创建 mlx-venv、gguf-venv、kb-venv、torch-venv 与 gguf-tools 空目录，避免干扰 uv venv 创建与就绪检测；
-// KBModelsDir 的父目录 runtime 由本函数确保存在，模型目录在下载时按需创建。
+// 不预先创建 mlx-venv、gguf-venv、kb-venv、torch-venv、asr-venv、tts-venv、vlm-venv 与 gguf-tools 空目录，避免干扰 uv venv 创建与就绪检测；
+// KBModelsDir / ASRModelsDir / TTSModelsDir 的父目录 runtime 由本函数确保存在，模型目录在下载时按需创建。
 func EnsureDirs(p Paths) error {
 	dirs := []string{
 		p.AppSupportDir,
 		p.ScriptsDir,
 		p.RuntimeDir,
 		p.DefaultArtifactsDir,
+		p.TTSOutputsDir,
+		p.ChatImagesDir,
 		p.DatasetsDir(""),
 		p.RunsDir(""),
 		p.AdaptersDir(""),

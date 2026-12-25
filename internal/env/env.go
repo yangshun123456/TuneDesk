@@ -78,6 +78,15 @@ type Status struct {
 	KBModelReady      bool                `json:"kb_model_ready"`
 	KBModelName       string              `json:"kb_model_name"`
 	KBPackages        string              `json:"kb_packages"`
+	ASRVenvReady      bool                `json:"asr_venv_ready"`
+	ASRPackages       string              `json:"asr_packages"`
+	TTSVenvReady      bool                `json:"tts_venv_ready"`
+	TTSPackages       string              `json:"tts_packages"`
+	EspeakFound       bool                `json:"espeak_found"`
+	EspeakPath        string              `json:"espeak_path"`
+	VLMVenvReady      bool                `json:"vlm_venv_ready"`
+	VLMVersion        string              `json:"vlm_version"`
+	TorchPillowReady  bool                `json:"torch_pillow_ready"`
 	OllamaPath        string              `json:"ollama_path"`
 	Platform          string              `json:"platform"`
 	Backend           string              `json:"backend"`
@@ -117,6 +126,9 @@ type Service struct {
 	torchInstallMu sync.Mutex
 	ggufInstallMu  sync.Mutex
 	kbInstallMu    sync.Mutex
+	asrInstallMu   sync.Mutex
+	ttsInstallMu   sync.Mutex
+	vlmInstallMu   sync.Mutex
 
 	lastStatusMu sync.RWMutex
 	lastStatus   *Status
@@ -242,7 +254,7 @@ func (s *Service) KBModelsDir() string {
 	return s.paths.KBModelsDir
 }
 
-// HFEnv 返回注入了 HF_ENDPOINT、HF_HUB_DISABLE_TELEMETRY=1 及可选 HF_TOKEN 的子进程环境变量列表。
+// HFEnv 返回注入了 HF_ENDPOINT、HF_HUB_DISABLE_TELEMETRY=1、HF_HUB_DISABLE_XET=1 及可选 HF_TOKEN 的子进程环境变量列表。
 func (s *Service) HFEnv() ([]string, error) {
 	cfg, err := s.loadSettings()
 	if err != nil {
@@ -256,6 +268,7 @@ func (s *Service) HFEnv() ([]string, error) {
 	updates := map[string]string{
 		"HF_ENDPOINT":              cfg.HFEndpoint,
 		"HF_HUB_DISABLE_TELEMETRY": "1",
+		"HF_HUB_DISABLE_XET":       "1",
 		"NO_COLOR":                 "1",
 	}
 	if strings.TrimSpace(token) != "" {
@@ -355,6 +368,12 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 			}
 			status.GGUFVenvReady = ggufReady
 		}
+
+		pillowReady, err := s.probeTorchPillow(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		status.TorchPillowReady = pillowReady
 	} else {
 		status.ArchSupported = goos == "darwin" && snap.Arch == "arm64"
 		status.Provider = "mlx"
@@ -377,6 +396,15 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 			return Status{}, err
 		}
 		status.GGUFVenvReady = ggufReady
+
+		vlmPayload, vlmOK, err := s.probeVLMVenv(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		if vlmOK && vlmPayload.Ready {
+			status.VLMVenvReady = true
+			status.VLMVersion = vlmPayload.Version
+		}
 	}
 
 	status.KBModelName = DefaultKBEmbedModel
@@ -388,6 +416,33 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 		status.KBVenvReady = kbPayload.FastEmbed && kbPayload.PyPDF && kbPayload.Docx
 		status.KBModelReady = kbPayload.ModelReady
 		status.KBPackages = formatKBPackages(kbPayload)
+	}
+
+	asrPayload, asrOK, err := s.probeASRVenv(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if asrOK && asrPayload.FasterWhisper {
+		status.ASRVenvReady = true
+		status.ASRPackages = "faster-whisper"
+	}
+
+	if espeakPath := FindEspeakNGForOS(goos, os.Getenv("PATH"), defaultEspeakSearchDirs(goos)); espeakPath != "" {
+		status.EspeakFound = true
+		status.EspeakPath = espeakPath
+	}
+
+	ttsPayload, ttsOK, err := s.probeTTSVenv(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if ttsOK {
+		status.TTSVenvReady = ttsPayload.Kokoro && ttsPayload.Soundfile
+		status.TTSPackages = formatTTSPackages(ttsPayload)
+		if !status.EspeakFound && ttsPayload.EspeakFound && strings.TrimSpace(ttsPayload.EspeakPath) != "" {
+			status.EspeakFound = true
+			status.EspeakPath = ttsPayload.EspeakPath
+		}
 	}
 
 	if err := ctx.Err(); err != nil {

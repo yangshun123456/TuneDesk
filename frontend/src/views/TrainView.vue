@@ -17,6 +17,8 @@ import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import LossChart from '@/components/LossChart.vue'
 import {
+  formatClockETA,
+  formatDuration,
   formatLR,
   formatRunStatus,
   formatTime,
@@ -73,7 +75,9 @@ const resumeModalRun = ref<TrainingRunRecord | null>(null)
 const resumeCheckpoint = ref('')
 
 let estTimer: number | null = null
+let clockTimer: number | null = null
 let suppressEstimateWatch = false
+const nowSec = ref(Math.floor(Date.now() / 1000))
 
 const caps = computed(() => envStore.capabilities)
 const isDirectML = computed(() => envStore.isTorch && envStore.provider === 'directml')
@@ -154,11 +158,105 @@ const latestTrainPoint = computed(() => {
   return null
 })
 
+function formatPPLSub(loss: number | undefined): string {
+  if (loss === undefined || !Number.isFinite(loss) || loss < 0) return ''
+  if (loss > 9.2) return '困惑度 >10000'
+  const ppl = Math.exp(loss)
+  return `约犹豫 ${ppl >= 100 ? Math.round(ppl) : ppl.toFixed(1)} 个词`
+}
+
 const latestValPoint = computed(() => {
   for (let i = displayMetrics.value.length - 1; i >= 0; i--) {
     if (displayMetrics.value[i].split === 'val') return displayMetrics.value[i]
   }
   return null
+})
+
+const displayedRun = computed<TrainingRunRecord | null>(() => {
+  const id = selectedRunId.value || trainStore.activeRunId
+  if (!id) return null
+  return trainStore.runs.find((r) => r.id === id) ?? null
+})
+
+function parseTotalIters(configRaw: string | undefined): number {
+  if (!configRaw) return 0
+  const trimmed = configRaw.trim()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { iters?: unknown }
+      const n = Number(parsed.iters)
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+    } catch {
+      return 0
+    }
+  }
+  const m = trimmed.match(/^\s*iters\s*:\s*(\d+)/m)
+  if (!m) return 0
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+const trainProgress = computed(() => {
+  const run = displayedRun.value
+  if (!run) return null
+  const totalIters = parseTotalIters(run.config_yaml)
+  const trainPts = displayMetrics.value.filter((p) => p.split !== 'val')
+  const latestPt = trainPts.length > 0 ? trainPts[trainPts.length - 1] : null
+  const currentStep = latestPt?.step ?? 0
+  const pct =
+    totalIters > 0 ? Math.min(100, Math.round((currentStep / totalIters) * 1000) / 10) : 0
+
+  const isRunActive = run.status === 'running'
+  const endSec = isRunActive ? nowSec.value : (run.finished_at ?? nowSec.value)
+  const elapsedSec = run.started_at > 0 ? Math.max(0, endSec - run.started_at) : 0
+
+  let secPerStep = 0
+  // 优先用最近 6 个 train 指标点的实际时间戳差值计算步速（已自然包含周期验证耗时），
+  // 其次用首尾 train 指标点，再回退到 it_per_sec 或整体 elapsed/step。
+  if (trainPts.length >= 2) {
+    const windowPts = trainPts.slice(-6)
+    const wFirst = windowPts[0]
+    const wLast = windowPts[windowPts.length - 1]
+    const wDeltaStep = wLast.step - wFirst.step
+    const wDeltaTs = (wLast.ts ?? 0) - (wFirst.ts ?? 0)
+    if (wDeltaStep > 0 && wDeltaTs > 0) {
+      secPerStep = wDeltaTs / wDeltaStep
+    } else {
+      const aFirst = trainPts[0]
+      const aLast = trainPts[trainPts.length - 1]
+      const aDeltaStep = aLast.step - aFirst.step
+      const aDeltaTs = (aLast.ts ?? 0) - (aFirst.ts ?? 0)
+      if (aDeltaStep > 0 && aDeltaTs > 0) {
+        secPerStep = aDeltaTs / aDeltaStep
+      }
+    }
+  }
+  if (secPerStep <= 0 && latestPt?.it_per_sec && latestPt.it_per_sec > 0) {
+    secPerStep = 1 / latestPt.it_per_sec
+  }
+  if (secPerStep <= 0 && isRunActive && currentStep > 0 && elapsedSec > 0) {
+    secPerStep = elapsedSec / currentStep
+  }
+
+  let remainingSec: number | null = null
+  let etaTs: number | null = null
+  if (isRunActive && totalIters > 0 && currentStep > 0 && currentStep < totalIters && secPerStep > 0) {
+    const sinceLast =
+      latestPt?.ts && latestPt.ts > 0 ? Math.max(0, nowSec.value - latestPt.ts) : 0
+    remainingSec = Math.max(0, (totalIters - currentStep) * secPerStep - sinceLast)
+    etaTs = nowSec.value + remainingSec
+  }
+
+  return {
+    status: run.status,
+    currentStep,
+    totalIters,
+    pct,
+    elapsedSec,
+    secPerStep,
+    remainingSec,
+    etaTs,
+  }
 })
 
 const lastTrainTaskId = ref('')
@@ -244,6 +342,9 @@ watch(
 )
 
 onMounted(async () => {
+  clockTimer = window.setInterval(() => {
+    nowSec.value = Math.floor(Date.now() / 1000)
+  }, 1000)
   await Promise.all([
     modelsStore.scanAndList(),
     datasetsStore.loadDatasets(),
@@ -288,6 +389,10 @@ onUnmounted(() => {
   if (estTimer !== null) {
     window.clearTimeout(estTimer)
     estTimer = null
+  }
+  if (clockTimer !== null) {
+    window.clearInterval(clockTimer)
+    clockTimer = null
   }
 })
 
@@ -726,21 +831,72 @@ async function confirmDeleteRun(): Promise<void> {
         </span>
       </div>
       <div class="panel-body form-stack">
+        <div v-if="trainProgress" class="eta-panel">
+          <div class="eta-head">
+            <div class="eta-left tabular-nums">
+              <strong v-if="trainProgress.totalIters > 0">
+                进度 {{ trainProgress.currentStep }} / {{ trainProgress.totalIters }} 步（{{ trainProgress.pct.toFixed(1) }}%）
+              </strong>
+              <strong v-else>
+                当前 {{ trainProgress.currentStep }} 步
+              </strong>
+              <span class="eta-sep">·</span>
+              <span>{{ trainProgress.status === 'running' ? '已耗时' : '总耗时' }} {{ formatDuration(trainProgress.elapsedSec) }}</span>
+              <template v-if="trainProgress.secPerStep > 0">
+                <span class="eta-sep">·</span>
+                <span>{{ trainProgress.secPerStep.toFixed(2) }} 秒/步</span>
+              </template>
+            </div>
+            <div class="eta-right tabular-nums">
+              <template v-if="trainProgress.status === 'running' && trainProgress.remainingSec !== null">
+                <span class="eta-label">预计剩余</span>
+                <strong class="eta-value">{{ formatDuration(trainProgress.remainingSec) }}</strong>
+                <span v-if="trainProgress.etaTs" class="eta-clock">（预计 {{ formatClockETA(trainProgress.etaTs) }} 完成）</span>
+              </template>
+              <span v-else-if="trainProgress.status === 'running'" class="field-hint">
+                等待首个训练指标以估算剩余时间…
+              </span>
+              <span v-else class="field-hint">
+                {{ formatRunStatus(trainProgress.status) }}
+              </span>
+            </div>
+          </div>
+          <div v-if="trainProgress.totalIters > 0" class="progress-track">
+            <div
+              class="progress-fill"
+              :class="trainProgress.status === 'failed' ? 'err' : trainProgress.status === 'completed' ? 'ok' : ''"
+              :style="{ width: `${trainProgress.pct}%` }"
+            />
+          </div>
+        </div>
+
         <div class="kpi-strip">
           <div class="kpi-card">
             <div class="kpi-label">最新步数</div>
-            <div class="kpi-value">{{ latestTrainPoint?.step ?? 0 }}</div>
+            <div class="kpi-value" :class="{ 'kpi-sm': trainProgress && trainProgress.totalIters > 0 }">
+              {{
+                trainProgress && trainProgress.totalIters > 0
+                  ? `${latestTrainPoint?.step ?? 0} / ${trainProgress.totalIters}`
+                  : (latestTrainPoint?.step ?? 0)
+              }}
+            </div>
           </div>
-          <div class="kpi-card">
+          <div class="kpi-card" title="训练集（练习题）上的交叉熵误差，越低越贴合标准答案；例如 2.4 相当于猜下一个词时平均约 11 个候选词差不多靠谱">
             <div class="kpi-label">训练 Loss</div>
             <div class="kpi-value">
               {{ latestTrainPoint ? latestTrainPoint.loss.toFixed(4) : '—' }}
             </div>
+            <div v-if="latestTrainPoint" class="kpi-sub tabular-nums">
+              {{ formatPPLSub(latestTrainPoint.loss) }}
+            </div>
           </div>
-          <div class="kpi-card">
+          <div class="kpi-card" title="验证集（未参与训练的模拟考）上的误差，更能反映泛化能力，选 checkpoint 主要看验证 Loss 最低点">
             <div class="kpi-label">验证 Loss</div>
             <div class="kpi-value">
               {{ latestValPoint ? latestValPoint.loss.toFixed(4) : '—' }}
+            </div>
+            <div v-if="latestValPoint" class="kpi-sub tabular-nums">
+              {{ formatPPLSub(latestValPoint.loss) }}
             </div>
           </div>
           <div class="kpi-card">
@@ -764,6 +920,16 @@ async function confirmDeleteRun(): Promise<void> {
         </div>
 
         <LossChart :points="displayMetrics" :height="230" />
+
+        <details class="loss-help">
+          <summary>怎么看 Loss 数值与两条曲线？</summary>
+          <div class="loss-help-body">
+            <div><strong>Loss（损失值）</strong>：衡量模型预测与标准答案的差距，<strong>越低越好</strong>；<code>困惑度 ≈ e^Loss</code> 可理解为“猜下一个词时平均觉得几个词靠谱”（如 <code>2.4 → ≈ 11 词</code>，猜中概率约 9%）。</div>
+            <div><strong>训练损失（蓝线）/ 验证损失（灰虚线）</strong>：分别对应训练集（练习题）与未参与训练的验证集（模拟考）；图例括号内数字是<strong>已记录点数</strong>，选模型主要看验证损失最低点。</div>
+            <div><strong>常见参考区间</strong>：<code>&gt; 3.0</code> 未学透或风格差异大 · <code>2.0–2.6</code> 开放式中文问答正常 · <code>1.0–1.8</code> 回答模板/风格较集中 · <code>&lt; 0.5</code> 警惕死记硬背过拟合。</div>
+            <div><strong>曲线判读</strong>：两条一起降＝健康学习 · 蓝降灰翘＝过拟合（选验证损失最低的 checkpoint） · 双线走平＝基本收敛。</div>
+          </div>
+        </details>
 
         <LogPanel
           :logs="displayLogs"
@@ -1000,5 +1166,91 @@ async function confirmDeleteRun(): Promise<void> {
 .confirm-text {
   margin: 0;
   font-size: 13px;
+}
+
+.eta-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.eta-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.eta-left,
+.eta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.eta-left strong {
+  color: var(--text-primary);
+}
+
+.eta-sep {
+  color: #b4bcc8;
+}
+
+.eta-label {
+  color: var(--text-secondary);
+}
+
+.eta-value {
+  color: var(--accent-text);
+  font-size: 13px;
+}
+
+.eta-clock {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.loss-help {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.loss-help summary {
+  padding: 7px 12px;
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.loss-help-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0 12px 10px;
+  line-height: 1.55;
+}
+
+.loss-help-body strong {
+  color: var(--text-primary);
+}
+
+.loss-help-body code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #ebeff5;
+  color: var(--accent-text);
+  font-size: 11px;
 }
 </style>

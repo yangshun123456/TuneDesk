@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -76,6 +77,7 @@ type Status struct {
 	PID          int    `json:"pid"`
 	StartedAt    int64  `json:"started_at"`
 	HasAPIKey    bool   `json:"has_api_key"`
+	IsVLM        bool   `json:"is_vlm"`
 	ErrorMessage string `json:"error_message"`
 }
 
@@ -92,14 +94,16 @@ type KBRetrieverFunc func(ctx context.Context, kbID, query string, topK int) ([]
 
 // ChatRequest 描述一次流式聊天请求。
 type ChatRequest struct {
-	SessionID    string   `json:"session_id"`
-	Prompt       string   `json:"prompt"`
-	SystemPrompt string   `json:"system_prompt"`
-	Temperature  *float64 `json:"temperature"`
-	TopP         float64  `json:"top_p"`
-	MaxTokens    int      `json:"max_tokens"`
-	KBID         string   `json:"kb_id,omitempty"`
-	KBTopK       int      `json:"kb_top_k,omitempty"`
+	SessionID       string   `json:"session_id"`
+	Prompt          string   `json:"prompt"`
+	SystemPrompt    string   `json:"system_prompt"`
+	SystemPromptSet bool     `json:"system_prompt_set,omitempty"`
+	Temperature     *float64 `json:"temperature"`
+	TopP            float64  `json:"top_p"`
+	MaxTokens       int      `json:"max_tokens"`
+	KBID            string   `json:"kb_id,omitempty"`
+	KBTopK          int      `json:"kb_top_k,omitempty"`
+	ImagePaths      []string `json:"image_paths,omitempty"`
 }
 
 // ChatDelta 描述流式输出过程中向前端推送的增量与当前累计文本。
@@ -162,7 +166,9 @@ type Service struct {
 	db         *db.DB
 	tasks      *task.Manager
 	envSvc     *env.Service
-	scriptsDir string
+	scriptsDir    string
+	chatImagesDir string
+	proxyBaseURL  string // 仅供单元测试注入 mock HTTP 后端
 
 	// 可注入钩子，用于单元测试隔离真实子进程与环境探测。
 	startBackendFn  func(ctx context.Context, cfg ServerConfig, modelPath, adapterPath, taskID string, onLog func(stream, line string)) (*backendHandle, error)
@@ -278,6 +284,7 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 	var (
 		modelPath  string
 		modelLabel string
+		isVLM      bool
 	)
 	if normalized.GGUFPath != "" {
 		modelPath = normalized.GGUFPath
@@ -287,6 +294,7 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 		if err != nil {
 			return err
 		}
+		isVLM = DetectVLMModel(modelPath)
 	}
 
 	stagedAdapterDir := ""
@@ -346,6 +354,7 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 		Port:       normalized.Port,
 		ModelLabel: modelLabel,
 		HasAPIKey:  normalized.APIKey != "",
+		IsVLM:      isVLM,
 	}
 	s.status = startingStatus
 	s.activeCfg = normalized
@@ -444,6 +453,7 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 		PID:        backend.pid,
 		StartedAt:  time.Now().UnixMilli(),
 		HasAPIKey:  normalized.APIKey != "",
+		IsVLM:      isVLM,
 	}
 	s.status = runningStatus
 	s.httpServer = srv
@@ -562,7 +572,7 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 	if sessionID == "" {
 		return ChatMessage{}, errors.New("会话 ID 不能为空")
 	}
-	if prompt == "" {
+	if prompt == "" && len(req.ImagePaths) == 0 {
 		return ChatMessage{}, errors.New("消息内容不能为空")
 	}
 
@@ -571,9 +581,26 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 	cfg := s.activeCfg
 	taskID := s.taskID
 	retriever := s.kbRetriever
+	proxyOverride := s.proxyBaseURL
 	s.mu.RUnlock()
 	if !st.Running || st.State != StateRunning {
 		return ChatMessage{}, errors.New("API 服务未运行，请先启动本地 API 服务后再对话。")
+	}
+
+	if len(req.ImagePaths) > MaxImagesPerMessage {
+		return ChatMessage{}, errorsx.New("invalid_image", "单条消息最多只能附带 4 张图片。", fmt.Sprintf("count=%d", len(req.ImagePaths)))
+	}
+	if len(req.ImagePaths) > 0 && !st.IsVLM {
+		return ChatMessage{}, errorsx.New("vlm_required", "当前运行的是纯文本模型，不支持识图。请先在上方切换并启动识图模型（VLM）后再发送图片。", st.ModelLabel)
+	}
+
+	var validatedImgs []ValidatedImage
+	for _, imgPath := range req.ImagePaths {
+		vi, verr := ValidateAndReadImage(imgPath)
+		if verr != nil {
+			return ChatMessage{}, verr
+		}
+		validatedImgs = append(validatedImgs, vi)
 	}
 
 	sess, err := s.getSession(sessionID)
@@ -586,7 +613,14 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 	}
 
 	systemPrompt := strings.TrimSpace(req.SystemPrompt)
-	if systemPrompt == "" {
+	if req.SystemPromptSet {
+		if systemPrompt != sess.SystemPrompt {
+			if err := s.updateSessionSystemPrompt(sessionID, systemPrompt); err != nil {
+				return ChatMessage{}, err
+			}
+			sess.SystemPrompt = systemPrompt
+		}
+	} else if systemPrompt == "" {
 		systemPrompt = sess.SystemPrompt
 	}
 
@@ -637,18 +671,49 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 
 	type openAIMessage struct {
 		Role    string `json:"role"`
-		Content string `json:"content"`
+		Content any    `json:"content"`
 	}
+	// VLM 模式下仅回放最近 1 轮含图历史消息（最多 2 张图）；纯文本模式下静默剥离全部历史图片。
+	replayHistIdx := -1
+	if st.IsVLM {
+		for i := len(history) - 1; i >= 0; i-- {
+			if history[i].Role == "user" && len(history[i].Attachments) > 0 {
+				replayHistIdx = i
+				break
+			}
+		}
+	}
+
 	messages := make([]openAIMessage, 0, len(history)+2)
 	if effectiveSystemPrompt != "" {
 		messages = append(messages, openAIMessage{Role: "system", Content: effectiveSystemPrompt})
 	}
-	for _, m := range history {
-		if m.Role == "user" || m.Role == "assistant" || m.Role == "system" {
-			messages = append(messages, openAIMessage{Role: m.Role, Content: m.Content})
+	for i, m := range history {
+		if m.Role != "user" && m.Role != "assistant" && m.Role != "system" {
+			continue
 		}
+		if i == replayHistIdx && st.IsVLM && len(m.Attachments) > 0 {
+			limit := len(m.Attachments)
+			if limit > MaxHistoryReplayImages {
+				limit = MaxHistoryReplayImages
+			}
+			var urls []string
+			for _, att := range m.Attachments[:limit] {
+				if dataURL, rerr := s.ReadChatImageDataURL(att.FileName); rerr == nil {
+					urls = append(urls, dataURL)
+				}
+			}
+			messages = append(messages, openAIMessage{Role: m.Role, Content: buildMultimodalContent(m.Content, urls)})
+			continue
+		}
+		messages = append(messages, openAIMessage{Role: m.Role, Content: m.Content})
 	}
-	messages = append(messages, openAIMessage{Role: "user", Content: prompt})
+
+	var curDataURLs []string
+	for _, vi := range validatedImgs {
+		curDataURLs = append(curDataURLs, "data:"+vi.MimeType+";base64,"+base64.StdEncoding.EncodeToString(vi.Data))
+	}
+	messages = append(messages, openAIMessage{Role: "user", Content: buildMultimodalContent(prompt, curDataURLs)})
 
 	var (
 		temp    float64
@@ -694,16 +759,35 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 		return ChatMessage{}, fmt.Errorf("序列化聊天请求失败: %w", err)
 	}
 
+	var savedAttachments []ChatAttachment
+	if len(validatedImgs) > 0 {
+		savedAttachments, err = s.persistChatImages(validatedImgs)
+		if err != nil {
+			return ChatMessage{}, err
+		}
+	}
+
 	if _, err := s.appendMessage(ChatMessage{
-		SessionID:  sessionID,
-		Role:       "user",
-		Content:    prompt,
-		ModelLabel: st.ModelLabel,
+		SessionID:   sessionID,
+		Role:        "user",
+		Content:     prompt,
+		ModelLabel:  st.ModelLabel,
+		Attachments: savedAttachments,
 	}); err != nil {
+		if len(savedAttachments) > 0 {
+			var names []string
+			for _, a := range savedAttachments {
+				names = append(names, a.FileName)
+			}
+			s.removeChatImageFiles(names)
+		}
 		return ChatMessage{}, err
 	}
 
 	endpoint := fmt.Sprintf("http://%s:%d/v1/chat/completions", dialableHost(st.Host), st.Port)
+	if proxyOverride != "" {
+		endpoint = strings.TrimRight(proxyOverride, "/") + "/v1/chat/completions"
+	}
 	httpReq, err := http.NewRequestWithContext(chatCtx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return ChatMessage{}, fmt.Errorf("构造聊天请求失败: %w", err)
@@ -875,11 +959,14 @@ func (s *Service) startBackend(ctx context.Context, cfg ServerConfig, modelPath,
 	}
 
 	var spec task.ProcessSpec
+	isVLM := cfg.GGUFPath == "" && DetectVLMModel(modelPath)
 	switch {
 	case cfg.GGUFPath != "":
 		spec, err = s.buildLlamaServerSpec(ctx, cfg, modelPath, internalPort)
 	case s.runtimeBackend() == "torch":
-		spec, err = s.buildTorchServerSpec(ctx, modelPath, adapterPath, internalPort)
+		spec, err = s.buildTorchServerSpec(ctx, modelPath, adapterPath, internalPort, isVLM)
+	case isVLM:
+		spec, err = s.buildVLMServerSpec(modelPath, adapterPath, internalPort)
 	default:
 		spec, err = s.buildMLXServerSpec(modelPath, adapterPath, internalPort)
 	}
@@ -943,10 +1030,17 @@ func (s *Service) buildLlamaServerSpec(ctx context.Context, cfg ServerConfig, gg
 	}, nil
 }
 
-func (s *Service) buildTorchServerSpec(ctx context.Context, modelPath, adapterPath string, internalPort int) (task.ProcessSpec, error) {
+func (s *Service) buildTorchServerSpec(ctx context.Context, modelPath, adapterPath string, internalPort int, isVLM bool) (task.ProcessSpec, error) {
 	st, err := s.detectEnv(ctx)
 	if err != nil {
 		return task.ProcessSpec{}, fmt.Errorf("探测 PyTorch 运行环境失败: %w", err)
+	}
+	if isVLM && !st.TorchPillowReady {
+		return task.ProcessSpec{}, errorsx.New(
+			errorsx.CodeMissingDependency,
+			"当前 Windows PyTorch 环境缺少识图依赖 pillow，请点击「补装识图依赖 pillow」后再启动识图模型。",
+			"torch_pillow_ready=false",
+		)
 	}
 	pyPath, err := s.requireTorchPython()
 	if err != nil {
@@ -1012,6 +1106,54 @@ func (s *Service) buildMLXServerSpec(modelPath, adapterPath string, internalPort
 		Args: args,
 		Env:  envVars,
 	}, nil
+}
+
+func (s *Service) buildVLMServerSpec(modelPath, adapterPath string, internalPort int) (task.ProcessSpec, error) {
+	if s.envSvc == nil {
+		return task.ProcessSpec{}, errors.New("运行环境服务未初始化")
+	}
+	pyPath := s.envSvc.VLMPythonPath()
+	if !isRegularFile(pyPath) {
+		return task.ProcessSpec{}, errorsx.New(
+			errorsx.CodeMissingDependency,
+			"尚未安装 macOS 识图模型环境（mlx-vlm）：请先在「API 与聊天」提示栏或「环境设置」中一键安装识图环境。",
+			"vlm-venv python not found: "+pyPath,
+		)
+	}
+	scriptPath := filepath.Join(s.scriptsDir, "vlm_server_helper.py")
+	if !isRegularFile(scriptPath) {
+		return task.ProcessSpec{}, errorsx.New(
+			errorsx.CodeMissingDependency,
+			"未找到内置脚本 vlm_server_helper.py，请重启应用以同步脚本。",
+			scriptPath,
+		)
+	}
+	envVars, err := s.envSvc.HFEnv()
+	if err != nil {
+		return task.ProcessSpec{}, fmt.Errorf("读取 VLM 环境变量失败: %w", err)
+	}
+	args := []string{
+		scriptPath,
+		"--model", modelPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(internalPort),
+	}
+	if adapterPath != "" {
+		args = append(args, "--adapter-path", adapterPath)
+	}
+	return task.ProcessSpec{
+		Cmd:  pyPath,
+		Args: args,
+		Env:  envVars,
+	}, nil
+}
+
+func isRegularFile(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func (s *Service) runtimeBackend() string {

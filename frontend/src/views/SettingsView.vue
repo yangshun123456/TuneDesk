@@ -195,6 +195,30 @@ async function handleDownloadKBModel(): Promise<void> {
   }
 }
 
+async function handleInstallASR(): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installASR(form.value.pypi_mirror.trim())
+  if (ok) workbench.notify('语音识别环境 (asr-venv) 安装/修复完成', 'ok')
+}
+
+async function handleInstallTTS(): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installTTS(form.value.pypi_mirror.trim())
+  if (ok) workbench.notify('语音合成环境 (tts-venv) 安装/修复完成', 'ok')
+}
+
+async function handleInstallVLM(): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installVLM(form.value.pypi_mirror.trim())
+  if (ok) workbench.notify('识图模型环境 (vlm-venv) 安装/修复完成', 'ok')
+}
+
+async function handleInstallTorchPillow(): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installTorchPillow(form.value.pypi_mirror.trim())
+  if (ok) workbench.notify('已为 torch-venv 补装 pillow 识图依赖', 'ok')
+}
+
 async function handleSaveToken(): Promise<void> {
   if (!newToken.value.trim()) {
     workbench.notify('请先输入 Hugging Face Token', 'warn')
@@ -685,10 +709,130 @@ async function handleExportDiagnostics(): Promise<void> {
               </button>
             </div>
           </div>
+
+          <div class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>语音识别环境（asr-venv）</strong>
+                <div class="field-hint">
+                  独立安装 faster-whisper，用于本地音频转文字与字幕导出
+                </div>
+              </div>
+              <span class="badge" :class="envStore.asrReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.asrReady ? '已就绪' : '未安装' }}
+              </span>
+            </div>
+            <div class="path-text">
+              已安装组件：{{ envStore.status?.asr_packages || 'faster-whisper（未安装）' }}
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.asrReady ? 'btn-secondary' : 'btn-primary'"
+                :disabled="envStore.installingASR"
+                @click="handleInstallASR"
+              >
+                <Loader2 v-if="envStore.installingASR" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.asrReady ? '修复/重检 asr-venv' : '安装 asr-venv' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>语音合成环境（tts-venv）</strong>
+                <div class="field-hint">
+                  独立安装 Kokoro + misaki[zh]（需系统 espeak-ng，不含日语）
+                </div>
+              </div>
+              <span class="badge" :class="envStore.ttsReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.ttsReady ? '已就绪' : '未安装' }}
+              </span>
+            </div>
+            <div class="path-text">
+              组件：{{ envStore.status?.tts_packages || 'kokoro / soundfile（未安装）' }} · espeak-ng：{{ envStore.espeakFound ? '已就绪' : '未检测到' }}
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.ttsReady ? 'btn-secondary' : 'btn-primary'"
+                :disabled="envStore.installingTTS"
+                @click="handleInstallTTS"
+              >
+                <Loader2 v-if="envStore.installingTTS" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.ttsReady ? '修复/重检 tts-venv' : '安装 tts-venv' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="!envStore.isTorch" class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>识图模型环境（vlm-venv）</strong>
+                <div class="field-hint">
+                  macOS Apple Silicon 独立安装 mlx-vlm，不污染 mlx-venv
+                </div>
+              </div>
+              <span class="badge" :class="envStore.vlmReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.vlmReady ? '已就绪' : '未安装' }}
+              </span>
+            </div>
+            <div class="path-text">
+              mlx-vlm 版本：{{ envStore.status?.vlm_version || '未安装' }}
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.vlmReady ? 'btn-secondary' : 'btn-primary'"
+                :disabled="envStore.installingVLM"
+                @click="handleInstallVLM"
+              >
+                <Loader2 v-if="envStore.installingVLM" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.vlmReady ? '修复/重检 vlm-venv' : '安装 vlm-venv' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>识图依赖补装（pillow）</strong>
+                <div class="field-hint">
+                  复用 torch-venv 并带 torch_constraints.txt，保护 GPU 版 torch
+                </div>
+              </div>
+              <span class="badge" :class="envStore.torchPillowReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.torchPillowReady ? '已就绪' : '未安装' }}
+              </span>
+            </div>
+            <div class="path-text">
+              Windows 识图模型需 pillow 进行图像解码
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.torchPillowReady ? 'btn-secondary' : 'btn-primary'"
+                :disabled="!envStore.runtimeReady || envStore.installingTorchPillow"
+                @click="handleInstallTorchPillow"
+              >
+                <Loader2 v-if="envStore.installingTorchPillow" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.torchPillowReady ? '重新校验 pillow' : '补装 pillow' }}</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         <LogPanel
-          v-if="envStore.installingRuntime || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || installLogs.length > 0"
+          v-if="envStore.installingRuntime || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || envStore.installingASR || envStore.installingTTS || envStore.installingVLM || envStore.installingTorchPillow || installLogs.length > 0"
           :logs="installLogs"
           title="环境安装与升级日志"
           max-height="210px"

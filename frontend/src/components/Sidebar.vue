@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, type Component } from 'vue'
 import {
+  AudioLines,
   BookOpen,
   Boxes,
   Database,
@@ -47,6 +48,7 @@ const navItems = computed<NavItem[]>(() => [
   },
   { route: 'datasets', label: '训练数据', icon: Database },
   { route: 'kb', label: '知识库', icon: BookOpen },
+  { route: 'voice', label: '语音工具', icon: AudioLines },
   { route: 'train', label: '微调训练', icon: Flame },
   { route: 'adapters', label: 'LoRA 管理', icon: Layers },
   { route: 'export', label: '导出 GGUF', icon: FileDown },
@@ -77,9 +79,9 @@ const meterLabel = computed(() => {
 <template>
   <aside class="sidebar drag-region">
     <div class="brand">
-      <img :src="appIcon" alt="MLX 工作台" class="brand-mark-img" />
+      <img :src="appIcon" alt="TuneDesk" class="brand-mark-img" />
       <div class="brand-text">
-        <span class="brand-name">MLX 工作台</span>
+        <span class="brand-name">TuneDesk</span>
         <span class="brand-sub">{{ brandSub }}</span>
       </div>
     </div>

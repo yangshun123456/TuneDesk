@@ -322,3 +322,61 @@ func TestTranslateForOSDarwinPreservesMessages(t *testing.T) {
 		t.Fatalf("unexpected darwin OOM error: %+v", oomErr)
 	}
 }
+
+func TestTranslateNetworkTimeoutContextualHints(t *testing.T) {
+	cases := []struct {
+		name        string
+		goos        string
+		raw         string
+		wantHints   []string
+		forbidHints []string
+	}{
+		{
+			name:        "uv python download from github",
+			goos:        "windows",
+			raw:         "error: Failed to download https://github.com/astral-sh/python-build-standalone/releases/download/20250101/cpython-3.12.tar.gz: timed out",
+			wantHints:   []string{"Python 下载镜像", "GitHub"},
+			forbidHints: []string{"切换至国内镜像源（hf-mirror.com 与清华 PyPI 镜像）"},
+		},
+		{
+			name:        "official pypi timeout on windows",
+			goos:        "windows",
+			raw:         "error: Failed to fetch: https://files.pythonhosted.org/packages/torch_directml-0.2.5.whl (ReadTimeout)",
+			wantHints:   []string{"官方源", "PyTorch Wheel 索引源", "镜像"},
+			forbidHints: []string{"hf-mirror.com 与清华 PyPI 镜像"},
+		},
+		{
+			name:        "domestic tsinghua mirror still timed out",
+			goos:        "windows",
+			raw:         "执行: uv.exe pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple torch-directml\nerror: Failed to download from pypi.tuna.tsinghua.edu.cn: Connection reset",
+			wantHints:   []string{"国内镜像", "代理", "原始技术详情"},
+			forbidHints: []string{"切换至国内镜像源"},
+		},
+		{
+			name:        "generic timeout keeps neutral mirror guidance",
+			goos:        "windows",
+			raw:         "Connection timed out after 30s",
+			wantHints:   []string{"原始技术详情", "国内镜像", "代理"},
+			forbidHints: []string{"或在「环境设置」中切换至国内镜像源（hf-mirror.com 与清华 PyPI 镜像）后重试"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := TranslateForOS(tc.goos, tc.raw)
+			if got.Code != CodeNetworkTimeout {
+				t.Fatalf("Code = %q, want %q", got.Code, CodeNetworkTimeout)
+			}
+			for _, hint := range tc.wantHints {
+				if !strings.Contains(got.UserMessage, hint) {
+					t.Fatalf("UserMessage %q missing hint %q", got.UserMessage, hint)
+				}
+			}
+			for _, forbid := range tc.forbidHints {
+				if strings.Contains(got.UserMessage, forbid) {
+					t.Fatalf("UserMessage %q must not contain %q", got.UserMessage, forbid)
+				}
+			}
+		})
+	}
+}

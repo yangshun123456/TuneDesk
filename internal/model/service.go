@@ -43,6 +43,29 @@ type HFModelItem struct {
 	LastModified string   `json:"last_modified"`
 	Gated        bool     `json:"gated"`
 	Private      bool     `json:"private"`
+	ParamsTotal  int64    `json:"params_total"`
+	QuantBits    int      `json:"quant_bits"`
+	EstSizeBytes int64    `json:"est_size_bytes"`
+}
+
+// HFSearchOptions 描述按关键词、类别（pipeline_tag）、参数量与估算下载体积范围分页搜索 HF 模型的参数。
+type HFSearchOptions struct {
+	Query     string `json:"query"`
+	Category  string `json:"category"` // "" 保持旧默认；"all" 不限类别；其他为 HF pipeline_tag
+	MinParams int64  `json:"min_params"`
+	MaxParams int64  `json:"max_params"`
+	MinBytes  int64  `json:"min_bytes"`
+	MaxBytes  int64  `json:"max_bytes"`
+	Page      int    `json:"page"`
+	PageSize  int    `json:"page_size"`
+}
+
+// HFSearchPage 描述 Hugging Face Hub 模型搜索的分页返回结果。
+type HFSearchPage struct {
+	Items    []HFModelItem `json:"items"`
+	Page     int           `json:"page"`
+	PageSize int           `json:"page_size"`
+	HasMore  bool          `json:"has_more"`
 }
 
 // ConvertRequest 描述调用 mlx_lm.convert 将 HF 模型转换为 MLX 格式的请求参数。
@@ -57,6 +80,7 @@ type ConvertRequest struct {
 type hfHelperEvent struct {
 	Event      string        `json:"event"`
 	Items      []HFModelItem `json:"items"`
+	HasMore    bool          `json:"has_more"`
 	TotalBytes int64         `json:"total_bytes"`
 	Downloaded int64         `json:"downloaded"`
 	Total      int64         `json:"total"`
@@ -76,6 +100,10 @@ type Service struct {
 
 	dlMu      sync.Mutex
 	dlCancels map[string]context.CancelFunc
+
+	scanMu        sync.Mutex
+	lastSkipped   []ScanSkippedItem
+	onScanSkipped func([]ScanSkippedItem)
 
 	// 测试注入钩子，默认使用真实系统实现。
 	backendFn       func() string
@@ -99,45 +127,138 @@ func NewService(paths config.Paths, settings *config.Store, tokens config.TokenS
 	}
 }
 
+// SetOnScanSkipped 注册每次扫描结束后透出跳过目录列表的回调（在锁外调用）。
+func (s *Service) SetOnScanSkipped(fn func([]ScanSkippedItem)) {
+	s.scanMu.Lock()
+	s.onScanSkipped = fn
+	s.scanMu.Unlock()
+}
+
+// LastScanSkipped 返回最近一次扫描被跳过的缓存目录副本。
+func (s *Service) LastScanSkipped() []ScanSkippedItem {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	return cloneScanSkipped(s.lastSkipped)
+}
+
+func cloneScanSkipped(src []ScanSkippedItem) []ScanSkippedItem {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]ScanSkippedItem, len(src))
+	copy(out, src)
+	return out
+}
+
 // Presets 返回当前平台后端对应的内置推荐模型列表。
 func (s *Service) Presets() []PresetModel {
 	return PresetsForBackend(s.backend())
 }
 
-// SearchHF 调用 python/hf_helper.py 搜索 Hugging Face Hub 模型。
+// SearchHF 调用 python/hf_helper.py 搜索 Hugging Face Hub 模型（兼容旧调用方）。
 func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFModelItem, error) {
-	if err := ctx.Err(); err != nil {
+	page, err := s.SearchHFPage(ctx, query, 1, limit)
+	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = defaultSearchLimit
+	return page.Items, nil
+}
+
+// SearchHFPage 调用 python/hf_helper.py 分页搜索 Hugging Face Hub 模型。
+// 当 query 为空时，macOS (mlx) 默认浏览 mlx-community 热门文本模型，Windows (torch) 默认浏览全部热门文本模型；
+// 当 query 非空时不限制 author/filter，支持全局搜索。
+func (s *Service) SearchHFPage(ctx context.Context, query string, page, pageSize int) (HFSearchPage, error) {
+	return s.SearchHFPageFiltered(ctx, HFSearchOptions{
+		Query:    query,
+		Page:     page,
+		PageSize: pageSize,
+	})
+}
+
+// SearchHFPageFiltered 支持按类别（HF pipeline_tag / "all"）与参数量上下限筛选并分页返回模型列表。
+func (s *Service) SearchHFPageFiltered(ctx context.Context, opts HFSearchOptions) (HFSearchPage, error) {
+	if err := ctx.Err(); err != nil {
+		return HFSearchPage{}, err
 	}
-	if limit > maxSearchLimit {
-		limit = maxSearchLimit
+	page := opts.Page
+	pageSize := opts.PageSize
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = defaultSearchLimit
+	}
+	if pageSize > maxSearchLimit {
+		pageSize = maxSearchLimit
+	}
+	offset := (page - 1) * pageSize
+	if offset > 500 {
+		return HFSearchPage{Items: []HFModelItem{}, Page: page, PageSize: pageSize, HasMore: false}, nil
 	}
 
 	pythonPath, err := s.requireRuntimePython()
 	if err != nil {
-		return nil, err
+		return HFSearchPage{}, err
 	}
 	helperScript, err := s.ensureHFHelperScript()
 	if err != nil {
-		return nil, err
+		return HFSearchPage{}, err
 	}
 	hfEnv, err := s.buildHFEnv()
 	if err != nil {
-		return nil, err
+		return HFSearchPage{}, err
+	}
+
+	trimmedQuery := strings.TrimSpace(opts.Query)
+	category := strings.TrimSpace(opts.Category)
+	args := []string{
+		helperScript, "search",
+		"--query", trimmedQuery,
+		"--offset", strconv.Itoa(offset),
+		"--limit", strconv.Itoa(pageSize),
+	}
+	switch category {
+	case "":
+		// 兼容旧调用方：空关键词默认浏览热门语言模型，非空全局搜索。
+		if trimmedQuery == "" {
+			if s.backend() != "torch" {
+				args = append(args, "--author", "mlx-community", "--filter", "text-generation")
+			} else {
+				args = append(args, "--filter", "text-generation")
+			}
+		}
+	case "all":
+		// 全部类别：不限 author 与 filter。
+	default:
+		// 仅 macOS + 空关键词 + text-generation 默认浏览 mlx-community；其他类别放开作者限制以免空列表。
+		if s.backend() != "torch" && trimmedQuery == "" && category == "text-generation" {
+			args = append(args, "--author", "mlx-community")
+		}
+		args = append(args, "--filter", category)
+	}
+	if opts.MinParams > 0 {
+		args = append(args, "--min-params", strconv.FormatInt(opts.MinParams, 10))
+	}
+	if opts.MaxParams > 0 {
+		args = append(args, "--max-params", strconv.FormatInt(opts.MaxParams, 10))
+	}
+	if opts.MinBytes > 0 {
+		args = append(args, "--min-bytes", strconv.FormatInt(opts.MinBytes, 10))
+	}
+	if opts.MaxBytes > 0 {
+		args = append(args, "--max-bytes", strconv.FormatInt(opts.MaxBytes, 10))
 	}
 
 	spec := task.ProcessSpec{
 		Cmd:  pythonPath,
-		Args: []string{helperScript, "search", "--query", strings.TrimSpace(query), "--limit", strconv.Itoa(limit)},
+		Args: args,
 		Env:  hfEnv,
 	}
 
 	var (
 		mu       sync.Mutex
 		items    []HFModelItem
+		hasMore  bool
 		gotDone  bool
 		jsonErr  string
 		captured []string
@@ -155,6 +276,7 @@ func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFMo
 				switch ev.Event {
 				case "done":
 					items = ev.Items
+					hasMore = ev.HasMore
 					gotDone = true
 				case "error":
 					jsonErr = ev.Message
@@ -169,10 +291,10 @@ func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFMo
 	})
 
 	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-		return nil, runErr
+		return HFSearchPage{}, runErr
 	}
 	if jsonErr != "" {
-		return nil, s.translateErr(jsonErr)
+		return HFSearchPage{}, s.translateErr(jsonErr)
 	}
 	if runErr != nil {
 		raw := strings.Join(captured, "\n")
@@ -181,15 +303,20 @@ func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFMo
 		} else {
 			raw = runErr.Error()
 		}
-		return nil, s.translateErr(raw)
+		return HFSearchPage{}, s.translateErr(raw)
 	}
 	if !gotDone {
-		return nil, s.translateErr("hf_helper search 未返回结果：" + strings.Join(captured, "\n"))
+		return HFSearchPage{}, s.translateErr("hf_helper search 未返回结果：" + strings.Join(captured, "\n"))
 	}
 	if items == nil {
 		items = []HFModelItem{}
 	}
-	return items, nil
+	return HFSearchPage{
+		Items:    items,
+		Page:     page,
+		PageSize: pageSize,
+		HasMore:  hasMore,
+	}, nil
 }
 
 // StartDownload 启动可并发的模型下载轻任务（不占重任务互斥锁）。
@@ -281,9 +408,10 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 		}
 
 		var (
-			mu       sync.Mutex
-			jsonErr  string
-			captured []string
+			mu             sync.Mutex
+			jsonErr        string
+			downloadedPath string
+			captured       []string
 		)
 		runErr := runFn(dlCtx, spec, func(stream, line string) {
 			trimmed := strings.TrimSpace(line)
@@ -301,16 +429,20 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 							if pct < 0 {
 								pct = 0
 							}
-							if pct > 1 {
-								pct = 1
+							if pct > 0.99 {
+								pct = 0.99
 							}
 						}
 						msg := formatDownloadProgress(ev.Downloaded, ev.Total, ev.Speed)
 						s.updateProgress(taskID, pct, msg)
 					case "done":
 						if ev.Path != "" {
+							mu.Lock()
+							downloadedPath = ev.Path
+							mu.Unlock()
 							s.logLine(taskID, "stdout", "模型文件已下载至: "+ev.Path)
 						}
+						s.updateProgress(taskID, 0.99, "下载传输完成，正在校验/落盘并扫描模型库…")
 					case "error":
 						mu.Lock()
 						jsonErr = ev.Message
@@ -349,11 +481,36 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 			return
 		}
 
-		if _, scanErr := s.ScanAndList(context.Background()); scanErr != nil {
+		models, skipped, scanErr := s.scanAndListWithDetails(context.Background())
+		if scanErr != nil {
 			s.logLine(taskID, "stderr", fmt.Sprintf("下载完成，但自动扫描模型库失败: %v", scanErr))
+			s.updateProgress(taskID, 1.0, "下载完成，但自动扫描模型库失败，请查看日志")
+			return
 		}
-		s.updateProgress(taskID, 1.0, "下载完成并已加入模型库")
-		s.logLine(taskID, "stdout", fmt.Sprintf("模型「%s」下载完成并已登记到模型库。", trimmedRepo))
+
+		mu.Lock()
+		dlPath := downloadedPath
+		mu.Unlock()
+		if isDownloadedModelRegistered(models, trimmedRepo, dlPath) {
+			s.updateProgress(taskID, 1.0, "下载完成并已加入模型库")
+			s.logLine(taskID, "stdout", fmt.Sprintf("模型「%s」下载完成并已登记到模型库。", trimmedRepo))
+			return
+		}
+
+		skipReason := findSkipReasonForRepo(skipped, trimmedRepo)
+		if len(skipped) > 0 {
+			for _, sk := range skipped {
+				s.logLine(taskID, "stderr", fmt.Sprintf("扫描跳过「%s」（%s）：%s", sk.RepoID, sk.Path, sk.Reason))
+			}
+		}
+		if skipReason == "" {
+			skipReason = "未在缓存目录扫描到有效模型（可能缺少 config.json 或 *.safetensors）"
+			if dlPath != "" {
+				s.logLine(taskID, "stderr", fmt.Sprintf("模型「%s」下载路径为 %s，但未被扫描器识别。", trimmedRepo, dlPath))
+			}
+		}
+		s.logLine(taskID, "stderr", fmt.Sprintf("模型「%s」下载已完成，但未加入本地模型库：%s", trimmedRepo, skipReason))
+		s.updateProgress(taskID, 1.0, fmt.Sprintf("下载已完成，但未加入本地模型库：%s", skipReason))
 	}()
 
 	return taskID, nil
@@ -377,20 +534,26 @@ func (s *Service) CancelDownload(taskID string) error {
 // ScanAndList 扫描 settings.HFCacheDirs 多根目录并合并 SQLite 中手动导入/转换/融合模型记录。
 // 重复扫描按规范路径去重，不会产生重复记录。
 func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
+	models, _, err := s.scanAndListWithDetails(ctx)
+	return models, err
+}
+
+func (s *Service) scanAndListWithDetails(ctx context.Context) ([]ModelRecord, []ScanSkippedItem, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	dirs := s.hfCacheDirs()
-	scanned := ScanHFCacheDirs(dirs)
+	scanRes := ScanHFCacheDirsWithDetails(dirs)
+	scanned := scanRes.Models
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	existing, err := s.listDBModels(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byCanon := make(map[string]ModelRecord, len(existing))
 	for _, rec := range existing {
@@ -416,7 +579,7 @@ func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
 				`UPDATE models SET repo_id = ?, model_type = ?, quant_bits = ?, size_bytes = ?, source = ? WHERE id = ?`,
 				repoID, rec.ModelType, rec.QuantBits, rec.SizeBytes, source, prev.ID,
 			); err != nil {
-				return nil, fmt.Errorf("更新模型记录失败: %w", err)
+				return nil, nil, fmt.Errorf("更新模型记录失败: %w", err)
 			}
 			continue
 		}
@@ -433,14 +596,14 @@ func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
 			   size_bytes = excluded.size_bytes`,
 			id, rec.RepoID, rec.LocalPath, rec.ModelType, rec.QuantBits, rec.SizeBytes, SourceHFCache, now,
 		); err != nil {
-			return nil, fmt.Errorf("登记扫描模型失败: %w", err)
+			return nil, nil, fmt.Errorf("登记扫描模型失败: %w", err)
 		}
 		byCanon[canon] = ModelRecord{ID: id, LocalPath: rec.LocalPath, Source: SourceHFCache}
 	}
 
 	allRows, err := s.listDBModels(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// 不从 SQLite 删除缺失的 hf_cache 行，避免外接盘暂时拔出触发 ON DELETE SET NULL 清空 adapters.base_model_id；
 	// 仅在返回列表中过滤本次扫描未命中的 hf_cache 记录，保留 manual/converted/fused 记录。
@@ -453,7 +616,46 @@ func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
 		}
 		result = append(result, row)
 	}
-	return result, nil
+
+	skippedCopy := cloneScanSkipped(scanRes.Skipped)
+	s.scanMu.Lock()
+	s.lastSkipped = cloneScanSkipped(skippedCopy)
+	cb := s.onScanSkipped
+	s.scanMu.Unlock()
+	if cb != nil {
+		cb(cloneScanSkipped(skippedCopy))
+	}
+	return result, skippedCopy, nil
+}
+
+func isDownloadedModelRegistered(models []ModelRecord, repoID, downloadedPath string) bool {
+	canonDL := ""
+	if strings.TrimSpace(downloadedPath) != "" {
+		canonDL = canonicalPath(downloadedPath)
+	}
+	for _, m := range models {
+		if canonDL != "" && canonicalPath(m.LocalPath) == canonDL {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(m.RepoID), strings.TrimSpace(repoID)) {
+			return true
+		}
+	}
+	return false
+}
+
+func findSkipReasonForRepo(skipped []ScanSkippedItem, repoID string) string {
+	trimmed := strings.TrimSpace(repoID)
+	expectedFolder := "models--" + strings.ReplaceAll(trimmed, "/", "--")
+	for _, sk := range skipped {
+		if strings.EqualFold(strings.TrimSpace(sk.RepoID), trimmed) {
+			return sk.Reason
+		}
+		if strings.EqualFold(filepath.Base(sk.Path), expectedFolder) {
+			return sk.Reason
+		}
+	}
+	return ""
 }
 
 // ImportLocal 校验本地模型目录（config.json + tokenizer + *.safetensors）并写入 SQLite 模型库。
@@ -890,7 +1092,7 @@ func (s *Service) buildHFEnv() ([]string, error) {
 		}
 	}
 	envList := append([]string(nil), os.Environ()...)
-	envList = append(envList, "HF_ENDPOINT="+endpoint, "HF_HUB_DISABLE_TELEMETRY=1")
+	envList = append(envList, "HF_ENDPOINT="+endpoint, "HF_HUB_DISABLE_TELEMETRY=1", "HF_HUB_DISABLE_XET=1")
 	if token, err := s.tokens.GetHFToken(); err == nil && strings.TrimSpace(token) != "" {
 		envList = append(envList, "HF_TOKEN="+strings.TrimSpace(token))
 	}
@@ -1018,9 +1220,12 @@ func formatDownloadProgress(downloaded, total int64, speed float64) string {
 	dlStr := formatBytes(downloaded)
 	speedStr := formatBytes(int64(speed)) + "/s"
 	if total > 0 {
+		if downloaded >= total {
+			return fmt.Sprintf("正在校验/落盘（%s / %s，等待收尾…）", dlStr, formatBytes(total))
+		}
 		pct := float64(downloaded) * 100 / float64(total)
-		if pct > 100 {
-			pct = 100
+		if pct > 99.0 {
+			pct = 99.0
 		}
 		return fmt.Sprintf("下载中 %.1f%%（%s / %s，%s）", pct, dlStr, formatBytes(total), speedStr)
 	}

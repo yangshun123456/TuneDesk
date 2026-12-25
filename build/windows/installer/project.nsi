@@ -1,7 +1,7 @@
 Unicode true
 
 ####
-## MLX 工作台（mlx-workbench）Windows amd64 NSIS 安装脚本
+## TuneDesk（mlx-workbench）Windows amd64 NSIS 安装脚本
 ## 说明：由 scripts/package-windows.sh 准备 resources\ 暂存目录后，
 ##       通过 `CGO_ENABLED=0 wails build -platform windows/amd64 -webview2 download -nsis -clean` 调用。
 ##       wails_tools.nsh 会在执行 wails build -nsis 时自动生成，请勿手动编辑或提交。

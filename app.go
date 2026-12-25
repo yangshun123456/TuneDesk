@@ -23,6 +23,7 @@ import (
 	"mlx-workbench/internal/errorsx"
 	"mlx-workbench/internal/export"
 	"mlx-workbench/internal/kb"
+	"mlx-workbench/internal/media"
 	"mlx-workbench/internal/model"
 	"mlx-workbench/internal/server"
 	"mlx-workbench/internal/sysmon"
@@ -39,11 +40,13 @@ const (
 	eventTaskEvent        = "task:event"
 	eventTaskLog          = "task:log"
 	eventDownloadProgress = "download:progress"
+	eventModelScanSkipped = "models:scan_skipped"
 	eventTrainMetric      = "train:metric"
 	eventServerStatus     = "server:status"
 	eventChatDelta        = "chat:delta"
 	eventChatDone         = "chat:done"
 	eventChatError        = "chat:error"
+	eventMediaASREvent    = "media:asr_event"
 
 	sysmonInterval      = 2 * time.Second
 	shutdownStopTimeout = 12 * time.Second
@@ -225,6 +228,7 @@ type App struct {
 	adapters *adapter.Service
 	exports  *export.Service
 	kb       *kb.Service
+	media    *media.Service
 	server   *server.Service
 
 	wg sync.WaitGroup
@@ -279,8 +283,10 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	adapterSvc := adapter.NewService(paths, settingsStore, database, taskMgr, envSvc, modelSvc)
 	exportSvc := export.NewService(paths, settingsStore, database, taskMgr, envSvc)
 	kbSvc := kb.NewService(paths, settingsStore, database, envSvc)
+	mediaSvc := media.NewService(paths, envSvc, taskMgr)
 	serverSvc := server.NewService(settingsStore, database, taskMgr, envSvc)
 	serverSvc.SetScriptsDir(paths.ScriptsDir)
+	serverSvc.SetChatImagesDir(paths.ChatImagesDir)
 
 	if serverSvc != nil && kbSvc != nil {
 		serverSvc.SetKBRetriever(func(ctx context.Context, kbID, query string, topK int) ([]server.Citation, error) {
@@ -318,6 +324,12 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	serverSvc.SetOnStatus(func(st server.Status) {
 		a.emit(eventServerStatus, st)
 	})
+	modelSvc.SetOnScanSkipped(func(items []model.ScanSkippedItem) {
+		if items == nil {
+			items = []model.ScanSkippedItem{}
+		}
+		a.emit(eventModelScanSkipped, items)
+	})
 
 	a.paths = paths
 	a.settings = settingsStore
@@ -331,6 +343,7 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	a.adapters = adapterSvc
 	a.exports = exportSvc
 	a.kb = kbSvc
+	a.media = mediaSvc
 	a.server = serverSvc
 	a.baseCtx = baseCtx
 	a.baseCancel = baseCancel
@@ -394,7 +407,7 @@ func (a *App) recordStartupError(ctx context.Context, msg string) {
 	runtime.LogErrorf(ctx, "%s", msg)
 	_, _ = runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
 		Type:    runtime.ErrorDialog,
-		Title:   "MLX 工作台初始化失败",
+		Title:   "TuneDesk 初始化失败",
 		Message: msg,
 	})
 }
@@ -431,6 +444,7 @@ func (a *App) shutdown(_ context.Context) {
 		sysStopCh  chan struct{}
 		sysDoneCh  chan struct{}
 		baseCancel context.CancelFunc
+		mediaSvc   *media.Service
 		serverSvc  *server.Service
 		taskMgr    *task.Manager
 	)
@@ -444,6 +458,7 @@ func (a *App) shutdown(_ context.Context) {
 	}
 	baseCancel = a.baseCancel
 	a.baseCancel = nil
+	mediaSvc = a.media
 	serverSvc = a.server
 	taskMgr = a.tasks
 	a.mu.Unlock()
@@ -455,6 +470,9 @@ func (a *App) shutdown(_ context.Context) {
 		}
 	}
 
+	if mediaSvc != nil {
+		mediaSvc.StopAll()
+	}
 	if serverSvc != nil {
 		_ = serverSvc.Stop()
 	}
@@ -689,6 +707,160 @@ func (a *App) EnvDownloadKBModel() error {
 	}
 	defer done()
 	return rpcError(a.env.DownloadKBModel(a.opContext(), nil))
+}
+
+// EnvInstallASR 创建独立语音识别虚拟环境（faster-whisper）。
+func (a *App) EnvInstallASR(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureASRVenv(a.opContext(), pypiMirror, nil))
+}
+
+// EnvInstallTTS 创建独立语音合成虚拟环境（Kokoro 中英文）。
+func (a *App) EnvInstallTTS(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureTTSVenv(a.opContext(), pypiMirror, nil))
+}
+
+// EnvInstallVLM 在 macOS 创建独立识图虚拟环境（mlx-vlm）。
+func (a *App) EnvInstallVLM(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureVLMVenv(a.opContext(), pypiMirror, nil))
+}
+
+// EnvInstallTorchPillow 在 Windows torch-venv 中按需补装 pillow（带 torch_constraints.txt）。
+func (a *App) EnvInstallTorchPillow(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureTorchPillow(a.opContext(), pypiMirror, nil))
+}
+
+// ChatReadImageDataURL 安全读取聊天图片目录内指定文件并返回 base64 data URL（用于前端懒加载缩略图）。
+func (a *App) ChatReadImageDataURL(fileName string) (string, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	dataURL, err := a.server.ReadChatImageDataURL(fileName)
+	return dataURL, rpcError(err)
+}
+
+// ---------- 语音工具（ASR / TTS） ----------
+
+// ASRTranscribe 启动本地语音转文字并通过 media:asr_event 推送实时分段。
+func (a *App) ASRTranscribe(req media.ASRRequest) (media.ASRResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return media.ASRResult{}, err
+	}
+	defer done()
+	res, err := a.media.Transcribe(a.opContext(), req, func(ev media.ASREvent) {
+		a.emit(eventMediaASREvent, ev)
+	})
+	return res, rpcError(err)
+}
+
+// ASRStop 停止当前正在执行的语音转文字任务。
+func (a *App) ASRStop() {
+	if a.media != nil {
+		a.media.StopASR()
+	}
+}
+
+// TTSSynthesize 执行本地文字转语音并返回 WAV 路径与试听 Data URL。
+func (a *App) TTSSynthesize(req media.TTSRequest) (media.TTSResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return media.TTSResult{}, err
+	}
+	defer done()
+	res, err := a.media.Synthesize(a.opContext(), req)
+	return res, rpcError(err)
+}
+
+// TTSStop 停止当前正在执行的语音合成任务。
+func (a *App) TTSStop() {
+	if a.media != nil {
+		a.media.StopTTS()
+	}
+}
+
+// TTSSaveAudio 将合成产物目录内的 WAV 文件安全复制到用户指定路径。
+func (a *App) TTSSaveAudio(srcPath string, destPath string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.media.SaveWAVCopy(srcPath, destPath))
+}
+
+// ASRSaveText 将转写结果安全导出为 .txt 或 .srt 文件。
+func (a *App) ASRSaveText(destPath string, content string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(media.SaveTranscriptFile(destPath, content))
+}
+
+// TTSListVoices 返回支持的全部 Kokoro 中英文音色列表。
+func (a *App) TTSListVoices() []media.TTSVoice {
+	return media.ListVoices()
+}
+
+// DialogPickAudioFile 打开原生文件选择框并筛选常见音频文件。
+func (a *App) DialogPickAudioFile() (string, error) {
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return "", err
+	}
+	return runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
+		Title: "选择要转写的音频文件",
+		Filters: []runtime.FileFilter{
+			{
+				DisplayName: "音频文件 (*.wav;*.mp3;*.m4a;*.flac;*.ogg;*.webm)",
+				Pattern:     "*.wav;*.mp3;*.m4a;*.flac;*.ogg;*.webm",
+			},
+		},
+	})
+}
+
+// DialogPickImageFiles 打开原生多文件选择框并筛选常见图片文件。
+func (a *App) DialogPickImageFiles() ([]string, error) {
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return nil, err
+	}
+	paths, err := runtime.OpenMultipleFilesDialog(ctx, runtime.OpenDialogOptions{
+		Title: "选择要上传的图片（最多 4 张）",
+		Filters: []runtime.FileFilter{
+			{
+				DisplayName: "图片文件 (*.png;*.jpg;*.jpeg;*.webp)",
+				Pattern:     "*.png;*.jpg;*.jpeg;*.webp",
+			},
+		},
+	})
+	if paths == nil {
+		paths = []string{}
+	}
+	return paths, rpcError(err)
 }
 
 // EnvExportDiagnostics 将脱敏后的诊断信息导出为 ZIP 文件。
@@ -939,6 +1111,34 @@ func (a *App) ModelSearchHF(query string, limit int) ([]model.HFModelItem, error
 	return items, rpcError(err)
 }
 
+// ModelSearchHFPage 分页搜索 Hugging Face Hub 模型（空关键词默认浏览热门文本模型）。
+func (a *App) ModelSearchHFPage(query string, page, pageSize int) (model.HFSearchPage, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return model.HFSearchPage{}, err
+	}
+	defer done()
+	res, err := a.models.SearchHFPage(a.opContext(), query, page, pageSize)
+	if res.Items == nil {
+		res.Items = []model.HFModelItem{}
+	}
+	return res, rpcError(err)
+}
+
+// ModelSearchHFFiltered 支持按类别（HF pipeline_tag / "all"）、参数量与估算下载体积范围分页搜索 Hugging Face Hub 模型。
+func (a *App) ModelSearchHFFiltered(opts model.HFSearchOptions) (model.HFSearchPage, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return model.HFSearchPage{}, err
+	}
+	defer done()
+	res, err := a.models.SearchHFPageFiltered(a.opContext(), opts)
+	if res.Items == nil {
+		res.Items = []model.HFModelItem{}
+	}
+	return res, rpcError(err)
+}
+
 // ModelStartDownload 启动可并行的模型下载任务并返回任务 ID。
 func (a *App) ModelStartDownload(repoID string) (string, error) {
 	done, err := a.beginOp()
@@ -1076,6 +1276,17 @@ func (a *App) DatasetExportCleanCopy(srcPath, destPath string) (CleanCopyResult,
 	defer done()
 	kept, dropped, err := a.datasets.ExportCleanCopy(srcPath, destPath)
 	return CleanCopyResult{Kept: kept, Dropped: dropped}, rpcError(err)
+}
+
+// DatasetOptimizeJSONL 按小模型训练需求清洗优化 JSONL 并另存为新文件。
+func (a *App) DatasetOptimizeJSONL(srcPath, destPath string, opts dataset.OptimizeOptions) (dataset.OptimizeReport, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return dataset.OptimizeReport{}, err
+	}
+	defer done()
+	rep, err := a.datasets.OptimizeJSONL(srcPath, destPath, opts)
+	return rep, rpcError(err)
 }
 
 // DatasetAppendPendingMessage 将单组对话追加到指定 messages 数据集的回流暂存区。
@@ -1371,6 +1582,17 @@ func (a *App) AdapterDeleteCheckpoint(id, filename string) error {
 	}
 	defer done()
 	return rpcError(a.adapters.DeleteCheckpoint(id, filename))
+}
+
+// AdapterPruneCheckpointsKeepTop 按验证损失仅保留排名前 keepTop 的检查点，并返回清理统计。
+func (a *App) AdapterPruneCheckpointsKeepTop(id string, keepTop int, keepFinal bool) (adapter.PruneResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return adapter.PruneResult{}, err
+	}
+	defer done()
+	res, err := a.adapters.PruneCheckpointsKeepTop(id, keepTop, keepFinal)
+	return res, rpcError(err)
 }
 
 // AdapterDelete 删除 Adapter 记录并可选清理磁盘文件。

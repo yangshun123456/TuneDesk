@@ -1,4 +1,4 @@
-/* MLX 工作台 — macOS 原生雾白公共组件样式 */
+/* TuneDesk — macOS 原生雾白公共组件样式 */
 
 .drag-region {
   --wails-draggable: drag;
@@ -102,6 +102,15 @@ summary:focus-visible {
   padding: 12px 16px;
   background: var(--bg-topbar);
   border-bottom: 1px solid var(--border-default);
+}
+
+.panel-header > :first-child {
+  min-width: 0;
+}
+
+.panel-header > .page-toolbar-group {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
 }
 
 .panel-body {

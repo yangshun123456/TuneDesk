@@ -17,7 +17,7 @@ func main() {
 	app := NewApp()
 
 	err := wails.Run(&options.App{
-		Title:     "MLX 工作台",
+		Title:     "TuneDesk",
 		Width:     1200,
 		Height:    780,
 		MinWidth:  980,
@@ -41,8 +41,8 @@ func main() {
 			WebviewIsTransparent: false,
 			WindowIsTranslucent:  false,
 			About: &mac.AboutInfo{
-				Title:   "MLX 工作台",
-				Message: "Apple Silicon mlx-lm 桌面微调工作台 v" + appVersion,
+				Title:   "TuneDesk",
+				Message: "跨平台本地大模型微调桌面工作台 v" + appVersion,
 			},
 		},
 	})

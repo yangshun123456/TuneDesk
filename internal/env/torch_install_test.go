@@ -67,13 +67,14 @@ func TestBuildTorchVenvCmds_TwoStepMirrorSafety(t *testing.T) {
 		cudaVersion   string
 		wantTorchPkg  string
 		wantIndexURL  string
+		allowTsinghua bool
 		wantBNB       bool
 	}{
-		{"cuda", "12.4", "torch", TorchIndexCUDA124, true},
-		{"xpu", "", "torch", TorchIndexXPU, false},
-		{"rocm", "", "torch", TorchIndexROCmWinDefault, false},
-		{"directml", "", "torch-directml", "", false},
-		{"cpu", "", "torch", TorchIndexCPU, false},
+		{"cuda", "12.4", "torch", TorchIndexCUDA124, false, true},
+		{"xpu", "", "torch", TorchIndexXPU, false, false},
+		{"rocm", "", "torch", TorchIndexROCmWinDefault, false, false},
+		{"directml", "", "torch-directml", TsinghuaPyPIIndexURL, true, false},
+		{"cpu", "", "torch", TorchIndexCPU, false, false},
 	}
 
 	for _, tc := range providers {
@@ -94,9 +95,9 @@ func TestBuildTorchVenvCmds_TwoStepMirrorSafety(t *testing.T) {
 				t.Fatalf("expected UV_PYTHON_INSTALL_MIRROR in env: %v", cmds[0].Env)
 			}
 
-			// Step 1: 安装 torch / torch-directml，严禁使用清华 PyPI 镜像
+			// Step 1: 安装 torch / torch-directml（GPU/CPU 专用源严禁使用清华 PyPI 镜像；directml 在清华源模式下走清华 PyPI）
 			torchArgs := cmds[1].Args
-			if slices.Contains(torchArgs, TsinghuaPyPIIndexURL) {
+			if !tc.allowTsinghua && slices.Contains(torchArgs, TsinghuaPyPIIndexURL) {
 				t.Fatalf("torch step for %s must NEVER pass TsinghuaPyPIIndexURL: %v", tc.provider, torchArgs)
 			}
 			if !slices.Contains(torchArgs, wantPython) || !slices.Contains(torchArgs, tc.wantTorchPkg) {
@@ -142,6 +143,33 @@ func TestBuildTorchVenvCmds_TwoStepMirrorSafety(t *testing.T) {
 		}
 		if !hasFlagValue(cmds[2].Args, "-c", wantConstraints) {
 			t.Fatalf("HF step must still pass -c %q: %v", wantConstraints, cmds[2].Args)
+		}
+	})
+
+	t.Run("directml default mirror omits index-url", func(t *testing.T) {
+		cmds, err := BuildTorchVenvCmds("uv.exe", venvDir, "directml", "", "default", "", "", nil)
+		if err != nil {
+			t.Fatalf("BuildTorchVenvCmds failed: %v", err)
+		}
+		if slices.Contains(cmds[1].Args, "--index-url") {
+			t.Fatalf("directml step with mirror=default should not force --index-url: %v", cmds[1].Args)
+		}
+		if slices.Contains(cmds[2].Args, TsinghuaPyPIIndexURL) {
+			t.Fatalf("HF step should not pass tsinghua when mirror=default: %v", cmds[2].Args)
+		}
+	})
+
+	t.Run("directml explicit override wins over tsinghua mirror", func(t *testing.T) {
+		override := "https://custom-mirror.example/simple"
+		cmds, err := BuildTorchVenvCmds("uv.exe", venvDir, "directml", "", "tsinghua", "", override, nil)
+		if err != nil {
+			t.Fatalf("BuildTorchVenvCmds failed: %v", err)
+		}
+		if !hasFlagValue(cmds[1].Args, "--index-url", override) {
+			t.Fatalf("expected override index %q on directml step, got %v", override, cmds[1].Args)
+		}
+		if slices.Contains(cmds[1].Args, TsinghuaPyPIIndexURL) {
+			t.Fatalf("override should replace tsinghua on directml step: %v", cmds[1].Args)
 		}
 	})
 
@@ -276,7 +304,7 @@ func TestEnsureTorchVenv_WritesProviderState(t *testing.T) {
 	var constraintsDuringHF string
 	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
 		recorded = append(recorded, spec)
-		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+		if isTorchVersionProbeArgs(spec.Args) {
 			onLine("stdout", "2.5.1+cu124")
 			return nil
 		}
@@ -339,7 +367,7 @@ func TestEnsureTorchVenv_RebuildsOnProviderSwitch(t *testing.T) {
 	var recorded []task.ProcessSpec
 	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
 		recorded = append(recorded, spec)
-		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+		if isTorchVersionProbeArgs(spec.Args) {
 			onLine("stdout", "2.4.1")
 		}
 		return nil
@@ -354,7 +382,7 @@ func TestEnsureTorchVenv_RebuildsOnProviderSwitch(t *testing.T) {
 	if len(recorded) == 0 || len(recorded[0].Args) == 0 || recorded[0].Args[0] != "venv" {
 		t.Fatalf("expected clean venv creation command first, got %+v", recorded)
 	}
-	if slices.Contains(recorded[1].Args, TsinghuaPyPIIndexURL) || !slices.Contains(recorded[1].Args, "torch-directml") {
+	if !hasFlagValue(recorded[1].Args, "--index-url", TsinghuaPyPIIndexURL) || !slices.Contains(recorded[1].Args, "torch-directml") {
 		t.Fatalf("unexpected directml torch step: %v", recorded[1].Args)
 	}
 
@@ -374,7 +402,7 @@ func TestEnsureTorchVenv_SkipsVenvCreateWhenSameProviderExists(t *testing.T) {
 	var recorded []task.ProcessSpec
 	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
 		recorded = append(recorded, spec)
-		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+		if isTorchVersionProbeArgs(spec.Args) {
 			onLine("stdout", "2.6.0+cu124")
 		}
 		return nil
@@ -400,7 +428,7 @@ func TestEnsureTorchVenv_ProbeFailureStopsBeforeHFStep(t *testing.T) {
 	var recorded []task.ProcessSpec
 	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, _ func(string, string)) error {
 		recorded = append(recorded, spec)
-		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+		if isTorchVersionProbeArgs(spec.Args) {
 			return errors.New("ImportError: DLL load failed while importing _C")
 		}
 		return nil
@@ -424,7 +452,7 @@ func TestEnsureRuntimeVenv_RoutesByOS(t *testing.T) {
 	t.Run("windows routes to torch-venv", func(t *testing.T) {
 		svc, paths, _, _ := newWindowsTorchTestService(t, 50*1024*1024*1024)
 		svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
-			if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+			if isTorchVersionProbeArgs(spec.Args) {
 				onLine("stdout", "2.5.1+cu124")
 			}
 			return nil
@@ -498,7 +526,7 @@ func TestEnsureGGUFVenv_WindowsReusesTorchVenv(t *testing.T) {
 		var recorded []task.ProcessSpec
 		svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
 			recorded = append(recorded, spec)
-			if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+			if isTorchVersionProbeArgs(spec.Args) {
 				onLine("stdout", "2.5.1+cu124")
 			}
 			return nil
@@ -673,7 +701,7 @@ func TestEnsureGGUFVenv_ZeroByteConstraintsRegeneratedAndLogsToTask(t *testing.T
 	var recorded []task.ProcessSpec
 	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
 		recorded = append(recorded, spec)
-		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+		if isTorchVersionProbeArgs(spec.Args) {
 			onLine("stdout", "2.5.1+cu124")
 		}
 		return nil
@@ -736,7 +764,7 @@ func TestEnsureTorchVenv_ExplicitProviderOverridesPreferred(t *testing.T) {
 	var recorded []task.ProcessSpec
 	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
 		recorded = append(recorded, spec)
-		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+		if isTorchVersionProbeArgs(spec.Args) {
 			onLine("stdout", "2.4.1")
 		}
 		return nil
@@ -752,6 +780,24 @@ func TestEnsureTorchVenv_ExplicitProviderOverridesPreferred(t *testing.T) {
 	if !ok || st.Provider != "directml" {
 		t.Fatalf("expected provider_state directml, got ok=%v st=%+v", ok, st)
 	}
+}
+
+func TestTorchVersionProbeScript_UsesDistMetadataAndImportsTorch(t *testing.T) {
+	if !isTorchVersionProbeArgs([]string{"-c", torchVersionProbeScript}) {
+		t.Fatalf("torchVersionProbeScript = %q, want import torch and importlib.metadata.version('torch')", torchVersionProbeScript)
+	}
+	if strings.Contains(torchVersionProbeScript, "torch.__version__") {
+		t.Fatalf("torchVersionProbeScript must not use torch.__version__ (may contain +cpu absent from PyPI metadata): %q", torchVersionProbeScript)
+	}
+}
+
+func isTorchVersionProbeArgs(args []string) bool {
+	if len(args) < 2 || args[0] != "-c" {
+		return false
+	}
+	script := args[1]
+	return strings.Contains(script, "importlib.metadata.version('torch')") &&
+		(strings.Contains(script, ", torch;") || strings.Contains(script, "import torch"))
 }
 
 func hasFlagValue(args []string, flag, want string) bool {

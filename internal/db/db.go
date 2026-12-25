@@ -17,6 +17,9 @@ var initMigrationSQL string
 //go:embed migrations/002_knowledge.sql
 var knowledgeMigrationSQL string
 
+//go:embed migrations/003_multimodal.sql
+var multimodalMigrationSQL string
+
 type migration struct {
 	version int
 	name    string
@@ -26,6 +29,7 @@ type migration struct {
 var migrations = []migration{
 	{version: 1, name: "001_init.sql", sql: initMigrationSQL},
 	{version: 2, name: "002_knowledge.sql", sql: knowledgeMigrationSQL},
+	{version: 3, name: "003_multimodal.sql", sql: multimodalMigrationSQL},
 }
 
 // DB 封装纯 Go SQLite 连接与迁移初始化。
