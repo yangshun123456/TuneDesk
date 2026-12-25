@@ -210,13 +210,13 @@ wails build -platform darwin/arm64
 
 - **后端路由**：`gfx1031`（RDNA2）不在 AMD 官方 Windows ROCm 支持列表内，且 Windows 10 不满足 Win11 ROCm 条件。应用会保守地自动推荐 **`directml`** 轻量兜底并展示风险提示。
 - **训练预期**：推荐先用标准 Hugging Face `safetensors` 小模型（如 `Qwen/Qwen2.5-0.5B-Instruct`、`Qwen/Qwen2.5-1.5B-Instruct`）跑 0.5B–3B LoRA；不支持 QLoRA / DoRA / BF16，遇到 FP16 算子不兼容时会自动回退 FP32。若需高速训练 7B 及以上模型或完整 QLoRA，建议使用 Ubuntu 双系统原生 ROCm 或 NVIDIA CUDA 环境。
-- **推理聊天推荐**：强烈建议安装带 **Vulkan** 后端的 **`llama-server.exe`**（`llama.cpp` Windows Vulkan 构建）加载 GGUF 模型进行本地聊天，在 RX 6750 GRE 12GB 上体验流畅；GGUF 模式不支持直接挂载 PEFT LoRA（需先融合再导出 GGUF）。若未安装 `llama-server.exe` 或需动态挂载未融合 LoRA 测效，应用会自动回退至内置的 `torch_server_helper.py`。
+- **推理聊天推荐**：强烈建议安装带 **Vulkan** 后端的 **`llama-server.exe`**（`llama.cpp` Windows Vulkan 构建）加载 GGUF 模型进行本地聊天，在 RX 6750 GRE 12GB 上体验流畅；GGUF 模式必须使用 `llama-server.exe`（未安装时直接报错提示配置 `llama.cpp`，**不会**回退至 `torch_server_helper.py`），且不支持直接挂载 PEFT LoRA（需先融合再导出 GGUF）。仅在选择 Hugging Face **目录模型**（包括动态挂载未融合 PEFT LoRA 测效）时使用内置 `torch_server_helper.py`。
 - **真机验收清单**：
   1. 运行 `mlx-workbench-amd64-installer.exe`，确认 Win10 WebView2 引导与窗口渲染正常；
   2. 确认 `%LOCALAPPDATA%\MLXWorkbench\` 目录创建成功，GPU 探测识别出 RX 6750 GRE 12GB 并默认推荐 `directml`；
   3. 通过内置 `uv.exe` 安装 `torch-directml` 与 `kb-venv`；
   4. 下载 `Qwen/Qwen2.5-0.5B-Instruct`，验证轻量 LoRA 训练、Loss 曲线实时刷新与停止任务无孤儿进程残留；
-  5. 验证合并导出 HF → 转换 GGUF → 托管 `llama-server.exe`（Vulkan）流式聊天，以及未装 `llama-server.exe` 时回退 `torch_server_helper.py`。
+  5. 验证合并导出 HF → 转换 GGUF → 托管 `llama-server.exe`（Vulkan）流式聊天（缺 `llama-server.exe` 时应明确报错不回退），以及选择 Hugging Face 目录模型（含动态挂载未融合 PEFT LoRA）时通过 `torch_server_helper.py` 流式聊天。
 
 ### 4. Windows 下 `llama.cpp` 与 GGUF 导出
 
