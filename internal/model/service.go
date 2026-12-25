@@ -932,27 +932,35 @@ func (s *Service) upsertModelRecord(repoID, absDir string, insp modelInspection,
 			); err != nil {
 				return ModelRecord{}, fmt.Errorf("更新模型记录失败: %w", err)
 			}
+			capInfo := InspectModelCapability(prev.LocalPath)
 			prev.RepoID = repoID
 			prev.ModelType = insp.ModelType
 			prev.QuantBits = insp.QuantBits
 			prev.SizeBytes = insp.SizeBytes
 			prev.Format = DetectModelFormat(prev.LocalPath, repoID)
 			prev.NativeGGUF = insp.NativeGGUF
+			prev.Capability = capInfo.Capability
+			prev.TTSModelType = capInfo.TTSModelType
+			prev.TTSSpeakers = capInfo.TTSSpeakers
 			return prev, nil
 		}
 	}
 
+	capInfo := InspectModelCapability(absDir)
 	rec := ModelRecord{
-		ID:         newID(),
-		RepoID:     repoID,
-		LocalPath:  absDir,
-		ModelType:  insp.ModelType,
-		QuantBits:  insp.QuantBits,
-		SizeBytes:  insp.SizeBytes,
-		Source:     source,
-		Format:     DetectModelFormat(absDir, repoID),
-		NativeGGUF: insp.NativeGGUF,
-		CreatedAt:  time.Now().Unix(),
+		ID:           newID(),
+		RepoID:       repoID,
+		LocalPath:    absDir,
+		ModelType:    insp.ModelType,
+		QuantBits:    insp.QuantBits,
+		SizeBytes:    insp.SizeBytes,
+		Source:       source,
+		Format:       DetectModelFormat(absDir, repoID),
+		NativeGGUF:   insp.NativeGGUF,
+		Capability:   capInfo.Capability,
+		TTSModelType: capInfo.TTSModelType,
+		TTSSpeakers:  capInfo.TTSSpeakers,
+		CreatedAt:    time.Now().Unix(),
 	}
 	if _, err := s.db.SQL().Exec(
 		`INSERT INTO models (id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at)
@@ -992,8 +1000,12 @@ func (s *Service) listDBModels(ctx context.Context) ([]ModelRecord, error) {
 		if quantBits.Valid {
 			rec.QuantBits = int(quantBits.Int64)
 		}
+		capInfo := InspectModelCapability(rec.LocalPath)
 		rec.Format = DetectModelFormat(rec.LocalPath, rec.RepoID)
 		rec.NativeGGUF = IsNativeGGUFModelType(rec.ModelType)
+		rec.Capability = capInfo.Capability
+		rec.TTSModelType = capInfo.TTSModelType
+		rec.TTSSpeakers = capInfo.TTSSpeakers
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {

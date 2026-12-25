@@ -132,6 +132,13 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if capInfo := model.InspectModelCapability(modelPath); capInfo.Capability == model.CapabilityASR || capInfo.Capability == model.CapabilityTTS {
+		return "", errorsx.New(
+			"unsupported_model_capability",
+			"所选模型为语音模型（ASR/TTS），暂不支持微调训练，请选择语言模型。",
+			fmt.Sprintf("model_id=%s capability=%s repo_id=%s path=%s", baseModelID, capInfo.Capability, repoID, modelPath),
+		)
+	}
 	dataDir, _, validCount, err := s.lookupDataset(datasetID)
 	if err != nil {
 		return "", err

@@ -29,6 +29,7 @@ import (
 	"mlx-workbench/internal/db"
 	"mlx-workbench/internal/env"
 	"mlx-workbench/internal/errorsx"
+	"mlx-workbench/internal/model"
 	"mlx-workbench/internal/task"
 	"mlx-workbench/python"
 )
@@ -294,7 +295,15 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 		if err != nil {
 			return err
 		}
-		isVLM = DetectVLMModel(modelPath)
+		capInfo := model.InspectModelCapability(modelPath)
+		if capInfo.Capability == model.CapabilityASR || capInfo.Capability == model.CapabilityTTS {
+			return errorsx.New(
+				"unsupported_model_capability",
+				"所选模型为语音模型（ASR/TTS），请在「语音工具」页面使用，不能作为聊天 API 服务启动。",
+				fmt.Sprintf("model_id=%s capability=%s path=%s", normalized.ModelID, capInfo.Capability, modelPath),
+			)
+		}
+		isVLM = capInfo.Capability == model.CapabilityVLM
 	}
 
 	stagedAdapterDir := ""

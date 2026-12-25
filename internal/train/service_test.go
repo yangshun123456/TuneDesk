@@ -519,3 +519,39 @@ func TestStartRejectsEmptyValidDataset(t *testing.T) {
 		t.Fatalf("expected AppError for empty valid.jsonl file, got %T: %v", err, err)
 	}
 }
+
+func TestTrainStartRejectsAudioModel(t *testing.T) {
+	te := setupTestEnv(t)
+	now := time.Now().Unix()
+
+	for _, tc := range []struct {
+		id        string
+		modelType string
+		cfg       string
+	}{
+		{"asr-model", "qwen3_asr", `{"model_type":"qwen3_asr","architectures":["Qwen3ASRForConditionalGeneration"]}`},
+		{"tts-model", "qwen3_tts", `{"model_type":"qwen3_tts","tts_model_type":"base"}`},
+	} {
+		dir := filepath.Join(t.TempDir(), tc.id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tc.cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := te.database.SQL().Exec(
+			`INSERT INTO models (id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at)
+			 VALUES (?, ?, ?, ?, 0, 100, 'hf_cache', ?)`,
+			tc.id, "Qwen/"+tc.id, dir, tc.modelType, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := baseRunConfig(tc.id, te.dataID)
+		_, err := te.svc.Start(context.Background(), cfg)
+		var appErr errorsx.AppError
+		if !errors.As(err, &appErr) || appErr.Code != "unsupported_model_capability" {
+			t.Fatalf("model %s: expected unsupported_model_capability, got %T: %v", tc.id, err, err)
+		}
+	}
+}

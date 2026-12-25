@@ -3,6 +3,7 @@ package model
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -262,5 +263,111 @@ func mustSymlink(t *testing.T, oldname, newname string) {
 	t.Helper()
 	if err := os.Symlink(oldname, newname); err != nil {
 		t.Fatalf("symlink %s -> %s: %v", newname, oldname, err)
+	}
+}
+
+func TestInspectModelCapability(t *testing.T) {
+	tmp := t.TempDir()
+	cases := []struct {
+		name         string
+		cfg          string
+		wantCap      string
+		wantTTSType  string
+		wantSpeakers []string
+		wantVLM      bool
+	}{
+		{
+			name:    "qwen3_asr",
+			cfg:     `{"model_type":"qwen3_asr","architectures":["Qwen3ASRForConditionalGeneration"]}`,
+			wantCap: CapabilityASR,
+		},
+		{
+			name:         "qwen3_tts_custom_voice",
+			cfg:          `{"model_type":"qwen3_tts","tts_model_type":"custom_voice","talker_config":{"spk_id":{"vivian":1,"serena":2,"":3,"bad":"ignored"}}}`,
+			wantCap:      CapabilityTTS,
+			wantTTSType:  "custom_voice",
+			wantSpeakers: []string{"serena", "vivian"},
+		},
+		{
+			name:        "qwen3_tts_voice_design",
+			cfg:         `{"model_type":"qwen3_tts","tts_model_type":"voice_design"}`,
+			wantCap:     CapabilityTTS,
+			wantTTSType: "voice_design",
+		},
+		{
+			name:        "qwen3_tts_base",
+			cfg:         `{"model_type":"qwen3_tts","tts_model_type":"base"}`,
+			wantCap:     CapabilityTTS,
+			wantTTSType: "base",
+		},
+		{
+			name:    "qwen2_5_vl",
+			cfg:     `{"model_type":"qwen2_5_vl","architectures":["Qwen2_5_VLForConditionalGeneration"]}`,
+			wantCap: CapabilityVLM,
+			wantVLM: true,
+		},
+		{
+			name:    "qwen2_text",
+			cfg:     `{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"]}`,
+			wantCap: CapabilityLLM,
+		},
+		{
+			name:    "corrupt_json",
+			cfg:     `{bad`,
+			wantCap: CapabilityLLM,
+		},
+		{
+			name:    "array_json",
+			cfg:     `["not","object"]`,
+			wantCap: CapabilityLLM,
+		},
+	}
+
+	for _, tc := range cases {
+		dir := filepath.Join(tmp, tc.name)
+		mustMkdirAll(t, dir)
+		mustWriteFile(t, filepath.Join(dir, "config.json"), []byte(tc.cfg))
+
+		got := InspectModelCapability(dir)
+		if got.Capability != tc.wantCap {
+			t.Errorf("%s: Capability = %q, want %q", tc.name, got.Capability, tc.wantCap)
+		}
+		if got.TTSModelType != tc.wantTTSType {
+			t.Errorf("%s: TTSModelType = %q, want %q", tc.name, got.TTSModelType, tc.wantTTSType)
+		}
+		if !reflect.DeepEqual(got.TTSSpeakers, tc.wantSpeakers) {
+			t.Errorf("%s: TTSSpeakers = %#v, want %#v", tc.name, got.TTSSpeakers, tc.wantSpeakers)
+		}
+		if gotVLM := IsVLMConfig(dir); gotVLM != tc.wantVLM {
+			t.Errorf("%s: IsVLMConfig = %v, want %v", tc.name, gotVLM, tc.wantVLM)
+		}
+	}
+}
+
+func TestInspectModelDirQwenAudioWithoutRootTokenizer(t *testing.T) {
+	tmp := t.TempDir()
+
+	ttsDir := filepath.Join(tmp, "tts")
+	mustMkdirAll(t, ttsDir)
+	mustWriteFile(t, filepath.Join(ttsDir, "config.json"), []byte(`{"model_type":"qwen3_tts","tts_model_type":"base"}`))
+	mustWriteFile(t, filepath.Join(ttsDir, "model.safetensors"), make([]byte, 128))
+	if _, err := inspectModelDir(ttsDir, true); err != nil {
+		t.Fatalf("expected qwen3_tts manual import without root tokenizer to pass, got %v", err)
+	}
+
+	asrDir := filepath.Join(tmp, "asr")
+	mustMkdirAll(t, asrDir)
+	mustWriteFile(t, filepath.Join(asrDir, "config.json"), []byte(`{"model_type":"qwen3_asr"}`))
+	mustWriteFile(t, filepath.Join(asrDir, "model.safetensors"), make([]byte, 128))
+	if _, err := inspectModelDir(asrDir, true); err != nil {
+		t.Fatalf("expected qwen3_asr manual import without root tokenizer to pass, got %v", err)
+	}
+
+	llmDir := filepath.Join(tmp, "llm")
+	mustMkdirAll(t, llmDir)
+	mustWriteFile(t, filepath.Join(llmDir, "config.json"), []byte(`{"model_type":"qwen2"}`))
+	mustWriteFile(t, filepath.Join(llmDir, "model.safetensors"), make([]byte, 128))
+	if _, err := inspectModelDir(llmDir, true); err == nil {
+		t.Fatalf("expected qwen2 manual import without root tokenizer to fail")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"mlx-workbench/internal/config"
 	"mlx-workbench/internal/db"
+	"mlx-workbench/internal/errorsx"
 )
 
 var testPNGBytes, _ = base64.StdEncoding.DecodeString(
@@ -228,5 +230,63 @@ func TestVLMHistoryReplayStripAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(savedFile); !os.IsNotExist(err) {
 		t.Fatalf("expected saved image to be deleted with session, err=%v", err)
+	}
+}
+
+func TestServerStartRejectsAudioModel(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.PathsForHome(tmp)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(paths.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	for _, tc := range []struct {
+		id  string
+		cfg string
+	}{
+		{"asr-1", `{"model_type":"qwen3_asr","architectures":["Qwen3ASRForConditionalGeneration"]}`},
+		{"tts-1", `{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}`},
+	} {
+		dir := filepath.Join(tmp, tc.id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tc.cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.SQL().Exec(
+			`INSERT INTO models (id, repo_id, local_path, model_type, quant_bits, size_bytes, source, created_at)
+			 VALUES (?, ?, ?, ?, 0, 100, 'hf_cache', 1)`,
+			tc.id, "Qwen/"+tc.id, dir, tc.id,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := NewService(config.NewStore(paths), database, nil, nil)
+	started := false
+	svc.startBackendFn = func(ctx context.Context, cfg ServerConfig, modelPath, adapterPath, taskID string, onLog func(stream, line string)) (*backendHandle, error) {
+		started = true
+		return nil, errors.New("should not start")
+	}
+
+	freePort, err := findFreeLocalPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"asr-1", "tts-1"} {
+		err := svc.Start(context.Background(), ServerConfig{ModelID: id, Host: "127.0.0.1", Port: freePort})
+		var appErr errorsx.AppError
+		if !errors.As(err, &appErr) || appErr.Code != "unsupported_model_capability" {
+			t.Fatalf("model %s: expected unsupported_model_capability, got %T: %v", id, err, err)
+		}
+	}
+	if started {
+		t.Fatal("startBackendFn must not be called for audio models")
 	}
 }

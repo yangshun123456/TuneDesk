@@ -24,6 +24,75 @@ const (
 	FormatHF  = "hf"
 )
 
+// 模型能力分类常量（动态从 config.json 推导，不改 SQLite 表结构）。
+const (
+	CapabilityLLM = "llm"
+	CapabilityVLM = "vlm"
+	CapabilityASR = "asr"
+	CapabilityTTS = "tts"
+)
+
+// ModelCapabilityInfo 描述从本地模型目录 config.json 动态推导的能力分类与 TTS 子变体信息。
+type ModelCapabilityInfo struct {
+	Capability   string   `json:"capability"`
+	TTSModelType string   `json:"tts_model_type"`
+	TTSSpeakers  []string `json:"tts_speakers,omitempty"`
+}
+
+var vlmModelTypes = map[string]bool{
+	"qwen2_vl":               true,
+	"qwen2_5_vl":             true,
+	"qwen3_vl":               true,
+	"llava":                  true,
+	"llava_next":             true,
+	"llava_onevision":        true,
+	"gemma3":                 true,
+	"gemma3n":                true,
+	"internvl":               true,
+	"minicpmv":               true,
+	"pixtral":                true,
+	"mllama":                 true,
+	"paligemma":              true,
+	"idefics":                true,
+	"idefics2":               true,
+	"idefics3":               true,
+	"phi3_v":                 true,
+	"phi4mm":                 true,
+	"smolvlm":                true,
+	"molmo":                  true,
+	"florence2":              true,
+	"janus":                  true,
+	"deepseek_vl":            true,
+	"vision_encoder_decoder": true,
+	"aria":                   true,
+	"aya_vision":             true,
+	"mistral3":               true,
+	"kimi_vl":                true,
+}
+
+var vlmArchTokens = []string{
+	"vlfor",
+	"vision2seq",
+	"imagetexttotext",
+	"llava",
+	"mllama",
+	"paligemma",
+	"internvl",
+	"pixtral",
+	"idefics",
+	"gemma3forconditionalgeneration",
+	"qwen2vl",
+	"qwen2_5_vl",
+	"qwen3vl",
+	"smolvlm",
+	"minicpmv",
+	"phi3v",
+	"molmo",
+	"florence2",
+	"janus",
+	"deepseekvl",
+}
+
 var tokenizerCandidateFiles = map[string]struct{}{
 	"tokenizer.json":        {},
 	"tokenizer.model":       {},
@@ -33,16 +102,19 @@ var tokenizerCandidateFiles = map[string]struct{}{
 
 // ModelRecord 表示模型库中的一条本地模型记录。
 type ModelRecord struct {
-	ID         string `json:"id"`
-	RepoID     string `json:"repo_id"`
-	LocalPath  string `json:"local_path"`
-	ModelType  string `json:"model_type"`
-	QuantBits  int    `json:"quant_bits"`
-	SizeBytes  int64  `json:"size_bytes"`
-	Source     string `json:"source"`
-	Format     string `json:"format"`
-	NativeGGUF bool   `json:"native_gguf"`
-	CreatedAt  int64  `json:"created_at"`
+	ID           string   `json:"id"`
+	RepoID       string   `json:"repo_id"`
+	LocalPath    string   `json:"local_path"`
+	ModelType    string   `json:"model_type"`
+	QuantBits    int      `json:"quant_bits"`
+	SizeBytes    int64    `json:"size_bytes"`
+	Source       string   `json:"source"`
+	Format       string   `json:"format"`
+	NativeGGUF   bool     `json:"native_gguf"`
+	Capability   string   `json:"capability"`
+	TTSModelType string   `json:"tts_model_type"`
+	TTSSpeakers  []string `json:"tts_speakers,omitempty"`
+	CreatedAt    int64    `json:"created_at"`
 }
 
 // ScanSkippedItem 记录扫描 HF 缓存目录时被跳过的原因。
@@ -75,6 +147,91 @@ type quantBlock struct {
 	Bits        int    `json:"bits"`
 	GroupSize   int    `json:"group_size"`
 	QuantMethod string `json:"quant_method"`
+}
+
+// InspectModelCapability 仅依据本地模型目录中的 config.json 动态推导模型能力分类及 TTS 变体/音色列表。
+// 遇到缺失、损坏或非对象 JSON 时安全回退为 CapabilityLLM 且不 panic。
+func InspectModelCapability(modelDir string) ModelCapabilityInfo {
+	fallback := ModelCapabilityInfo{Capability: CapabilityLLM}
+	if strings.TrimSpace(modelDir) == "" {
+		return fallback
+	}
+	raw, err := os.ReadFile(filepath.Join(modelDir, "config.json"))
+	if err != nil {
+		return fallback
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return fallback
+	}
+
+	var cfg struct {
+		ModelType     string   `json:"model_type"`
+		Architectures []string `json:"architectures"`
+		TTSModelType  string   `json:"tts_model_type"`
+		TalkerConfig  *struct {
+			SpkID map[string]any `json:"spk_id"`
+		} `json:"talker_config"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return fallback
+	}
+
+	mt := strings.ToLower(strings.TrimSpace(cfg.ModelType))
+	if mt == "qwen3_asr" || archListContains(cfg.Architectures, "qwen3asr") {
+		return ModelCapabilityInfo{Capability: CapabilityASR}
+	}
+	if mt == "qwen3_tts" || archListContains(cfg.Architectures, "qwen3tts") {
+		var speakers []string
+		if cfg.TalkerConfig != nil && len(cfg.TalkerConfig.SpkID) > 0 {
+			for name, val := range cfg.TalkerConfig.SpkID {
+				cleanName := strings.TrimSpace(name)
+				if cleanName == "" {
+					continue
+				}
+				if _, isNum := val.(float64); isNum {
+					speakers = append(speakers, cleanName)
+				}
+			}
+			sort.Strings(speakers)
+		}
+		return ModelCapabilityInfo{
+			Capability:   CapabilityTTS,
+			TTSModelType: strings.ToLower(strings.TrimSpace(cfg.TTSModelType)),
+			TTSSpeakers:  speakers,
+		}
+	}
+	if vlmModelTypes[mt] || strings.HasSuffix(mt, "_vl") {
+		return ModelCapabilityInfo{Capability: CapabilityVLM}
+	}
+	for _, arch := range cfg.Architectures {
+		low := strings.ToLower(strings.TrimSpace(arch))
+		for _, tok := range vlmArchTokens {
+			if strings.Contains(low, tok) {
+				return ModelCapabilityInfo{Capability: CapabilityVLM}
+			}
+		}
+	}
+	return fallback
+}
+
+// IsVLMConfig 仅依据本地模型目录中的 config.json 判断是否为原生识图（VLM）模型。
+func IsVLMConfig(modelDir string) bool {
+	return InspectModelCapability(modelDir).Capability == CapabilityVLM
+}
+
+func archListContains(archs []string, token string) bool {
+	for _, arch := range archs {
+		if strings.Contains(strings.ToLower(strings.TrimSpace(arch)), token) {
+			return true
+		}
+	}
+	return false
+}
+
+func isQwenAudioModelType(modelType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(modelType))
+	return mt == "qwen3_asr" || mt == "qwen3_tts"
 }
 
 // DetectModelFormat 根据仓库前缀与本地 config.json 特征动态判定模型格式（"mlx" 或 "hf"）。
@@ -179,15 +336,19 @@ func ScanHFCacheDirsWithDetails(dirs []string) ScanResult {
 			}
 			seenCanonical[canon] = struct{}{}
 
+			capInfo := InspectModelCapability(absSnap)
 			records = append(records, ModelRecord{
-				RepoID:     repoID,
-				LocalPath:  absSnap,
-				ModelType:  insp.ModelType,
-				QuantBits:  insp.QuantBits,
-				SizeBytes:  insp.SizeBytes,
-				Source:     SourceHFCache,
-				Format:     DetectModelFormat(absSnap, repoID),
-				NativeGGUF: insp.NativeGGUF,
+				RepoID:       repoID,
+				LocalPath:    absSnap,
+				ModelType:    insp.ModelType,
+				QuantBits:    insp.QuantBits,
+				SizeBytes:    insp.SizeBytes,
+				Source:       SourceHFCache,
+				Format:       DetectModelFormat(absSnap, repoID),
+				NativeGGUF:   insp.NativeGGUF,
+				Capability:   capInfo.Capability,
+				TTSModelType: capInfo.TTSModelType,
+				TTSSpeakers:  capInfo.TTSSpeakers,
 			})
 		}
 	}
@@ -419,7 +580,7 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 	if !hasSafetensors {
 		return modelInspection{}, errors.New("缺少非空的 *.safetensors 权重文件" + formatHint())
 	}
-	if requireTokenizer && !hasTokenizer {
+	if requireTokenizer && !hasTokenizer && !isQwenAudioModelType(parsedCfg.ModelType) {
 		return modelInspection{}, errors.New("缺少 tokenizer 文件（tokenizer.json / tokenizer.model / tokenizer_config.json / vocab.json）")
 	}
 

@@ -5,13 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"mlx-workbench/internal/errorsx"
+	"mlx-workbench/internal/model"
 )
 
 const (
@@ -37,90 +37,9 @@ type ValidatedImage struct {
 	Data     []byte
 }
 
-var vlmModelTypes = map[string]bool{
-	"qwen2_vl":               true,
-	"qwen2_5_vl":             true,
-	"qwen3_vl":               true,
-	"llava":                  true,
-	"llava_next":             true,
-	"llava_onevision":        true,
-	"gemma3":                 true,
-	"gemma3n":                true,
-	"internvl":               true,
-	"minicpmv":               true,
-	"pixtral":                true,
-	"mllama":                 true,
-	"paligemma":              true,
-	"idefics":                true,
-	"idefics2":               true,
-	"idefics3":               true,
-	"phi3_v":                 true,
-	"phi4mm":                 true,
-	"smolvlm":                true,
-	"molmo":                  true,
-	"florence2":              true,
-	"janus":                  true,
-	"deepseek_vl":            true,
-	"vision_encoder_decoder": true,
-	"aria":                   true,
-	"aya_vision":             true,
-	"mistral3":               true,
-	"kimi_vl":                true,
-}
-
-var vlmArchTokens = []string{
-	"vlfor",
-	"vision2seq",
-	"imagetexttotext",
-	"llava",
-	"mllama",
-	"paligemma",
-	"internvl",
-	"pixtral",
-	"idefics",
-	"gemma3forconditionalgeneration",
-	"qwen2vl",
-	"qwen2_5_vl",
-	"qwen3vl",
-	"smolvlm",
-	"minicpmv",
-	"phi3v",
-	"molmo",
-	"florence2",
-	"janus",
-	"deepseekvl",
-}
-
-// DetectVLMModel 仅依据本地模型目录中的 config.json 判断是否为原生识图（VLM）模型。
+// DetectVLMModel 委托给 model.IsVLMConfig，仅依据本地模型目录中的 config.json 判断是否为原生识图（VLM）模型。
 func DetectVLMModel(modelDir string) bool {
-	if strings.TrimSpace(modelDir) == "" {
-		return false
-	}
-	cfgPath := filepath.Join(modelDir, "config.json")
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return false
-	}
-	var cfg struct {
-		ModelType     string   `json:"model_type"`
-		Architectures []string `json:"architectures"`
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return false
-	}
-	mt := strings.ToLower(strings.TrimSpace(cfg.ModelType))
-	if vlmModelTypes[mt] || strings.HasSuffix(mt, "_vl") {
-		return true
-	}
-	for _, arch := range cfg.Architectures {
-		low := strings.ToLower(strings.TrimSpace(arch))
-		for _, tok := range vlmArchTokens {
-			if strings.Contains(low, tok) {
-				return true
-			}
-		}
-	}
-	return false
+	return model.IsVLMConfig(modelDir)
 }
 
 // ValidateAndReadImage 校验图片扩展名、文件大小（<=10 MiB）与文件头魔数，支持 PNG / JPEG / WebP。
