@@ -198,6 +198,14 @@ export function EnvInstallVLM(arg1) {
   return window['go']['main']['App']['EnvInstallVLM'](arg1);
 }
 
+export function EnvInstallMLXAudio(arg1) {
+  return window['go']['main']['App']['EnvInstallMLXAudio'](arg1);
+}
+
+export function EnvInstallQwenAudio(arg1) {
+  return window['go']['main']['App']['EnvInstallQwenAudio'](arg1);
+}
+
 export function ExportImportToOllama(arg1, arg2) {
   return window['go']['main']['App']['ExportImportToOllama'](arg1, arg2);
 }

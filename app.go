@@ -284,6 +284,31 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	exportSvc := export.NewService(paths, settingsStore, database, taskMgr, envSvc)
 	kbSvc := kb.NewService(paths, settingsStore, database, envSvc)
 	mediaSvc := media.NewService(paths, envSvc, taskMgr)
+	mediaSvc.SetModelLookup(func(modelID string) (media.ModelRef, error) {
+		var (
+			id        string
+			repoID    string
+			localPath string
+			modelType string
+		)
+		err := database.SQL().QueryRow(
+			`SELECT id, COALESCE(repo_id, ''), local_path, COALESCE(model_type, '') FROM models WHERE id = ?`,
+			modelID,
+		).Scan(&id, &repoID, &localPath, &modelType)
+		if err != nil {
+			return media.ModelRef{}, err
+		}
+		capInfo := model.InspectModelCapability(localPath)
+		return media.ModelRef{
+			ID:           id,
+			RepoID:       repoID,
+			LocalPath:    localPath,
+			ModelType:    modelType,
+			Format:       model.DetectModelFormat(localPath, repoID),
+			Capability:   capInfo.Capability,
+			TTSModelType: capInfo.TTSModelType,
+		}, nil
+	})
 	serverSvc := server.NewService(settingsStore, database, taskMgr, envSvc)
 	serverSvc.SetScriptsDir(paths.ScriptsDir)
 	serverSvc.SetChatImagesDir(paths.ChatImagesDir)
@@ -737,6 +762,26 @@ func (a *App) EnvInstallVLM(pypiMirror string) error {
 	}
 	defer done()
 	return rpcError(a.env.EnsureVLMVenv(a.opContext(), pypiMirror, nil))
+}
+
+// EnvInstallMLXAudio 在 macOS 创建独立 mlx-audio 虚拟环境（mlx-audio + soundfile + av）。
+func (a *App) EnvInstallMLXAudio(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureMLXAudioVenv(a.opContext(), pypiMirror, nil))
+}
+
+// EnvInstallQwenAudio 创建或重装独立 qwen-audio-venv（qwen-asr + qwen-tts + av，Windows 自动适配 CUDA/CPU）。
+func (a *App) EnvInstallQwenAudio(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureQwenAudioVenv(a.opContext(), pypiMirror, nil))
 }
 
 // EnvInstallTorchPillow 在 Windows torch-venv 中按需补装 pillow（带 torch_constraints.txt）。

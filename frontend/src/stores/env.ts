@@ -22,6 +22,8 @@ export const useEnvStore = defineStore('env', () => {
   const installingASR = ref(false)
   const installingTTS = ref(false)
   const installingVLM = ref(false)
+  const installingMLXAudio = ref(false)
+  const installingQwenAudio = ref(false)
   const installingTorchPillow = ref(false)
   const exportingDiagnostics = ref(false)
   const error = ref<FrontendError | null>(null)
@@ -53,6 +55,12 @@ export const useEnvStore = defineStore('env', () => {
   const ttsReady = computed(() => Boolean(status.value?.tts_venv_ready))
   const espeakFound = computed(() => Boolean(status.value?.espeak_found))
   const vlmReady = computed(() => Boolean(status.value?.vlm_venv_ready))
+  const mlxAudioReady = computed(() => Boolean(status.value?.mlx_audio_venv_ready))
+  const mlxAudioVersion = computed(() => status.value?.mlx_audio_version || '')
+  const qwenAudioReady = computed(() => Boolean(status.value?.qwen_audio_venv_ready))
+  const qwenAudioPackages = computed(() => status.value?.qwen_audio_packages || '')
+  const qwenAudioProvider = computed(() => status.value?.qwen_audio_provider || '')
+  const qwenAudioProviderMismatch = computed(() => Boolean(status.value?.qwen_audio_provider_mismatch))
   const torchPillowReady = computed(() => Boolean(status.value?.torch_pillow_ready))
   const llamaReady = computed(
     () => Boolean(status.value?.llama_quantize_path && status.value?.convert_script_path),
@@ -204,6 +212,36 @@ export const useEnvStore = defineStore('env', () => {
     }
   }
 
+  async function installMLXAudio(pypiMirror = ''): Promise<boolean> {
+    installingMLXAudio.value = true
+    clearError()
+    try {
+      await wailsApi.env.installMLXAudio(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingMLXAudio.value = false
+    }
+  }
+
+  async function installQwenAudio(pypiMirror = ''): Promise<boolean> {
+    installingQwenAudio.value = true
+    clearError()
+    try {
+      await wailsApi.env.installQwenAudio(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingQwenAudio.value = false
+    }
+  }
+
   async function installTorchPillow(pypiMirror = ''): Promise<boolean> {
     installingTorchPillow.value = true
     clearError()
@@ -245,6 +283,8 @@ export const useEnvStore = defineStore('env', () => {
     installingASR,
     installingTTS,
     installingVLM,
+    installingMLXAudio,
+    installingQwenAudio,
     installingTorchPillow,
     exportingDiagnostics,
     error,
@@ -267,6 +307,12 @@ export const useEnvStore = defineStore('env', () => {
     ttsReady,
     espeakFound,
     vlmReady,
+    mlxAudioReady,
+    mlxAudioVersion,
+    qwenAudioReady,
+    qwenAudioPackages,
+    qwenAudioProvider,
+    qwenAudioProviderMismatch,
     torchPillowReady,
     llamaReady,
     detect,
@@ -279,6 +325,8 @@ export const useEnvStore = defineStore('env', () => {
     installASR,
     installTTS,
     installVLM,
+    installMLXAudio,
+    installQwenAudio,
     installTorchPillow,
     exportDiagnostics,
     clearError,

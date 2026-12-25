@@ -581,6 +581,12 @@ export namespace env {
 	    vlm_venv_ready: boolean;
 	    vlm_version: string;
 	    torch_pillow_ready: boolean;
+	    mlx_audio_venv_ready: boolean;
+	    mlx_audio_version: string;
+	    qwen_audio_venv_ready: boolean;
+	    qwen_audio_packages: string;
+	    qwen_audio_provider: string;
+	    qwen_audio_provider_mismatch: boolean;
 	    ollama_path: string;
 	    platform: string;
 	    backend: string;
@@ -630,6 +636,12 @@ export namespace env {
 	        this.vlm_venv_ready = source["vlm_venv_ready"];
 	        this.vlm_version = source["vlm_version"];
 	        this.torch_pillow_ready = source["torch_pillow_ready"];
+	        this.mlx_audio_venv_ready = source["mlx_audio_venv_ready"];
+	        this.mlx_audio_version = source["mlx_audio_version"];
+	        this.qwen_audio_venv_ready = source["qwen_audio_venv_ready"];
+	        this.qwen_audio_packages = source["qwen_audio_packages"];
+	        this.qwen_audio_provider = source["qwen_audio_provider"];
+	        this.qwen_audio_provider_mismatch = source["qwen_audio_provider_mismatch"];
 	        this.ollama_path = source["ollama_path"];
 	        this.platform = source["platform"];
 	        this.backend = source["backend"];
@@ -963,6 +975,8 @@ export namespace media {
 	    model: string;
 	    language: string;
 	    device: string;
+	    engine?: string;
+	    model_id?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ASRRequest(source);
@@ -974,6 +988,8 @@ export namespace media {
 	        this.model = source["model"];
 	        this.language = source["language"];
 	        this.device = source["device"];
+	        this.engine = source["engine"];
+	        this.model_id = source["model_id"];
 	    }
 	}
 	export class ASRSegment {
@@ -997,6 +1013,7 @@ export namespace media {
 	    language: string;
 	    duration_sec: number;
 	    device_used: string;
+	    has_timestamps: boolean;
 	    segments: ASRSegment[];
 	    srt: string;
 	
@@ -1010,6 +1027,7 @@ export namespace media {
 	        this.language = source["language"];
 	        this.duration_sec = source["duration_sec"];
 	        this.device_used = source["device_used"];
+	        this.has_timestamps = source["has_timestamps"];
 	        this.segments = this.convertValues(source["segments"], ASRSegment);
 	        this.srt = source["srt"];
 	    }
@@ -1038,6 +1056,12 @@ export namespace media {
 	    voice: string;
 	    lang: string;
 	    speed: number;
+	    engine?: string;
+	    model_id?: string;
+	    instruct?: string;
+	    ref_audio_path?: string;
+	    ref_text?: string;
+	    device?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new TTSRequest(source);
@@ -1049,6 +1073,12 @@ export namespace media {
 	        this.voice = source["voice"];
 	        this.lang = source["lang"];
 	        this.speed = source["speed"];
+	        this.engine = source["engine"];
+	        this.model_id = source["model_id"];
+	        this.instruct = source["instruct"];
+	        this.ref_audio_path = source["ref_audio_path"];
+	        this.ref_text = source["ref_text"];
+	        this.device = source["device"];
 	    }
 	}
 	export class TTSResult {
@@ -1056,6 +1086,8 @@ export namespace media {
 	    audio_data_url: string;
 	    sample_rate: number;
 	    duration_sec: number;
+	    device_used?: string;
+	    warning?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new TTSResult(source);
@@ -1067,6 +1099,8 @@ export namespace media {
 	        this.audio_data_url = source["audio_data_url"];
 	        this.sample_rate = source["sample_rate"];
 	        this.duration_sec = source["duration_sec"];
+	        this.device_used = source["device_used"];
+	        this.warning = source["warning"];
 	    }
 	}
 	export class TTSVoice {
@@ -1216,6 +1250,9 @@ export namespace model {
 	    source: string;
 	    format: string;
 	    native_gguf: boolean;
+	    capability: string;
+	    tts_model_type: string;
+	    tts_speakers?: string[];
 	    created_at: number;
 	
 	    static createFrom(source: any = {}) {
@@ -1233,6 +1270,9 @@ export namespace model {
 	        this.source = source["source"];
 	        this.format = source["format"];
 	        this.native_gguf = source["native_gguf"];
+	        this.capability = source["capability"];
+	        this.tts_model_type = source["tts_model_type"];
+	        this.tts_speakers = source["tts_speakers"];
 	        this.created_at = source["created_at"];
 	    }
 	}

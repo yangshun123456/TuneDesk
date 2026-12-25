@@ -8,8 +8,10 @@ import {
   parseAppError,
   wailsApi,
   type ASREventPayload,
+  type ASRRequest,
   type ASRResult,
   type ASRSegment,
+  type TTSRequest,
   type TTSResult,
   type TTSVoice,
 } from '@/lib/wails'
@@ -32,12 +34,14 @@ export const useVoiceStore = defineStore('voice', () => {
   const asrWarning = ref('')
   const asrSegments = ref<ASRSegment[]>([])
   const asrResult = ref<ASRResult | null>(null)
+  const asrHasTimestamps = ref(true)
   const asrError = ref<FrontendError | null>(null)
 
   // TTS 状态
   const voices = ref<TTSVoice[]>(DEFAULT_VOICES)
   const ttsRunning = ref(false)
   const ttsResult = ref<TTSResult | null>(null)
+  const ttsWarning = ref('')
   const ttsError = ref<FrontendError | null>(null)
 
   let unsubASR: (() => void) | null = null
@@ -86,21 +90,18 @@ export const useVoiceStore = defineStore('voice', () => {
     }
   }
 
-  async function transcribe(audioPath: string, model: string, language: string, device: string): Promise<ASRResult | null> {
+  async function transcribe(req: ASRRequest): Promise<ASRResult | null> {
     asrRunning.value = true
     asrError.value = null
     asrWarning.value = ''
     asrProgress.value = '正在准备转写任务...'
     asrSegments.value = []
     asrResult.value = null
+    asrHasTimestamps.value = true
     try {
-      const res = await wailsApi.media.transcribe({
-        audio_path: audioPath,
-        model,
-        language,
-        device,
-      })
+      const res = await wailsApi.media.transcribe(req)
       asrResult.value = res
+      asrHasTimestamps.value = Boolean(res.has_timestamps)
       if (Array.isArray(res.segments) && res.segments.length > 0) {
         asrSegments.value = res.segments
       }
@@ -126,17 +127,14 @@ export const useVoiceStore = defineStore('voice', () => {
     }
   }
 
-  async function synthesize(text: string, voice: string, lang: string, speed: number): Promise<TTSResult | null> {
+  async function synthesize(req: TTSRequest): Promise<TTSResult | null> {
     ttsRunning.value = true
     ttsError.value = null
+    ttsWarning.value = ''
     try {
-      const res = await wailsApi.media.synthesize({
-        text,
-        voice,
-        lang,
-        speed,
-      })
+      const res = await wailsApi.media.synthesize(req)
       ttsResult.value = res
+      ttsWarning.value = res.warning || ''
       return res
     } catch (err) {
       const fe = new FrontendError(parseAppError(err))
@@ -173,10 +171,12 @@ export const useVoiceStore = defineStore('voice', () => {
     asrWarning,
     asrSegments,
     asrResult,
+    asrHasTimestamps,
     asrError,
     voices,
     ttsRunning,
     ttsResult,
+    ttsWarning,
     ttsError,
     init,
     dispose,

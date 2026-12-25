@@ -111,6 +111,10 @@ export function EnvInstallTorchPillow(arg1:string):Promise<void>;
 
 export function EnvInstallVLM(arg1:string):Promise<void>;
 
+export function EnvInstallMLXAudio(arg1:string):Promise<void>;
+
+export function EnvInstallQwenAudio(arg1:string):Promise<void>;
+
 export function ExportImportToOllama(arg1:string,arg2:string):Promise<void>;
 
 export function ExportListJobs():Promise<Array<main.ExportJobRecordDTO>>;

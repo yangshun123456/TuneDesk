@@ -54,6 +54,13 @@ export const useModelsStore = defineStore('models', () => {
   const hasFinishedDownloads = computed(() =>
     Object.values(downloads.value).some((item) => item.status !== 'running'),
   )
+  const chatModels = computed(() =>
+    localModels.value.filter(
+      (m) => !m.capability || m.capability === 'llm' || m.capability === 'vlm',
+    ),
+  )
+  const asrModels = computed(() => localModels.value.filter((m) => m.capability === 'asr'))
+  const ttsModels = computed(() => localModels.value.filter((m) => m.capability === 'tts'))
 
   function clearError(): void {
     error.value = null
@@ -333,6 +340,9 @@ export const useModelsStore = defineStore('models', () => {
   return {
     presets,
     localModels,
+    chatModels,
+    asrModels,
+    ttsModels,
     skippedModels,
     searchResults,
     searchPage,
