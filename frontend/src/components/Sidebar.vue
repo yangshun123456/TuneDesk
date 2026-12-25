@@ -2,7 +2,6 @@
 import { computed, type Component } from 'vue'
 import {
   Boxes,
-  Cpu,
   Database,
   FileDown,
   Flame,
@@ -11,6 +10,7 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-vue-next'
+import appIcon from '@/assets/appicon.png'
 import MemoryMeter from './MemoryMeter.vue'
 import { useAppStore, type WorkbenchRoute } from '@/stores/app'
 import { useEnvStore } from '@/stores/env'
@@ -61,9 +61,7 @@ function isActive(route: WorkbenchRoute): boolean {
 <template>
   <aside class="sidebar drag-region">
     <div class="brand">
-      <div class="brand-mark">
-        <Cpu :size="15" />
-      </div>
+      <img :src="appIcon" alt="MLX 工作台" class="brand-mark-img" />
       <div class="brand-text">
         <span class="brand-name">MLX 工作台</span>
         <span class="brand-sub">Apple Silicon</span>
@@ -132,16 +130,13 @@ function isActive(route: WorkbenchRoute): boolean {
   padding: 4px 8px 14px;
 }
 
-.brand-mark {
-  width: 26px;
-  height: 26px;
+.brand-mark-img {
+  width: 28px;
+  height: 28px;
   border-radius: 7px;
-  background: var(--accent);
-  color: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex-shrink: 0;
+  display: block;
+  box-shadow: 0 1px 2px rgba(10, 42, 92, 0.16);
 }
 
 .brand-text {
