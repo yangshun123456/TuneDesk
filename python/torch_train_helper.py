@@ -11,7 +11,6 @@ import json
 import math
 import os
 import random
-import re
 import shutil
 import sys
 import time
@@ -53,7 +52,33 @@ _DTYPE_ALIASES = {
     "bfloat16": "bf16",
 }
 
-_STEP_DIR_RE = re.compile(r"^step-(\d+)$")
+
+def detect_bf16_support(torch_mod: Any, provider: str) -> bool:
+    """统一探测当前 PyTorch 后端是否支持 bf16。"""
+    prov = normalize_provider(provider)
+    if prov in ("cuda", "rocm"):
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None or not bool(cuda_mod.is_available()):
+            return False
+        fn = getattr(cuda_mod, "is_bf16_supported", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    if prov == "xpu":
+        xpu_mod = getattr(torch_mod, "xpu", None)
+        if xpu_mod is None or not bool(xpu_mod.is_available()):
+            return False
+        fn = getattr(xpu_mod, "is_bf16_supported", None)
+        if not callable(fn):
+            return True
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -122,7 +147,7 @@ def resolve_dtype(provider: str, requested: str = "auto", bf16_supported: bool =
     if req == "auto":
         return "bf16" if bf16_supported else "fp16"
 
-    if req == "bf16" and prov == "cuda" and not bf16_supported:
+    if req == "bf16" and prov in ("cuda", "rocm", "xpu") and not bf16_supported:
         return "fp16"
 
     return req
@@ -313,14 +338,36 @@ def is_dml_dtype_error(exc: BaseException) -> bool:
     return any(dt in msg for dt in dtype_tokens) and any(ot in msg for ot in op_tokens)
 
 
-def _infer_start_step(resume_path: str) -> int:
-    if not resume_path:
-        return 0
-    base = os.path.basename(os.path.normpath(resume_path))
-    m = _STEP_DIR_RE.match(base)
-    if m:
-        return int(m.group(1))
-    return 0
+def validate_resume_checkpoint(resume_path: str) -> None:
+    """校验续训检查点目录及关键 PEFT 文件是否存在，无效时抛出中文 ValueError。"""
+    path = str(resume_path or "").strip()
+    if not path:
+        return
+    if not os.path.isdir(path):
+        raise ValueError(f"续训检查点目录不存在：{path}")
+    cfg_path = os.path.join(path, "adapter_config.json")
+    has_weights = os.path.isfile(os.path.join(path, "adapter_model.safetensors")) or os.path.isfile(
+        os.path.join(path, "adapter_model.bin")
+    )
+    if not os.path.isfile(cfg_path) or not has_weights:
+        raise ValueError(
+            f"续训检查点缺少必要文件（需要 adapter_config.json 与 adapter_model.safetensors/bin）：{path}"
+        )
+
+
+def resolve_resume_plan(resume_path: str, raw_iters: Any) -> Tuple[int, int]:
+    """解析续训步数计划：遵循 fork-resume 语义，校验检查点有效后在新 adapter_dir 上执行 1..iters 步。"""
+    validate_resume_checkpoint(resume_path)
+    if raw_iters is None:
+        iters = 100
+    else:
+        try:
+            iters = int(raw_iters)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"iters 必须为大于 0 的整数：{raw_iters}") from exc
+    if iters <= 0:
+        raise ValueError(f"iters 必须为大于 0 的整数，当前值：{iters}")
+    return 0, iters
 
 
 def _collect_linear_module_names(model: Any) -> List[str]:
@@ -539,7 +586,10 @@ def run_training(cfg: Dict[str, Any]) -> None:
     gpu_index = int(cfg.get("gpu_index", 0) or 0)
     requested_dtype = str(cfg.get("dtype", "auto") or "auto").strip().lower()
 
-    iters = max(1, int(cfg.get("iters", 100) or 100))
+    raw_iters = cfg["iters"] if "iters" in cfg else 100
+    resume_path = os.path.expanduser(str(cfg.get("resume_from_checkpoint", "") or "").strip())
+    start_step, end_step = resolve_resume_plan(resume_path, raw_iters)
+    iters = end_step
     batch_size = max(1, int(cfg.get("batch_size", 1) or 1))
     learning_rate = float(cfg.get("learning_rate", 2e-5) or 2e-5)
     max_seq_length = max(1, int(cfg.get("max_seq_length", 2048) or 2048))
@@ -555,7 +605,6 @@ def run_training(cfg: Dict[str, Any]) -> None:
     save_every = max(1, int(cfg.get("save_every", iters) or iters))
     val_batches = int(cfg.get("val_batches", 10) or 10)
     seed = int(cfg.get("seed", 42) or 42)
-    resume_path = os.path.expanduser(str(cfg.get("resume_from_checkpoint", "") or "").strip())
 
     if not model_path:
         raise ValueError("缺少 model_path 配置。")
@@ -583,14 +632,7 @@ def run_training(cfg: Dict[str, Any]) -> None:
     if provider in ("cuda", "rocm") and torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    bf16_supported = True
-    if provider == "cuda" and torch.cuda.is_available():
-        try:
-            bf16_supported = bool(torch.cuda.is_bf16_supported())
-        except Exception:
-            bf16_supported = False
-    elif provider in ("directml", "cpu"):
-        bf16_supported = False
+    bf16_supported = detect_bf16_support(torch, provider)
 
     active_dtype = resolve_dtype(provider, requested_dtype, bf16_supported=bf16_supported)
     if provider == "directml" and requested_dtype in ("bf16", "bfloat16"):
@@ -650,9 +692,9 @@ def run_training(cfg: Dict[str, Any]) -> None:
         if grad_checkpoint:
             _enable_grad_checkpointing(model)
 
-    if resume_path and os.path.isdir(resume_path):
+    if resume_path:
+        # 从父检查点初始化权重，并在新 adapter_dir 中执行完整的 1..iters 步（fork-resume 语义）。
         model = PeftModel.from_pretrained(model, resume_path, is_trainable=True)
-        start_step = _infer_start_step(resume_path)
     else:
         linear_names = _collect_linear_module_names(model)
         target_modules = resolve_lora_target_modules(num_layers, available_modules=linear_names)
@@ -669,7 +711,6 @@ def run_training(cfg: Dict[str, Any]) -> None:
             use_dora=(mode == "dora"),
         )
         model = get_peft_model(model, peft_cfg)
-        start_step = 0
 
     if grad_checkpoint:
         _enable_grad_checkpointing(model)
@@ -717,11 +758,6 @@ def run_training(cfg: Dict[str, Any]) -> None:
     last_ckpt_dir = ""
     last_saved_step = -1
     final_step = start_step
-
-    if start_step >= iters:
-        end_step = start_step
-    else:
-        end_step = iters
 
     for step in range(start_step + 1, end_step + 1):
         final_step = step

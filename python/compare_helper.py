@@ -167,6 +167,44 @@ def run_compare_mlx(args: argparse.Namespace) -> None:
     )
 
 
+def detect_bf16_support(torch_mod: Any, provider: str) -> bool:
+    """统一探测当前 PyTorch 后端是否支持 bf16。"""
+    prov = (provider or "").strip().lower()
+    if prov in ("cuda", "rocm"):
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None or not bool(cuda_mod.is_available()):
+            return False
+        fn = getattr(cuda_mod, "is_bf16_supported", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    if prov == "xpu":
+        xpu_mod = getattr(torch_mod, "xpu", None)
+        if xpu_mod is None or not bool(xpu_mod.is_available()):
+            return False
+        fn = getattr(xpu_mod, "is_bf16_supported", None)
+        if not callable(fn):
+            return True
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
+def resolve_torch_dtype(torch_mod: Any, provider: str) -> Any:
+    """根据统一 bf16 探测结果返回对比推理 dtype。"""
+    prov = (provider or "cpu").strip().lower()
+    if prov == "cpu":
+        return torch_mod.float32
+    if prov == "directml":
+        return torch_mod.float16
+    return torch_mod.bfloat16 if detect_bf16_support(torch_mod, prov) else torch_mod.float16
+
+
 def _resolve_torch_device(torch_mod: Any, provider: str, gpu_index: int) -> Tuple[Any, str]:
     prov = (provider or "").strip().lower()
     idx = max(0, int(gpu_index or 0))
@@ -202,17 +240,7 @@ def run_compare_torch(args: argparse.Namespace) -> None:
     adapter_path = os.path.expanduser(args.adapter.strip()) if args.adapter else None
     device, provider = _resolve_torch_device(torch, args.provider, args.gpu_index)
 
-    if provider == "cpu":
-        torch_dtype = torch.float32
-    elif provider == "directml":
-        torch_dtype = torch.float16
-    elif provider == "cuda" and torch.cuda.is_available():
-        try:
-            torch_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        except Exception:
-            torch_dtype = torch.float16
-    else:
-        torch_dtype = torch.float16
+    torch_dtype = resolve_torch_dtype(torch, provider)
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
     if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:

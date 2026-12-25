@@ -147,6 +147,80 @@ def format_completion_response(
     }
 
 
+def validate_chat_messages(messages: Any) -> Optional[str]:
+    """校验 /v1/chat/completions 的 messages 数组，合法返回 None，否则返回中文错误信息。"""
+    if not isinstance(messages, list) or len(messages) == 0:
+        return "messages 必须为非空数组。"
+    for idx, item in enumerate(messages):
+        if not isinstance(item, dict):
+            return f"messages[{idx}] 必须为 JSON 对象。"
+    return None
+
+
+class CancelEventStoppingCriteria:
+    """基于 threading.Event 的停止条件（纯标准库，便于零依赖单元测试）。"""
+
+    def __init__(self, stop_event: threading.Event):
+        self.stop_event = stop_event
+
+    def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+        del input_ids, scores, kwargs
+        return self.stop_event.is_set()
+
+
+def build_hf_stopping_criteria(
+    stop_event: threading.Event,
+    stopping_criteria_base: Any,
+    stopping_criteria_list_cls: Any,
+) -> Any:
+    """构造可传入 transformers model.generate 的 StoppingCriteriaList 实例。"""
+    delegate = CancelEventStoppingCriteria(stop_event)
+
+    class _EventCriteria(stopping_criteria_base):  # type: ignore[misc,valid-type]
+        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+            return delegate(input_ids, scores, **kwargs)
+
+    return stopping_criteria_list_cls([_EventCriteria()])
+
+
+def detect_bf16_support(torch_mod: Any, provider: str) -> bool:
+    """统一探测当前 PyTorch 后端是否支持 bf16。"""
+    prov = (provider or "").strip().lower()
+    if prov in ("cuda", "rocm"):
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None or not bool(cuda_mod.is_available()):
+            return False
+        fn = getattr(cuda_mod, "is_bf16_supported", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    if prov == "xpu":
+        xpu_mod = getattr(torch_mod, "xpu", None)
+        if xpu_mod is None or not bool(xpu_mod.is_available()):
+            return False
+        fn = getattr(xpu_mod, "is_bf16_supported", None)
+        if not callable(fn):
+            return True
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
+
+
+def resolve_torch_dtype(torch_mod: Any, provider: str) -> Any:
+    """根据统一 bf16 探测结果返回推理 dtype。"""
+    prov = (provider or "cpu").strip().lower()
+    if prov == "cpu":
+        return torch_mod.float32
+    if prov == "directml":
+        return torch_mod.float16
+    return torch_mod.bfloat16 if detect_bf16_support(torch_mod, prov) else torch_mod.float16
+
+
 def _resolve_device(torch_mod: Any, provider: str, gpu_index: int) -> Tuple[Any, str]:
     prov = (provider or "cpu").strip().lower()
     idx = max(0, int(gpu_index or 0))
@@ -164,25 +238,23 @@ def _resolve_device(torch_mod: Any, provider: str, gpu_index: int) -> Tuple[Any,
 class _TorchModelState:
     def __init__(self, model_path: str, adapter_path: str, provider: str, gpu_index: int, model_id: str):
         import torch  # type: ignore
-        from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer  # type: ignore
+        from transformers import (  # type: ignore
+            AutoModelForCausalLM,
+            AutoTokenizer,
+            StoppingCriteria,
+            StoppingCriteriaList,
+            TextIteratorStreamer,
+        )
 
         self.torch = torch
         self.TextIteratorStreamer = TextIteratorStreamer
+        self.StoppingCriteria = StoppingCriteria
+        self.StoppingCriteriaList = StoppingCriteriaList
         self.model_id = model_id
         self.lock = threading.Lock()
 
         self.device, self.provider = _resolve_device(torch, provider, gpu_index)
-        if self.provider == "cpu":
-            self.dtype = torch.float32
-        elif self.provider == "directml":
-            self.dtype = torch.float16
-        elif self.provider == "cuda" and torch.cuda.is_available():
-            try:
-                self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-            except Exception:
-                self.dtype = torch.float16
-        else:
-            self.dtype = torch.float16
+        self.dtype = resolve_torch_dtype(torch, self.provider)
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
         if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
@@ -298,8 +370,9 @@ def _make_handler(state: _TorchModelState):
                 return
 
             messages = req.get("messages")
-            if not isinstance(messages, list) or len(messages) == 0:
-                self._send_error(400, "messages 必须为非空数组。")
+            msg_err = validate_chat_messages(messages)
+            if msg_err:
+                self._send_error(400, msg_err)
                 return
 
             stream = bool(req.get("stream", False))
@@ -361,47 +434,69 @@ def _make_handler(state: _TorchModelState):
             model_id: str,
             created: int,
         ) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Connection", "close")
-            self.end_headers()
-
             def _write_sse(chunk: str) -> None:
                 self.wfile.write(chunk.encode("utf-8"))
                 self.wfile.flush()
 
-            _write_sse(format_sse_chunk(completion_id, model_id, created, role="assistant"))
-
             gen_error: List[BaseException] = []
-            streamer = state.TextIteratorStreamer(
-                state.tokenizer,
-                skip_prompt=True,
-                skip_special_tokens=True,
-            )
+            stop_event = threading.Event()
+            headers_sent = False
+            thread: Optional[threading.Thread] = None
 
             with state.lock:
-                inputs, _ = state.prepare_inputs(messages)
-                gen_kwargs = state.build_gen_kwargs(req, {**inputs, "streamer": streamer})
+                # 先完成输入准备与参数校验，失败时仍可返回标准 HTTP 500 JSON，避免提前提交 200 SSE 响应头。
+                try:
+                    inputs, _ = state.prepare_inputs(messages)
+                    streamer = state.TextIteratorStreamer(
+                        state.tokenizer,
+                        skip_prompt=True,
+                        skip_special_tokens=True,
+                    )
+                    stopping_criteria = build_hf_stopping_criteria(
+                        stop_event,
+                        state.StoppingCriteria,
+                        state.StoppingCriteriaList,
+                    )
+                    gen_kwargs = state.build_gen_kwargs(
+                        req,
+                        {
+                            **inputs,
+                            "streamer": streamer,
+                            "stopping_criteria": stopping_criteria,
+                        },
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[torch_server_helper] 流式输入准备失败: {type(exc).__name__}: {exc}\n")
+                    self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
+                    return
 
-                def _worker() -> None:
-                    try:
-                        with state.torch.inference_mode():
-                            state.model.generate(**gen_kwargs)
-                    except BaseException as exc:
-                        gen_error.append(exc)
-                        streamer.end()
-
-                thread = threading.Thread(target=_worker, daemon=True)
-                thread.start()
-
-                accumulated = ""
-                emitted_len = 0
-                max_stop_len = max((len(s) for s in stop_strings), default=0)
-                stopped = False
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                headers_sent = True
 
                 try:
+                    _write_sse(format_sse_chunk(completion_id, model_id, created, role="assistant"))
+
+                    def _worker() -> None:
+                        try:
+                            with state.torch.inference_mode():
+                                state.model.generate(**gen_kwargs)
+                        except BaseException as exc:
+                            gen_error.append(exc)
+                            streamer.end()
+
+                    thread = threading.Thread(target=_worker, daemon=True)
+                    thread.start()
+
+                    accumulated = ""
+                    emitted_len = 0
+                    max_stop_len = max((len(s) for s in stop_strings), default=0)
+                    stopped = False
+
                     for piece in streamer:
                         if not piece:
                             continue
@@ -413,6 +508,7 @@ def _make_handler(state: _TorchModelState):
                                 if tail:
                                     _write_sse(format_sse_chunk(completion_id, model_id, created, content=tail))
                                 stopped = True
+                                stop_event.set()
                                 break
                             safe_end = max(emitted_len, len(accumulated) - max_stop_len)
                             if safe_end > emitted_len:
@@ -438,20 +534,30 @@ def _make_handler(state: _TorchModelState):
                                 content=accumulated[emitted_len:],
                             )
                         )
+                except (BrokenPipeError, ConnectionResetError):
+                    stop_event.set()
+                    return
+                except Exception as exc:
+                    stop_event.set()
+                    gen_error.append(exc)
                 finally:
-                    thread.join(timeout=5.0)
+                    # 必须在持有 state.lock 的前提下通知生成线程停止并等待其彻底退出，避免并发调用 model.generate。
+                    stop_event.set()
+                    if thread is not None:
+                        thread.join()
 
-            if gen_error:
+            if headers_sent and gen_error:
                 err = gen_error[0]
-                sys.stderr.write(f"[torch_server_helper] 流式生成线程异常: {err}\n")
+                sys.stderr.write(f"[torch_server_helper] 流式生成异常: {err}\n")
                 _write_sse(
                     f"data: {json.dumps({'error': {'message': f'{type(err).__name__}: {err}', 'type': 'server_error'}}, ensure_ascii=False)}\n\n"
                 )
                 _write_sse(SSE_DONE)
                 return
 
-            _write_sse(format_sse_chunk(completion_id, model_id, created, finish_reason="stop"))
-            _write_sse(SSE_DONE)
+            if headers_sent:
+                _write_sse(format_sse_chunk(completion_id, model_id, created, finish_reason="stop"))
+                _write_sse(SSE_DONE)
 
     return Handler
 

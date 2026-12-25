@@ -286,6 +286,81 @@ class TorchTrainHelperTests(unittest.TestCase):
         self.assertTrue(th.is_dml_dtype_error(RuntimeError("float16 unsupported operator")))
         self.assertFalse(th.is_dml_dtype_error(RuntimeError("out of memory")))
 
+    def test_resume_validation_and_fork_resume_plan(self):
+        import torch_train_helper as th
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = os.path.join(tmp, "does-not-exist")
+            with self.assertRaises(ValueError) as ctx:
+                th.validate_resume_checkpoint(missing_dir)
+            self.assertIn("不存在", str(ctx.exception))
+
+            incomplete_dir = os.path.join(tmp, "incomplete")
+            os.makedirs(incomplete_dir)
+            with open(os.path.join(incomplete_dir, "adapter_config.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with self.assertRaises(ValueError) as ctx:
+                th.validate_resume_checkpoint(incomplete_dir)
+            self.assertIn("缺少必要文件", str(ctx.exception))
+
+            valid_dir = os.path.join(tmp, "step-200")
+            os.makedirs(valid_dir)
+            with open(os.path.join(valid_dir, "adapter_config.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(os.path.join(valid_dir, "adapter_model.safetensors"), "wb") as f:
+                f.write(b"ok")
+
+            # fork-resume 语义：即使父目录名为 step-200 且 iters=50，仍从 step=1 起执行 50 步。
+            start_step, end_step = th.resolve_resume_plan(valid_dir, 50)
+            self.assertEqual((start_step, end_step), (0, 50))
+
+            with self.assertRaises(ValueError):
+                th.resolve_resume_plan(valid_dir, 0)
+            with self.assertRaises(ValueError):
+                th.resolve_resume_plan(valid_dir, -5)
+
+    def test_unified_bf16_detection(self):
+        import compare_helper
+        import torch_server_helper as ts
+        import torch_train_helper as th
+
+        # cuda/rocm 均读取 torch.cuda.is_bf16_supported()；xpu 无 API 时默认 True，返回 False 时为 False。
+        torch_rocm_bf16 = types.SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            cuda=types.SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+            xpu=types.SimpleNamespace(is_available=lambda: True),
+        )
+        torch_no_bf16 = types.SimpleNamespace(
+            bfloat16="bf16",
+            float16="fp16",
+            float32="fp32",
+            cuda=types.SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: False),
+            xpu=types.SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: False),
+        )
+
+        for mod in (th, compare_helper, ts):
+            self.assertTrue(mod.detect_bf16_support(torch_rocm_bf16, "cuda"))
+            self.assertTrue(mod.detect_bf16_support(torch_rocm_bf16, "rocm"))
+            self.assertTrue(mod.detect_bf16_support(torch_rocm_bf16, "xpu"))
+            self.assertFalse(mod.detect_bf16_support(torch_rocm_bf16, "directml"))
+            self.assertFalse(mod.detect_bf16_support(torch_rocm_bf16, "cpu"))
+
+            self.assertFalse(mod.detect_bf16_support(torch_no_bf16, "cuda"))
+            self.assertFalse(mod.detect_bf16_support(torch_no_bf16, "rocm"))
+            self.assertFalse(mod.detect_bf16_support(torch_no_bf16, "xpu"))
+
+        self.assertEqual(compare_helper.resolve_torch_dtype(torch_rocm_bf16, "rocm"), "bf16")
+        self.assertEqual(ts.resolve_torch_dtype(torch_rocm_bf16, "rocm"), "bf16")
+        self.assertEqual(compare_helper.resolve_torch_dtype(torch_no_bf16, "rocm"), "fp16")
+        self.assertEqual(ts.resolve_torch_dtype(torch_no_bf16, "rocm"), "fp16")
+        self.assertEqual(compare_helper.resolve_torch_dtype(torch_rocm_bf16, "cpu"), "fp32")
+        self.assertEqual(ts.resolve_torch_dtype(torch_rocm_bf16, "directml"), "fp16")
+
+        self.assertEqual(th.resolve_dtype("rocm", "bf16", bf16_supported=False), "fp16")
+        self.assertEqual(th.resolve_dtype("xpu", "bf16", bf16_supported=False), "fp16")
+
 
 class TorchFuseHelperTests(unittest.TestCase):
     def test_normalize_fuse_dtype(self):
@@ -383,6 +458,32 @@ class TorchServerHelperTests(unittest.TestCase):
         trimmed, hit = ts.apply_stop_strings("hello world<END>tail", ["<END>"])
         self.assertEqual(trimmed, "hello world")
         self.assertTrue(hit)
+
+    def test_validate_chat_messages_and_stopping_criteria(self):
+        import threading
+        import torch_server_helper as ts
+
+        self.assertIsNotNone(ts.validate_chat_messages(None))
+        self.assertIsNotNone(ts.validate_chat_messages([]))
+        self.assertIsNotNone(ts.validate_chat_messages(["not-a-dict"]))
+        self.assertIsNotNone(ts.validate_chat_messages([{"role": "user", "content": "ok"}, 123]))
+        self.assertIsNone(ts.validate_chat_messages([{"role": "user", "content": "hi"}]))
+
+        ev = threading.Event()
+        criteria = ts.CancelEventStoppingCriteria(ev)
+        self.assertFalse(criteria(None, None))
+        ev.set()
+        self.assertTrue(criteria(None, None))
+
+        class _BaseCriteria:
+            pass
+
+        hf_list = ts.build_hf_stopping_criteria(ev, _BaseCriteria, list)
+        self.assertEqual(len(hf_list), 1)
+        self.assertIsInstance(hf_list[0], _BaseCriteria)
+        self.assertTrue(hf_list[0](None, None))
+        ev.clear()
+        self.assertFalse(hf_list[0](None, None))
 
 
 if __name__ == "__main__":
