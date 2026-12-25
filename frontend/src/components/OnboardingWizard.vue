@@ -12,7 +12,7 @@ import {
 } from 'lucide-vue-next'
 import ErrorCard from './ErrorCard.vue'
 import LogPanel from './LogPanel.vue'
-import { formatMemoryTier, formatUVSource } from '@/lib/format'
+import { formatMemoryTier, formatProviderLabel, formatUVSource } from '@/lib/format'
 import { EVENTS, onEvent, type LogLine, type TaskLogEventPayload } from '@/lib/wails'
 import { useAppStore } from '@/stores/app'
 import { useEnvStore } from '@/stores/env'
@@ -33,6 +33,10 @@ const step = ref<1 | 2 | 3>(1)
 const hfMode = ref<'mirror' | 'official' | 'custom'>('mirror')
 const customHfEndpoint = ref('')
 const pypiMode = ref<'tsinghua' | 'default'>('tsinghua')
+const preferredProvider = ref('')
+const preferredGpuIndex = ref(-1)
+const experimentalQlora = ref(false)
+const pytorchIndexUrl = ref('')
 const installLogs = ref<LogLine[]>([])
 const ackUnsupported = ref(false)
 const saving = ref(false)
@@ -42,6 +46,17 @@ let unsubLog: (() => void) | null = null
 const TSINGHUA_PYPI_URL = 'https://pypi.tuna.tsinghua.edu.cn/simple'
 const HF_MIRROR = 'https://hf-mirror.com'
 const HF_OFFICIAL = 'https://huggingface.co'
+
+const venvName = computed(() => (envStore.isTorch ? 'torch-venv' : 'mlx-venv'))
+const isDirectML = computed(() => envStore.isTorch && envStore.provider === 'directml')
+const showExperimentalQLoRA = computed(() => {
+  if (!envStore.isTorch) return false
+  const eff = (preferredProvider.value || envStore.provider || '').toLowerCase()
+  return eff === 'xpu' || eff === 'rocm'
+})
+const hasDirectMLWarningInCaps = computed(() =>
+  Boolean(envStore.capabilities?.warnings?.some((w) => w.includes('DirectML'))),
+)
 
 const resolvedHfEndpoint = computed(() => {
   if (hfMode.value === 'mirror') return HF_MIRROR
@@ -70,6 +85,11 @@ function hydrateMirrors(): void {
 
   const py = (cfg.pypi_mirror || '').trim()
   pypiMode.value = py === 'default' ? 'default' : 'tsinghua'
+  preferredProvider.value = cfg.preferred_provider || ''
+  preferredGpuIndex.value =
+    typeof cfg.preferred_gpu_index === 'number' ? cfg.preferred_gpu_index : -1
+  experimentalQlora.value = Boolean(cfg.experimental_qlora)
+  pytorchIndexUrl.value = cfg.pytorch_index_url || ''
 }
 
 watch(
@@ -114,8 +134,15 @@ async function saveMirrorAndNext(): Promise<void> {
       ...appStore.settings,
       hf_endpoint: resolvedHfEndpoint.value,
       pypi_mirror: resolvedPypiMirror.value,
+      preferred_provider: envStore.isTorch ? preferredProvider.value : appStore.settings.preferred_provider,
+      preferred_gpu_index: envStore.isTorch ? Number(preferredGpuIndex.value) : appStore.settings.preferred_gpu_index,
+      experimental_qlora: envStore.isTorch ? experimentalQlora.value : appStore.settings.experimental_qlora,
+      pytorch_index_url: envStore.isTorch ? pytorchIndexUrl.value.trim() : appStore.settings.pytorch_index_url,
     })
     if (ok) {
+      if (envStore.isTorch) {
+        await envStore.detect()
+      }
       step.value = 3
     }
   } finally {
@@ -123,9 +150,9 @@ async function saveMirrorAndNext(): Promise<void> {
   }
 }
 
-async function handleInstallMLX(): Promise<void> {
+async function handleInstallRuntime(): Promise<void> {
   installLogs.value = []
-  await envStore.installMLX(resolvedPypiMirror.value, false)
+  await envStore.installRuntime(resolvedPypiMirror.value, false)
 }
 
 async function handleFinish(): Promise<void> {
@@ -139,6 +166,10 @@ async function handleFinish(): Promise<void> {
       ...appStore.settings,
       hf_endpoint: resolvedHfEndpoint.value,
       pypi_mirror: resolvedPypiMirror.value,
+      preferred_provider: envStore.isTorch ? preferredProvider.value : appStore.settings.preferred_provider,
+      preferred_gpu_index: envStore.isTorch ? Number(preferredGpuIndex.value) : appStore.settings.preferred_gpu_index,
+      experimental_qlora: envStore.isTorch ? experimentalQlora.value : appStore.settings.experimental_qlora,
+      pytorch_index_url: envStore.isTorch ? pytorchIndexUrl.value.trim() : appStore.settings.pytorch_index_url,
       onboarding_done: true,
     })
     if (ok) {
@@ -170,13 +201,15 @@ async function handleSkipLater(): Promise<void> {
             <Cpu :size="15" />
           </div>
           <div>
-            <h3 class="modal-title">欢迎使用 MLX 工作台</h3>
+            <h3 class="modal-title">{{ envStore.isTorch ? '欢迎使用本地微调工作台' : '欢迎使用 MLX 工作台' }}</h3>
             <p class="section-sub">完成 3 步环境准备，即可开始本地微调与导出</p>
           </div>
         </div>
         <div class="wizard-steps">
           <span class="step-pill" :class="{ active: step === 1, done: step > 1 }">1 硬件检测</span>
-          <span class="step-pill" :class="{ active: step === 2, done: step > 2 }">2 镜像源</span>
+          <span class="step-pill" :class="{ active: step === 2, done: step > 2 }">
+            {{ envStore.isTorch ? '2 后端与镜像源' : '2 镜像源' }}
+          </span>
           <span class="step-pill" :class="{ active: step === 3 }">3 安装环境</span>
         </div>
       </div>
@@ -191,29 +224,90 @@ async function handleSkipLater(): Promise<void> {
             <AlertTriangle :size="16" class="banner-icon" />
             <div class="banner-content">
               <strong>当前设备架构不受支持（{{ envStore.status.arch }}）</strong>
-              <div>
+              <div v-if="envStore.isTorch">
+                Windows PyTorch 运行环境仅支持 64 位 x86_64（amd64）系统。你可以仅以只读方式浏览界面或历史记录。
+              </div>
+              <div v-else>
                 MLX 训练与推理依赖 Apple Silicon（M1 / M2 / M3 / M4，arm64 架构）。你可以仅以只读方式浏览界面或历史记录。
               </div>
               <label class="checkbox-label ack-check">
                 <input v-model="ackUnsupported" type="checkbox" />
-                <span>我已了解当前设备不支持 MLX 训练，仅查看环境与历史数据</span>
+                <span>我已了解当前设备不支持本地训练，仅查看环境与历史数据</span>
               </label>
             </div>
           </div>
 
+          <div v-if="envStore.providerMismatch" class="banner banner-warn">
+            <AlertTriangle :size="16" class="banner-icon" />
+            <div class="banner-content">
+              <strong>已安装的计算后端与当前选择不一致</strong>
+              <div>
+                当前选择：{{ formatProviderLabel(envStore.provider) }}，已安装
+                <code>{{ venvName }}</code>：{{ formatProviderLabel(envStore.status?.installed_provider || '') }}。
+                请在后续步骤重新安装/重建 <code>{{ venvName }}</code>。
+              </div>
+            </div>
+          </div>
+
+          <div v-if="isDirectML && !hasDirectMLWarningInCaps" class="banner banner-warn">
+            <AlertTriangle :size="16" class="banner-icon" />
+            <div class="banner-content">
+              <strong>DirectML 轻量兜底风险提示</strong>
+              <div>
+                建议 0.5B–3B 小模型 LoRA，速度较慢；不支持 bitsandbytes QLoRA，且不代表官方 Windows ROCm 支持。
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-for="w in envStore.isTorch ? envStore.capabilities?.warnings || [] : []"
+            :key="w"
+            class="banner banner-warn"
+          >
+            <AlertTriangle :size="16" class="banner-icon" />
+            <div class="banner-content">{{ w }}</div>
+          </div>
+
           <div class="kpi-strip">
             <div class="kpi-card">
-              <div class="kpi-label">芯片型号</div>
-              <div class="kpi-value kpi-sm">{{ envStore.status?.chip_name || '检测中…' }}</div>
-              <div class="kpi-sub">架构：{{ envStore.status?.arch || '—' }}</div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">统一内存</div>
-              <div class="kpi-value">
-                {{ envStore.status ? `${envStore.status.total_mem_gb.toFixed(0)} GB` : '—' }}
+              <div class="kpi-label">{{ envStore.isTorch ? 'GPU / 设备' : '芯片型号' }}</div>
+              <div class="kpi-value kpi-sm">
+                {{
+                  envStore.isTorch
+                    ? envStore.status?.selected_gpu?.name || envStore.status?.chip_name || '检测中…'
+                    : envStore.status?.chip_name || '检测中…'
+                }}
               </div>
               <div class="kpi-sub">
-                {{ envStore.status ? formatMemoryTier(envStore.status.memory_tier) : '—' }}
+                <template v-if="envStore.isTorch">
+                  后端：{{ formatProviderLabel(envStore.provider) }} · {{ envStore.status?.arch || '—' }}
+                </template>
+                <template v-else>架构：{{ envStore.status?.arch || '—' }}</template>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">
+                {{ envStore.isTorch ? (envStore.vramGB > 0 ? '显存（VRAM）' : '系统内存') : '统一内存' }}
+              </div>
+              <div class="kpi-value">
+                <template v-if="envStore.isTorch && envStore.vramGB > 0">
+                  {{ envStore.vramGB.toFixed(1) }} GB
+                </template>
+                <template v-else>
+                  {{ envStore.status ? `${envStore.status.total_mem_gb.toFixed(0)} GB` : '—' }}
+                </template>
+              </div>
+              <div class="kpi-sub">
+                <template v-if="envStore.isTorch && envStore.vramGB > 0">
+                  {{
+                    envStore.status?.selected_gpu?.vram_uncertain
+                      ? '显存为系统估算值'
+                      : `系统内存 ${envStore.status?.total_mem_gb.toFixed(0) || '—'} GB`
+                  }}
+                </template>
+                <template v-else>
+                  {{ envStore.status ? formatMemoryTier(envStore.status.memory_tier) : '—' }}
+                </template>
               </div>
             </div>
             <div class="kpi-card">
@@ -221,7 +315,12 @@ async function handleSkipLater(): Promise<void> {
               <div class="kpi-value">
                 {{ envStore.status ? `${envStore.status.free_disk_gb.toFixed(0)} GB` : '—' }}
               </div>
-              <div class="kpi-sub">建议保留 30 GB 以上</div>
+              <div class="kpi-sub">
+                <template v-if="envStore.isTorch && envStore.capabilities?.required_free_disk_gb">
+                  建议保留 ≥ {{ envStore.capabilities.required_free_disk_gb }} GB
+                </template>
+                <template v-else>建议保留 30 GB 以上</template>
+              </div>
             </div>
           </div>
 
@@ -238,12 +337,26 @@ async function handleSkipLater(): Promise<void> {
               </div>
             </div>
             <div class="status-row">
-              <span class="status-label">独立 MLX 虚拟环境（mlx-venv）</span>
-              <span class="badge" :class="envStore.mlxReady ? 'badge-ok' : 'badge-warn'">
-                {{ envStore.mlxReady ? '已就绪' : '待安装' }}
+              <span class="status-label">
+                {{ envStore.isTorch ? '独立 PyTorch 虚拟环境（torch-venv）' : '独立 MLX 虚拟环境（mlx-venv）' }}
+              </span>
+              <span class="badge" :class="envStore.runtimeReady ? 'badge-ok' : 'badge-warn'">
+                {{ envStore.runtimeReady ? '已就绪' : '待安装' }}
               </span>
             </div>
-            <div v-if="envStore.status?.mlx_lm_version" class="status-row">
+            <div v-if="envStore.isTorch" class="status-row">
+              <span class="status-label">llama-server（GGUF 对话推理）</span>
+              <span class="badge" :class="envStore.llamaServerPath ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.llamaServerPath ? '已检测到' : '未检测到（可选）' }}
+              </span>
+            </div>
+            <div v-if="envStore.isTorch && envStore.status?.torch_version" class="status-row">
+              <span class="status-label">已安装组件版本</span>
+              <span class="path-text tabular-nums">
+                torch {{ envStore.status.torch_version }} · {{ formatProviderLabel(envStore.status.installed_provider || envStore.provider) }}
+              </span>
+            </div>
+            <div v-else-if="!envStore.isTorch && envStore.status?.mlx_lm_version" class="status-row">
               <span class="status-label">已安装组件版本</span>
               <span class="path-text tabular-nums">
                 mlx-lm {{ envStore.status.mlx_lm_version }} · mlx {{ envStore.status.mlx_version }}
@@ -264,8 +377,46 @@ async function handleSkipLater(): Promise<void> {
           </div>
         </template>
 
-        <!-- 步骤 2：镜像源选择 -->
+        <!-- 步骤 2：后端与镜像源选择 -->
         <template v-else-if="step === 2">
+          <div v-if="envStore.isTorch" class="form-grid-2">
+            <div class="form-field">
+              <label class="field-label">计算后端（Provider）</label>
+              <select v-model="preferredProvider" class="select">
+                <option value="">自动推荐（当前：{{ formatProviderLabel(envStore.provider) }}）</option>
+                <option value="cuda">CUDA（NVIDIA 显卡）</option>
+                <option value="xpu">Intel XPU（Arc / Core Ultra）</option>
+                <option value="rocm">AMD ROCm（仅官方 Win11 支持型号）</option>
+                <option value="directml">DirectML（通用兜底，建议 0.5B–3B）</option>
+                <option value="cpu">CPU 模式（仅流程验证）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label class="field-label">目标 GPU 设备</label>
+              <select v-model.number="preferredGpuIndex" class="select">
+                <option :value="-1">自动选择首选 GPU</option>
+                <option v-for="gpu in envStore.gpuCandidates" :key="gpu.index" :value="gpu.index">
+                  #{{ gpu.index }} {{ gpu.name }}（{{ gpu.vram_gb > 0 ? `${gpu.vram_gb.toFixed(1)} GB` : '显存未知' }}）
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="envStore.isTorch" class="form-field">
+            <label class="field-label">PyTorch Wheel 索引源（可选覆盖）</label>
+            <input
+              v-model="pytorchIndexUrl"
+              type="text"
+              class="input font-mono"
+              placeholder="留空自动匹配当前后端默认官方源"
+            />
+          </div>
+
+          <label v-if="showExperimentalQLoRA" class="checkbox-label">
+            <input v-model="experimentalQlora" type="checkbox" />
+            <span>启用实验性 QLoRA（仅 XPU / ROCm 可选，可能存在驱动兼容性风险）</span>
+          </label>
+
           <div class="form-field">
             <span class="field-label">Hugging Face 下载源</span>
             <div class="radio-cards">
@@ -321,13 +472,27 @@ async function handleSkipLater(): Promise<void> {
           </div>
         </template>
 
-        <!-- 步骤 3：一键安装 mlx-venv -->
+        <!-- 步骤 3：一键安装运行时环境 -->
         <template v-else>
-          <div v-if="envStore.mlxReady" class="banner banner-ok">
+          <div v-if="envStore.providerMismatch" class="banner banner-warn">
+            <AlertTriangle :size="16" class="banner-icon" />
+            <div class="banner-content">
+              <strong>检测到计算后端变更，建议重建 {{ venvName }}</strong>
+              <div>
+                目标后端为 {{ formatProviderLabel(envStore.provider) }}，当前已安装为
+                {{ formatProviderLabel(envStore.status?.installed_provider || '') }}。
+              </div>
+            </div>
+          </div>
+          <div v-else-if="envStore.runtimeReady" class="banner banner-ok">
             <CheckCircle2 :size="16" class="banner-icon" />
             <div class="banner-content">
-              <strong>MLX 独立运行环境已就绪</strong>
-              <div>
+              <strong>{{ envStore.isTorch ? 'PyTorch 独立运行环境已就绪' : 'MLX 独立运行环境已就绪' }}</strong>
+              <div v-if="envStore.isTorch">
+                Python {{ envStore.status?.python_version }} · PyTorch {{ envStore.status?.torch_version }} ·
+                {{ formatProviderLabel(envStore.status?.installed_provider || envStore.provider) }}
+              </div>
+              <div v-else>
                 Python {{ envStore.status?.python_version }} · mlx {{ envStore.status?.mlx_version }} · mlx-lm
                 {{ envStore.status?.mlx_lm_version }}
               </div>
@@ -336,7 +501,11 @@ async function handleSkipLater(): Promise<void> {
           <div v-else class="banner banner-info">
             <Download :size="16" class="banner-icon" />
             <div class="banner-content">
-              将使用 <strong>uv</strong> 创建独立隔离环境 <code>mlx-venv</code>，不会改动系统 Python。首次安装通常需要 1～3 分钟。
+              将使用 <strong>uv</strong> 创建独立隔离环境 <code>{{ venvName }}</code>，不会改动系统 Python。
+              <template v-if="envStore.isTorch && envStore.capabilities?.install_size_hint_gb">
+                预计下载安装体积 {{ envStore.capabilities.install_size_hint_gb }}。
+              </template>
+              <template v-else>首次安装通常需要 1～3 分钟。</template>
             </div>
           </div>
 
@@ -344,18 +513,20 @@ async function handleSkipLater(): Promise<void> {
             <button
               type="button"
               class="btn btn-primary"
-              :disabled="envStore.installingMLX || !envStore.archSupported"
-              @click="handleInstallMLX"
+              :disabled="envStore.installingRuntime || !envStore.archSupported"
+              @click="handleInstallRuntime"
             >
-              <Loader2 v-if="envStore.installingMLX" :size="14" class="spin" />
+              <Loader2 v-if="envStore.installingRuntime" :size="14" class="spin" />
               <Download v-else :size="14" />
               <span>
                 {{
-                  envStore.installingMLX
-                    ? '正在安装 mlx-venv…'
-                    : envStore.mlxReady
-                      ? '重新验证安装'
-                      : '一键安装 mlx-venv'
+                  envStore.installingRuntime
+                    ? `正在安装 ${venvName}…`
+                    : envStore.providerMismatch
+                      ? `重建 ${venvName}`
+                      : envStore.runtimeReady
+                        ? '重新验证安装'
+                        : `一键安装 ${venvName}`
                 }}
               </span>
             </button>
@@ -373,7 +544,7 @@ async function handleSkipLater(): Promise<void> {
           <LogPanel
             :logs="installLogs"
             title="环境安装实时日志"
-            empty-text="点击「一键安装 mlx-venv」后将在此实时显示下载与安装进度。"
+            :empty-text="`点击「一键安装 ${venvName}」后将在此实时显示下载与安装进度。`"
             max-height="230px"
             show-clear
             @clear="installLogs = []"
@@ -385,7 +556,7 @@ async function handleSkipLater(): Promise<void> {
         <button
           type="button"
           class="btn btn-ghost"
-          :disabled="!canSkip || envStore.installingMLX || saving"
+          :disabled="!canSkip || envStore.installingRuntime || saving"
           @click="handleSkipLater"
         >
           稍后在环境设置配置
@@ -396,7 +567,7 @@ async function handleSkipLater(): Promise<void> {
             v-if="step > 1"
             type="button"
             class="btn btn-secondary"
-            :disabled="envStore.installingMLX || saving"
+            :disabled="envStore.installingRuntime || saving"
             @click="step = step === 3 ? 2 : 1"
           >
             <ArrowLeft :size="13" />
@@ -410,7 +581,7 @@ async function handleSkipLater(): Promise<void> {
             :disabled="!envStore.archSupported"
             @click="step = 2"
           >
-            <span>下一步：选择镜像源</span>
+            <span>{{ envStore.isTorch ? '下一步：后端与镜像源' : '下一步：选择镜像源' }}</span>
             <ArrowRight :size="13" />
           </button>
 
@@ -429,7 +600,7 @@ async function handleSkipLater(): Promise<void> {
             v-else
             type="button"
             class="btn btn-primary"
-            :disabled="!envStore.mlxReady || envStore.installingMLX || saving"
+            :disabled="!envStore.runtimeReady || envStore.providerMismatch || envStore.installingRuntime || saving"
             @click="handleFinish"
           >
             <CheckCircle2 :size="14" />

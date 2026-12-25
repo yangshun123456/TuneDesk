@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
+  AlertTriangle,
   Download,
   FileArchive,
   FolderPlus,
@@ -15,7 +16,12 @@ import {
 } from 'lucide-vue-next'
 import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
-import { formatMemoryTier, formatTokenSource, formatUVSource } from '@/lib/format'
+import {
+  formatMemoryTier,
+  formatProviderLabel,
+  formatTokenSource,
+  formatUVSource,
+} from '@/lib/format'
 import {
   EVENTS,
   onEvent,
@@ -42,12 +48,27 @@ const form = ref<Settings>({
   custom_uv_path: '',
   default_port: 8080,
   onboarding_done: true,
+  preferred_provider: '',
+  preferred_gpu_index: -1,
+  experimental_qlora: false,
+  pytorch_index_url: '',
 })
 const saving = ref(false)
 const newToken = ref('')
 const savingToken = ref(false)
 const deleteTokenOpen = ref(false)
 const installLogs = ref<LogLine[]>([])
+
+const venvName = computed(() => (envStore.isTorch ? 'torch-venv' : 'mlx-venv'))
+const isDirectML = computed(() => envStore.isTorch && envStore.provider === 'directml')
+const showExperimentalQLoRA = computed(() => {
+  if (!envStore.isTorch) return false
+  const eff = (form.value.preferred_provider || envStore.provider || '').toLowerCase()
+  return eff === 'xpu' || eff === 'rocm'
+})
+const hasDirectMLWarningInCaps = computed(() =>
+  Boolean(envStore.capabilities?.warnings?.some((w) => w.includes('DirectML'))),
+)
 
 let unsubEnvLog: (() => void) | null = null
 
@@ -64,6 +85,11 @@ function syncFromStore(): void {
     custom_uv_path: cfg.custom_uv_path || '',
     default_port: cfg.default_port || 8080,
     onboarding_done: cfg.onboarding_done,
+    preferred_provider: cfg.preferred_provider || '',
+    preferred_gpu_index:
+      typeof cfg.preferred_gpu_index === 'number' ? cfg.preferred_gpu_index : -1,
+    experimental_qlora: Boolean(cfg.experimental_qlora),
+    pytorch_index_url: cfg.pytorch_index_url || '',
   }
 }
 
@@ -98,6 +124,10 @@ async function handleSaveSettings(): Promise<void> {
       custom_llama_cpp_dir: form.value.custom_llama_cpp_dir.trim(),
       custom_uv_path: form.value.custom_uv_path.trim(),
       default_port: Number(form.value.default_port) || 8080,
+      preferred_provider: form.value.preferred_provider.trim(),
+      preferred_gpu_index: Number(form.value.preferred_gpu_index),
+      experimental_qlora: Boolean(form.value.experimental_qlora),
+      pytorch_index_url: form.value.pytorch_index_url.trim(),
     })
     if (ok) {
       syncFromStore()
@@ -109,11 +139,27 @@ async function handleSaveSettings(): Promise<void> {
   }
 }
 
-async function handleInstallMLX(upgrade: boolean): Promise<void> {
+async function handleInstallRuntime(upgrade: boolean): Promise<void> {
   installLogs.value = []
-  const ok = await envStore.installMLX(form.value.pypi_mirror.trim(), upgrade)
+  const ok = await envStore.installRuntime(form.value.pypi_mirror.trim(), upgrade)
   if (ok) {
-    workbench.notify(upgrade ? 'mlx-lm 升级完成' : 'mlx-venv 安装/修复完成', 'ok')
+    workbench.notify(
+      envStore.isTorch
+        ? upgrade
+          ? 'torch-venv 依赖升级完成'
+          : 'torch-venv 安装/重建完成'
+        : upgrade
+          ? 'mlx-lm 升级完成'
+          : 'mlx-venv 安装/修复完成',
+      'ok',
+    )
+  }
+}
+
+async function handleDownloadGGUFScript(): Promise<void> {
+  const outPath = await envStore.downloadGGUFScript()
+  if (outPath) {
+    workbench.notify(`已下载 convert_hf_to_gguf.py：${outPath}`, 'ok')
   }
 }
 
@@ -237,7 +283,13 @@ async function handleExportDiagnostics(): Promise<void> {
       <div class="panel-header">
         <div>
           <h3 class="section-title">硬件与系统概览</h3>
-          <p class="section-sub">Apple Silicon 统一内存与磁盘空间状态</p>
+          <p class="section-sub">
+            {{
+              envStore.isTorch
+                ? 'Windows GPU 计算后端、显存（VRAM）与磁盘空间状态'
+                : 'Apple Silicon 统一内存与磁盘空间状态'
+            }}
+          </p>
         </div>
         <button
           type="button"
@@ -249,23 +301,88 @@ async function handleExportDiagnostics(): Promise<void> {
           <span>重新检测</span>
         </button>
       </div>
-      <div class="panel-body">
+      <div class="panel-body form-stack">
+        <div v-if="envStore.providerMismatch" class="banner banner-warn">
+          <AlertTriangle :size="15" class="banner-icon" />
+          <div class="banner-content">
+            <strong>检测到计算后端与已安装环境不一致</strong>
+            <div>
+              当前目标后端为 {{ formatProviderLabel(envStore.provider) }}，已安装的
+              <code>{{ venvName }}</code> 为 {{ formatProviderLabel(envStore.status?.installed_provider || '') }}。
+              请点击下方「重建 {{ venvName }}」重新安装对应版本。
+            </div>
+          </div>
+        </div>
+
+        <div v-if="isDirectML && !hasDirectMLWarningInCaps" class="banner banner-warn">
+          <AlertTriangle :size="15" class="banner-icon" />
+          <div class="banner-content">
+            <strong>DirectML 风险提示</strong>
+            <div>
+              建议 0.5B–3B 小模型 LoRA，速度较慢；不支持 bitsandbytes QLoRA，且不代表官方 Windows ROCm 支持。
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-for="w in envStore.isTorch ? envStore.capabilities?.warnings || [] : []"
+          :key="w"
+          class="banner banner-warn"
+        >
+          <AlertTriangle :size="15" class="banner-icon" />
+          <div class="banner-content">{{ w }}</div>
+        </div>
+
         <div class="kpi-strip">
           <div class="kpi-card">
-            <div class="kpi-label">芯片与架构</div>
-            <div class="kpi-value kpi-sm">{{ envStore.status?.chip_name || '—' }}</div>
+            <div class="kpi-label">{{ envStore.isTorch ? '当前 GPU / 芯片' : '芯片与架构' }}</div>
+            <div class="kpi-value kpi-sm">
+              {{
+                envStore.isTorch
+                  ? envStore.status?.selected_gpu?.name || envStore.status?.chip_name || '—'
+                  : envStore.status?.chip_name || '—'
+              }}
+            </div>
             <div class="kpi-sub">
               {{ envStore.status?.arch || '—' }} ·
               {{ envStore.archSupported ? '受支持' : '不受支持' }}
+              <template v-if="envStore.isTorch && envStore.status?.os_version">
+                · {{ envStore.status.os_version }}
+              </template>
             </div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">统一内存</div>
+            <div class="kpi-label">
+              {{ envStore.isTorch ? (envStore.vramGB > 0 ? '显存（VRAM）' : '系统内存') : '统一内存' }}
+            </div>
             <div class="kpi-value">
-              {{ envStore.status ? `${envStore.status.total_mem_gb.toFixed(0)} GB` : '—' }}
+              <template v-if="envStore.isTorch && envStore.vramGB > 0">
+                {{ envStore.vramGB.toFixed(1) }} GB
+              </template>
+              <template v-else>
+                {{ envStore.status ? `${envStore.status.total_mem_gb.toFixed(0)} GB` : '—' }}
+              </template>
             </div>
             <div class="kpi-sub">
-              {{ envStore.status ? formatMemoryTier(envStore.status.memory_tier) : '—' }}
+              <template v-if="envStore.isTorch && envStore.vramGB > 0">
+                {{
+                  envStore.status?.selected_gpu?.vram_uncertain
+                    ? '显存容量为系统估算值'
+                    : `系统内存 ${envStore.status?.total_mem_gb.toFixed(0) || '—'} GB`
+                }}
+              </template>
+              <template v-else>
+                {{ envStore.status ? formatMemoryTier(envStore.status.memory_tier) : '—' }}
+              </template>
+            </div>
+          </div>
+          <div v-if="envStore.isTorch" class="kpi-card">
+            <div class="kpi-label">计算后端（Provider）</div>
+            <div class="kpi-value kpi-sm">
+              {{ formatProviderLabel(envStore.provider) }}
+            </div>
+            <div class="kpi-sub">
+              {{ envStore.status?.selected_gpu?.driver_version ? `驱动 ${envStore.status.selected_gpu.driver_version}` : '自动匹配' }}
             </div>
           </div>
           <div class="kpi-card">
@@ -285,12 +402,76 @@ async function handleExportDiagnostics(): Promise<void> {
       </div>
     </section>
 
+    <!-- Windows GPU 与计算后端设置 -->
+    <section v-if="envStore.isTorch" class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">GPU 设备与计算后端配置</h3>
+          <p class="section-sub">保存后会自动重新检测；切换计算后端后需在下方重建 torch-venv</p>
+        </div>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="handleSaveSettings">
+          <Loader2 v-if="saving" :size="14" class="spin" />
+          <Save v-else :size="14" />
+          <span>{{ saving ? '保存中…' : '保存后端设置' }}</span>
+        </button>
+      </div>
+      <div class="panel-body form-stack">
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label class="field-label">首选计算后端（preferred_provider）</label>
+            <select v-model="form.preferred_provider" class="select">
+              <option value="">自动推荐（{{ formatProviderLabel(envStore.provider) }}）</option>
+              <option value="cuda">CUDA（NVIDIA）</option>
+              <option value="xpu">Intel XPU（Arc / Core Ultra）</option>
+              <option value="rocm">AMD ROCm（官方 Win11 支持型号）</option>
+              <option value="directml">DirectML（通用兜底，建议 0.5B–3B）</option>
+              <option value="cpu">CPU 模式</option>
+            </select>
+            <span v-if="envStore.status?.selected_gpu?.provider_note" class="field-hint">
+              {{ envStore.status.selected_gpu.provider_note }}
+            </span>
+          </div>
+
+          <div class="form-field">
+            <label class="field-label">目标 GPU 设备（preferred_gpu_index）</label>
+            <select v-model.number="form.preferred_gpu_index" class="select">
+              <option :value="-1">自动选择首选 GPU</option>
+              <option v-for="gpu in envStore.gpuCandidates" :key="gpu.index" :value="gpu.index">
+                #{{ gpu.index }} {{ gpu.name }}（{{ gpu.vram_gb > 0 ? `${gpu.vram_gb.toFixed(1)} GB` : '显存未知' }}）
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label class="field-label">PyTorch Wheel 索引源覆盖（pytorch_index_url，可选）</label>
+          <input
+            v-model="form.pytorch_index_url"
+            type="text"
+            class="input font-mono"
+            placeholder="留空自动选择官方匹配源，例如 https://download.pytorch.org/whl/cu124"
+          />
+        </div>
+
+        <label v-if="showExperimentalQLoRA" class="checkbox-label">
+          <input v-model="form.experimental_qlora" type="checkbox" />
+          <span>开启实验性 QLoRA（仅 XPU / ROCm 可选；不保证所有显卡与驱动兼容）</span>
+        </label>
+      </div>
+    </section>
+
     <!-- 独立 Python 运行环境 -->
     <section class="panel">
       <div class="panel-header">
         <div>
           <h3 class="section-title">独立 Python 运行环境</h3>
-          <p class="section-sub">mlx-venv 用于微调与推理，gguf-venv 用于 GGUF 转换，kb-venv 用于知识库文档解析与 CPU 向量检索，三者互不干扰</p>
+          <p class="section-sub">
+            {{
+              envStore.isTorch
+                ? 'torch-venv 用于微调、融合与 Transformers 推理，导出 GGUF 可直接复用 torch-venv，kb-venv 仅用于知识库 CPU 解析与检索'
+                : 'mlx-venv 用于微调与推理，gguf-venv 用于 GGUF 转换，kb-venv 用于知识库文档解析与 CPU 向量检索，三者互不干扰'
+            }}
+          </p>
         </div>
       </div>
       <div class="panel-body form-stack">
@@ -298,38 +479,70 @@ async function handleExportDiagnostics(): Promise<void> {
           <div class="venv-card">
             <div class="venv-head">
               <div>
-                <strong>mlx-venv（训练与服务）</strong>
+                <strong>{{ venvName }}（训练与服务）</strong>
                 <div class="field-hint tabular-nums">
-                  <template v-if="envStore.mlxReady">
+                  <template v-if="envStore.runtimeReady && envStore.isTorch">
+                    Python {{ envStore.status?.python_version }} · PyTorch {{ envStore.status?.torch_version }} ·
+                    {{ formatProviderLabel(envStore.status?.installed_provider || envStore.provider) }}
+                  </template>
+                  <template v-else-if="envStore.runtimeReady">
                     Python {{ envStore.status?.python_version }} · mlx {{ envStore.status?.mlx_version }} · mlx-lm
                     {{ envStore.status?.mlx_lm_version }}
                   </template>
-                  <template v-else>尚未就绪，请点击右侧按钮安装</template>
+                  <template v-else>
+                    尚未就绪，请点击下方按钮安装
+                    <template v-if="envStore.isTorch && envStore.capabilities?.install_size_hint_gb">
+                      （约 {{ envStore.capabilities.install_size_hint_gb }}）
+                    </template>
+                  </template>
                 </div>
               </div>
-              <span class="badge" :class="envStore.mlxReady ? 'badge-ok' : 'badge-warn'">
-                {{ envStore.mlxReady ? '已就绪' : '待安装' }}
+              <span
+                class="badge"
+                :class="
+                  envStore.providerMismatch
+                    ? 'badge-warn'
+                    : envStore.runtimeReady
+                      ? 'badge-ok'
+                      : 'badge-warn'
+                "
+              >
+                {{
+                  envStore.providerMismatch
+                    ? '后端不一致'
+                    : envStore.runtimeReady
+                      ? '已就绪'
+                      : '待安装'
+                }}
               </span>
             </div>
             <div class="venv-actions">
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
-                :disabled="envStore.installingMLX || !envStore.archSupported"
-                @click="handleInstallMLX(false)"
+                :disabled="envStore.installingRuntime || !envStore.archSupported"
+                @click="handleInstallRuntime(false)"
               >
-                <Loader2 v-if="envStore.installingMLX" :size="12" class="spin" />
+                <Loader2 v-if="envStore.installingRuntime" :size="12" class="spin" />
                 <Download v-else :size="12" />
-                <span>{{ envStore.mlxReady ? '修复/重检环境' : '安装 mlx-venv' }}</span>
+                <span>
+                  {{
+                    envStore.providerMismatch
+                      ? `重建 ${venvName}`
+                      : envStore.runtimeReady
+                        ? '修复/重检环境'
+                        : `安装 ${venvName}`
+                  }}
+                </span>
               </button>
               <button
-                v-if="envStore.mlxReady"
+                v-if="envStore.runtimeReady"
                 type="button"
                 class="btn btn-sm btn-secondary"
-                :disabled="envStore.installingMLX"
-                @click="handleInstallMLX(true)"
+                :disabled="envStore.installingRuntime"
+                @click="handleInstallRuntime(true)"
               >
-                升级 mlx-lm
+                {{ envStore.isTorch ? '升级训练依赖' : '升级 mlx-lm' }}
               </button>
             </div>
           </div>
@@ -337,22 +550,63 @@ async function handleExportDiagnostics(): Promise<void> {
           <div class="venv-card">
             <div class="venv-head">
               <div>
-                <strong>gguf-venv（模型转换）</strong>
+                <strong>{{ envStore.isTorch ? 'GGUF 转换与 llama-server' : 'gguf-venv（模型转换）' }}</strong>
                 <div class="field-hint">
-                  {{ envStore.ggufReady ? '转换依赖已安装完成' : '仅在需要通用 llama.cpp 转换 GGUF 时使用' }}
+                  {{
+                    envStore.isTorch
+                      ? '复用 torch-venv 并自动下载 convert_hf_to_gguf.py；GGUF 对话需 llama-server'
+                      : envStore.ggufReady
+                        ? '转换依赖已安装完成'
+                        : '仅在需要通用 llama.cpp 转换 GGUF 时使用'
+                  }}
                 </div>
               </div>
-              <span class="badge" :class="envStore.ggufReady ? 'badge-ok' : 'badge-neutral'">
-                {{ envStore.ggufReady ? '已就绪' : '未安装' }}
+              <span
+                class="badge"
+                :class="
+                  envStore.isTorch
+                    ? envStore.status?.convert_script_path
+                      ? 'badge-ok'
+                      : 'badge-neutral'
+                    : envStore.ggufReady
+                      ? 'badge-ok'
+                      : 'badge-neutral'
+                "
+              >
+                {{
+                  envStore.isTorch
+                    ? envStore.status?.convert_script_path
+                      ? '脚本已就绪'
+                      : '待下载脚本'
+                    : envStore.ggufReady
+                      ? '已就绪'
+                      : '未安装'
+                }}
               </span>
             </div>
             <div class="path-text">
               llama-quantize：{{ envStore.status?.llama_quantize_path || '未检测到' }}
             </div>
+            <div v-if="envStore.isTorch" class="path-text">
+              llama-server：{{ envStore.llamaServerPath || '未检测到' }}
+            </div>
             <div class="path-text">
               convert_hf_to_gguf.py：{{ envStore.status?.convert_script_path || '未检测到' }}
             </div>
             <div class="venv-actions">
+              <button
+                v-if="envStore.isTorch"
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="envStore.downloadingGGUFScript"
+                @click="handleDownloadGGUFScript"
+              >
+                <Loader2 v-if="envStore.downloadingGGUFScript" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>
+                  {{ envStore.status?.convert_script_path ? '重新下载转换脚本' : '下载转换脚本' }}
+                </span>
+              </button>
               <button
                 type="button"
                 class="btn btn-sm btn-secondary"
@@ -429,7 +683,7 @@ async function handleExportDiagnostics(): Promise<void> {
         </div>
 
         <LogPanel
-          v-if="envStore.installingMLX || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || installLogs.length > 0"
+          v-if="envStore.installingRuntime || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || installLogs.length > 0"
           :logs="installLogs"
           title="环境安装与升级日志"
           max-height="210px"

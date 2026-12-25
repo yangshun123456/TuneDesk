@@ -28,6 +28,7 @@ export namespace adapter {
 	    base_model_name: string;
 	    adapter_path: string;
 	    best_checkpoint: string;
+	    format: string;
 	    notes: string;
 	    size_bytes: number;
 	    checkpoints: CheckpointInfo[];
@@ -46,6 +47,7 @@ export namespace adapter {
 	        this.base_model_name = source["base_model_name"];
 	        this.adapter_path = source["adapter_path"];
 	        this.best_checkpoint = source["best_checkpoint"];
+	        this.format = source["format"];
 	        this.notes = source["notes"];
 	        this.size_bytes = source["size_bytes"];
 	        this.checkpoints = this.convertValues(source["checkpoints"], CheckpointInfo);
@@ -158,6 +160,8 @@ export namespace config {
 	    gguf_venv_dir: string;
 	    kb_venv_dir: string;
 	    kb_models_dir: string;
+	    torch_venv_dir: string;
+	    gguf_tools_dir: string;
 	    default_artifacts_dir: string;
 	    default_hf_cache_dir: string;
 	
@@ -176,6 +180,8 @@ export namespace config {
 	        this.gguf_venv_dir = source["gguf_venv_dir"];
 	        this.kb_venv_dir = source["kb_venv_dir"];
 	        this.kb_models_dir = source["kb_models_dir"];
+	        this.torch_venv_dir = source["torch_venv_dir"];
+	        this.gguf_tools_dir = source["gguf_tools_dir"];
 	        this.default_artifacts_dir = source["default_artifacts_dir"];
 	        this.default_hf_cache_dir = source["default_hf_cache_dir"];
 	    }
@@ -190,6 +196,10 @@ export namespace config {
 	    custom_uv_path: string;
 	    default_port: number;
 	    onboarding_done: boolean;
+	    preferred_provider: string;
+	    preferred_gpu_index: number;
+	    experimental_qlora: boolean;
+	    pytorch_index_url: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -206,6 +216,10 @@ export namespace config {
 	        this.custom_uv_path = source["custom_uv_path"];
 	        this.default_port = source["default_port"];
 	        this.onboarding_done = source["onboarding_done"];
+	        this.preferred_provider = source["preferred_provider"];
+	        this.preferred_gpu_index = source["preferred_gpu_index"];
+	        this.experimental_qlora = source["experimental_qlora"];
+	        this.pytorch_index_url = source["pytorch_index_url"];
 	    }
 	}
 
@@ -376,6 +390,78 @@ export namespace dataset {
 
 export namespace env {
 	
+	export class BackendCapabilities {
+	    backend: string;
+	    provider: string;
+	    supports_lora: boolean;
+	    supports_dora: boolean;
+	    supports_qlora: boolean;
+	    qlora_experimental: boolean;
+	    supports_bf16: boolean;
+	    supports_fp16: boolean;
+	    supports_convert_mlx: boolean;
+	    supports_native_gguf: boolean;
+	    max_recommended_params_b: number;
+	    install_size_hint_gb: string;
+	    required_free_disk_gb: number;
+	    warnings: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new BackendCapabilities(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.backend = source["backend"];
+	        this.provider = source["provider"];
+	        this.supports_lora = source["supports_lora"];
+	        this.supports_dora = source["supports_dora"];
+	        this.supports_qlora = source["supports_qlora"];
+	        this.qlora_experimental = source["qlora_experimental"];
+	        this.supports_bf16 = source["supports_bf16"];
+	        this.supports_fp16 = source["supports_fp16"];
+	        this.supports_convert_mlx = source["supports_convert_mlx"];
+	        this.supports_native_gguf = source["supports_native_gguf"];
+	        this.max_recommended_params_b = source["max_recommended_params_b"];
+	        this.install_size_hint_gb = source["install_size_hint_gb"];
+	        this.required_free_disk_gb = source["required_free_disk_gb"];
+	        this.warnings = source["warnings"];
+	    }
+	}
+	export class GPUInfo {
+	    index: number;
+	    name: string;
+	    vendor: string;
+	    vram_bytes: number;
+	    vram_gb: number;
+	    vram_uncertain: boolean;
+	    is_discrete: boolean;
+	    driver_version: string;
+	    arch_tag: string;
+	    cuda_version: string;
+	    recommended_provider: string;
+	    provider_note: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new GPUInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.index = source["index"];
+	        this.name = source["name"];
+	        this.vendor = source["vendor"];
+	        this.vram_bytes = source["vram_bytes"];
+	        this.vram_gb = source["vram_gb"];
+	        this.vram_uncertain = source["vram_uncertain"];
+	        this.is_discrete = source["is_discrete"];
+	        this.driver_version = source["driver_version"];
+	        this.arch_tag = source["arch_tag"];
+	        this.cuda_version = source["cuda_version"];
+	        this.recommended_provider = source["recommended_provider"];
+	        this.provider_note = source["provider_note"];
+	    }
+	}
 	export class Status {
 	    arch_supported: boolean;
 	    arch: string;
@@ -397,6 +483,19 @@ export namespace env {
 	    kb_model_name: string;
 	    kb_packages: string;
 	    ollama_path: string;
+	    platform: string;
+	    backend: string;
+	    provider: string;
+	    installed_provider: string;
+	    provider_mismatch: boolean;
+	    os_version: string;
+	    gpu_candidates: GPUInfo[];
+	    selected_gpu?: GPUInfo;
+	    vram_gb: number;
+	    runtime_venv_ready: boolean;
+	    torch_version: string;
+	    llama_server_path: string;
+	    capabilities: BackendCapabilities;
 	
 	    static createFrom(source: any = {}) {
 	        return new Status(source);
@@ -424,7 +523,38 @@ export namespace env {
 	        this.kb_model_name = source["kb_model_name"];
 	        this.kb_packages = source["kb_packages"];
 	        this.ollama_path = source["ollama_path"];
+	        this.platform = source["platform"];
+	        this.backend = source["backend"];
+	        this.provider = source["provider"];
+	        this.installed_provider = source["installed_provider"];
+	        this.provider_mismatch = source["provider_mismatch"];
+	        this.os_version = source["os_version"];
+	        this.gpu_candidates = this.convertValues(source["gpu_candidates"], GPUInfo);
+	        this.selected_gpu = this.convertValues(source["selected_gpu"], GPUInfo);
+	        this.vram_gb = source["vram_gb"];
+	        this.runtime_venv_ready = source["runtime_venv_ready"];
+	        this.torch_version = source["torch_version"];
+	        this.llama_server_path = source["llama_server_path"];
+	        this.capabilities = this.convertValues(source["capabilities"], BackendCapabilities);
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 
 }
@@ -776,6 +906,7 @@ export namespace model {
 	    quant_bits: number;
 	    size_bytes: number;
 	    source: string;
+	    format: string;
 	    native_gguf: boolean;
 	    created_at: number;
 	
@@ -792,6 +923,7 @@ export namespace model {
 	        this.quant_bits = source["quant_bits"];
 	        this.size_bytes = source["size_bytes"];
 	        this.source = source["source"];
+	        this.format = source["format"];
 	        this.native_gguf = source["native_gguf"];
 	        this.created_at = source["created_at"];
 	    }
@@ -968,6 +1100,8 @@ export namespace server {
 	}
 	export class ServerConfig {
 	    model_id: string;
+	    gguf_path: string;
+	    gpu_layers: number;
 	    adapter_id: string;
 	    checkpoint: string;
 	    host: string;
@@ -984,6 +1118,8 @@ export namespace server {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.model_id = source["model_id"];
+	        this.gguf_path = source["gguf_path"];
+	        this.gpu_layers = source["gpu_layers"];
 	        this.adapter_id = source["adapter_id"];
 	        this.checkpoint = source["checkpoint"];
 	        this.host = source["host"];
@@ -1034,6 +1170,7 @@ export namespace sysmon {
 	    free_disk_bytes: number;
 	    total_disk_bytes: number;
 	    chip_name: string;
+	    os_version: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new Snapshot(source);
@@ -1047,6 +1184,7 @@ export namespace sysmon {
 	        this.free_disk_bytes = source["free_disk_bytes"];
 	        this.total_disk_bytes = source["total_disk_bytes"];
 	        this.chip_name = source["chip_name"];
+	        this.os_version = source["os_version"];
 	    }
 	}
 
@@ -1182,6 +1320,8 @@ export namespace train {
 	    seed: number;
 	    parent_run_id: string;
 	    parent_checkpoint: string;
+	    provider: string;
+	    dtype: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new RunConfig(source);
@@ -1210,6 +1350,8 @@ export namespace train {
 	        this.seed = source["seed"];
 	        this.parent_run_id = source["parent_run_id"];
 	        this.parent_checkpoint = source["parent_checkpoint"];
+	        this.provider = source["provider"];
+	        this.dtype = source["dtype"];
 	    }
 	}
 	export class TrainingRunRecord {

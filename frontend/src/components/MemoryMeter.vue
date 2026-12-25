@@ -3,20 +3,53 @@ import { computed } from 'vue'
 import { Activity, ArrowUpRight, HardDrive } from 'lucide-vue-next'
 import { formatTaskKind, routeForTaskKind } from '@/lib/format'
 import { useAppStore, type WorkbenchRoute } from '@/stores/app'
+import { useEnvStore } from '@/stores/env'
 import { useTasksStore } from '@/stores/tasks'
+
+const props = withDefaults(
+  defineProps<{
+    label?: string
+    unit?: string
+    usedGb?: number
+    totalGb?: number
+  }>(),
+  {
+    label: '',
+    unit: 'GB',
+    usedGb: undefined,
+    totalGb: undefined,
+  },
+)
 
 const emit = defineEmits<{
   navigate: [route: WorkbenchRoute]
 }>()
 
 const appStore = useAppStore()
+const envStore = useEnvStore()
 const tasksStore = useTasksStore()
 
-const pct = computed(() => Math.round(appStore.usedMemRatio * 100))
+const displayLabel = computed(() => {
+  if (props.label) return props.label
+  return envStore.isTorch ? '显存（VRAM）' : '统一内存'
+})
+
+const hasStaticTotalOnly = computed(
+  () => props.totalGb !== undefined && props.usedGb === undefined,
+)
+
+const ratio = computed(() => {
+  if (props.totalGb !== undefined && props.usedGb !== undefined) {
+    return props.totalGb > 0 ? Math.min(1, props.usedGb / props.totalGb) : 0
+  }
+  return appStore.usedMemRatio
+})
+
+const pct = computed(() => Math.round(ratio.value * 100))
 
 const tone = computed<'ok' | 'warn' | 'err'>(() => {
-  if (appStore.usedMemRatio >= 0.9) return 'err'
-  if (appStore.usedMemRatio >= 0.75) return 'warn'
+  if (ratio.value >= 0.9) return 'err'
+  if (ratio.value >= 0.75) return 'warn'
   return 'ok'
 })
 
@@ -35,10 +68,11 @@ function jumpToTask(): void {
 <template>
   <div class="meter-card no-drag">
     <div class="meter-head">
-      <span class="meter-title">统一内存</span>
-      <span class="meter-pct tabular-nums" :class="tone">{{ pct }}%</span>
+      <span class="meter-title">{{ displayLabel }}</span>
+      <span v-if="!hasStaticTotalOnly" class="meter-pct tabular-nums" :class="tone">{{ pct }}%</span>
+      <span v-else class="meter-pct tabular-nums">{{ totalGb?.toFixed(1) }} {{ unit }}</span>
     </div>
-    <div class="progress-track">
+    <div v-if="!hasStaticTotalOnly" class="progress-track">
       <div
         class="progress-fill"
         :class="fillColorClass"
@@ -46,8 +80,14 @@ function jumpToTask(): void {
       />
     </div>
     <div class="meter-sub tabular-nums">
-      <span v-if="appStore.totalMemGB > 0">
-        {{ appStore.usedMemGB.toFixed(1) }} / {{ appStore.totalMemGB.toFixed(0) }} GB
+      <span v-if="hasStaticTotalOnly">
+        系统内存 {{ appStore.usedMemGB.toFixed(1) }} / {{ appStore.totalMemGB.toFixed(0) }} {{ unit }}
+      </span>
+      <span v-else-if="totalGb !== undefined && usedGb !== undefined && totalGb > 0">
+        {{ usedGb.toFixed(1) }} / {{ totalGb.toFixed(0) }} {{ unit }}
+      </span>
+      <span v-else-if="appStore.totalMemGB > 0">
+        {{ appStore.usedMemGB.toFixed(1) }} / {{ appStore.totalMemGB.toFixed(0) }} {{ unit }}
       </span>
       <span v-else>正在采集…</span>
       <span v-if="appStore.freeDiskGB > 0" class="disk-stat" title="产物盘剩余可用空间">

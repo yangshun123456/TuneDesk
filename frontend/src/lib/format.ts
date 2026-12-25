@@ -244,6 +244,29 @@ export function formatTrainMode(mode: string): string {
   }
 }
 
+export function formatProviderLabel(provider: string): string {
+  switch ((provider || '').toLowerCase()) {
+    case 'mlx':
+      return 'MLX'
+    case 'cuda':
+      return 'CUDA'
+    case 'xpu':
+      return 'Intel XPU'
+    case 'rocm':
+      return 'AMD ROCm'
+    case 'directml':
+      return 'DirectML'
+    case 'cpu':
+      return 'CPU'
+    default:
+      return provider || '自动检测'
+  }
+}
+
+export function basenamePath(path: string): string {
+  return (path || '').split(/[/\\]/).filter(Boolean).pop() || ''
+}
+
 export function formatCount(n: number): string {
   if (!Number.isFinite(n)) return '0'
   if (n >= 10000) return `${(n / 10000).toFixed(1)} 万`

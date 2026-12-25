@@ -26,10 +26,12 @@ import {
 import { parseTaskConflict, type RunConfig, type TrainingRunRecord } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useDatasetsStore } from '@/stores/datasets'
+import { useEnvStore } from '@/stores/env'
 import { useModelsStore } from '@/stores/models'
 import { useTasksStore } from '@/stores/tasks'
 import { useTrainStore } from '@/stores/train'
 
+const envStore = useEnvStore()
 const modelsStore = useModelsStore()
 const datasetsStore = useDatasetsStore()
 const trainStore = useTrainStore()
@@ -59,6 +61,8 @@ const form = ref<RunConfig>({
   seed: 42,
   parent_run_id: '',
   parent_checkpoint: '',
+  provider: '',
+  dtype: '',
 })
 
 const selectedRunId = ref('')
@@ -69,6 +73,71 @@ const resumeModalRun = ref<TrainingRunRecord | null>(null)
 const resumeCheckpoint = ref('')
 
 let estTimer: number | null = null
+let suppressEstimateWatch = false
+
+const caps = computed(() => envStore.capabilities)
+const isDirectML = computed(() => envStore.isTorch && envStore.provider === 'directml')
+const canQLoRA = computed(() => (caps.value ? caps.value.supports_qlora : true))
+const canDoRA = computed(() => (caps.value ? caps.value.supports_dora : true))
+const canBF16 = computed(() => (caps.value ? caps.value.supports_bf16 : true))
+const canFP16 = computed(() => (caps.value ? caps.value.supports_fp16 : true))
+
+const qloraDisabledReason = computed(() => {
+  if (canQLoRA.value) return ''
+  const prov = (envStore.provider || '').toLowerCase()
+  if (prov === 'directml') return 'DirectML 不支持 bitsandbytes 4-bit QLoRA'
+  if (prov === 'xpu' || prov === 'rocm') {
+    return '需在「环境设置」中开启实验性 QLoRA（不保证驱动兼容）'
+  }
+  return '当前计算后端不支持 QLoRA'
+})
+
+const doraDisabledReason = computed(() => {
+  if (canDoRA.value) return ''
+  return '当前计算后端不支持 DoRA'
+})
+
+const bf16DisabledReason = computed(() => {
+  if (canBF16.value) return ''
+  return '当前计算后端或显卡不支持 BF16 精度'
+})
+
+const fp16DisabledReason = computed(() => {
+  if (canFP16.value) return ''
+  return '当前计算后端不支持 FP16 精度'
+})
+
+const selectedBaseModel = computed(
+  () => modelsStore.localModels.find((m) => m.id === form.value.base_model_id) ?? null,
+)
+const isMLXModelOnTorch = computed(
+  () => envStore.isTorch && selectedBaseModel.value?.format === 'mlx',
+)
+const isCurrentModeDisabled = computed(
+  () =>
+    (form.value.mode === 'qlora' && !canQLoRA.value) ||
+    (form.value.mode === 'dora' && !canDoRA.value),
+)
+const memTermLabel = computed(() =>
+  envStore.isTorch && envStore.provider !== 'cpu' ? '显存' : envStore.isTorch ? '系统内存' : '内存',
+)
+
+watch(
+  () => [canQLoRA.value, canDoRA.value, canBF16.value, canFP16.value],
+  () => {
+    if (form.value.mode === 'qlora' && !canQLoRA.value) {
+      form.value.mode = 'lora'
+    } else if (form.value.mode === 'dora' && !canDoRA.value) {
+      form.value.mode = 'lora'
+    }
+    if (form.value.dtype === 'bf16' && !canBF16.value) {
+      form.value.dtype = ''
+    } else if (form.value.dtype === 'fp16' && !canFP16.value) {
+      form.value.dtype = ''
+    }
+  },
+  { immediate: true },
+)
 
 const isTraining = computed(() => tasksStore.activeTask?.kind === 'train')
 
@@ -151,17 +220,20 @@ function datasetNameById(id: string): string {
 }
 
 function scheduleEstimate(): void {
-  if (!form.value.base_model_id) return
+  if (suppressEstimateWatch || !form.value.base_model_id) return
   if (estTimer !== null) window.clearTimeout(estTimer)
+  // torch 后端估算会触发 env.Detect，采用更长防抖避免滑块/输入连续改动造成重复探测。
+  const delayMs = envStore.isTorch ? 420 : 260
   estTimer = window.setTimeout(() => {
     void trainStore.estimateMemory({ ...form.value })
-  }, 260)
+  }, delayMs)
 }
 
 watch(
   () => [
     form.value.base_model_id,
     form.value.mode,
+    form.value.dtype,
     form.value.batch_size,
     form.value.max_seq_length,
     form.value.num_layers,
@@ -222,6 +294,10 @@ onUnmounted(() => {
 async function applyPreset(preset: 'conservative' | 'balanced' | 'quality'): Promise<void> {
   activePreset.value = preset
   if (!form.value.base_model_id) return
+  if (estTimer !== null) {
+    window.clearTimeout(estTimer)
+    estTimer = null
+  }
   const prevName = form.value.name
   const prevParentRun = form.value.parent_run_id
   const prevParentCkpt = form.value.parent_checkpoint
@@ -231,12 +307,23 @@ async function applyPreset(preset: 'conservative' | 'balanced' | 'quality'): Pro
     form.value.dataset_id,
   )
   if (cfg) {
+    suppressEstimateWatch = true
     form.value = {
       ...cfg,
       name: prevName || cfg.name,
       parent_run_id: prevParentRun,
       parent_checkpoint: prevParentCkpt,
+      provider: envStore.isTorch ? envStore.provider || cfg.provider : cfg.provider,
+      dtype: cfg.dtype || '',
     }
+    if (form.value.mode === 'qlora' && !canQLoRA.value) {
+      form.value.mode = 'lora'
+    } else if (form.value.mode === 'dora' && !canDoRA.value) {
+      form.value.mode = 'lora'
+    }
+    window.setTimeout(() => {
+      suppressEstimateWatch = false
+    }, 0)
   }
 }
 
@@ -245,8 +332,17 @@ async function handleStartTrain(): Promise<void> {
     workbench.notify('请先选择基座模型与训练数据集', 'warn')
     return
   }
+  if (isMLXModelOnTorch.value) {
+    workbench.notify('该模型为 macOS MLX 格式（仅 macOS MLX 可训练），请改选 Hugging Face 模型', 'err')
+    return
+  }
+  if (isCurrentModeDisabled.value) {
+    workbench.notify(qloraDisabledReason.value || doraDisabledReason.value || '当前微调方法不受支持', 'warn')
+    return
+  }
   const payload: RunConfig = {
     ...form.value,
+    provider: envStore.isTorch ? envStore.provider || form.value.provider : form.value.provider,
     name: form.value.name.trim() || `训练-${new Date().toLocaleTimeString('zh-CN', { hour12: false }).replace(/:/g, '')}`,
   }
   isStartingTrain.value = true
@@ -387,7 +483,14 @@ async function confirmDeleteRun(): Promise<void> {
             v-else
             type="button"
             class="btn btn-primary"
-            :disabled="trainStore.starting || !form.base_model_id || !form.dataset_id"
+            :disabled="
+              trainStore.starting ||
+              !form.base_model_id ||
+              !form.dataset_id ||
+              isMLXModelOnTorch ||
+              isCurrentModeDisabled
+            "
+            :title="isMLXModelOnTorch ? '仅 macOS MLX 可训练，请改选 HF 模型' : undefined"
             @click="handleStartTrain"
           >
             <Loader2 v-if="trainStore.starting" :size="14" class="spin" />
@@ -398,6 +501,22 @@ async function confirmDeleteRun(): Promise<void> {
       </div>
 
       <div class="panel-body form-stack">
+        <!-- DirectML 风险提示 -->
+        <div v-if="isDirectML" class="banner banner-warn">
+          <AlertTriangle :size="15" class="banner-icon" />
+          <div class="banner-content">
+            <strong>DirectML 训练提示：</strong>建议 0.5B–3B 小模型 LoRA，速度较慢；不支持 bitsandbytes QLoRA，且自动开启梯度检查点。
+          </div>
+        </div>
+
+        <!-- Windows 下拦截 MLX 格式模型 -->
+        <div v-if="isMLXModelOnTorch" class="banner banner-err">
+          <AlertTriangle :size="15" class="banner-icon" />
+          <div class="banner-content">
+            <strong>模型格式不兼容：</strong>当前所选模型为 macOS MLX 格式（<strong>仅 macOS MLX 可训练</strong>），Windows PyTorch 后端无法直接训练，请改选 Hugging Face 格式模型。
+          </div>
+        </div>
+
         <!-- 分叉续训提示条 -->
         <div v-if="form.parent_run_id" class="banner banner-info">
           <GitFork :size="15" class="banner-icon" />
@@ -426,8 +545,8 @@ async function confirmDeleteRun(): Promise<void> {
           <AlertTriangle v-else :size="15" class="banner-icon" />
           <div class="banner-content mem-banner">
             <span class="tabular-nums">
-              预计峰值内存：<strong>{{ trainStore.memoryEstimate.min_gb.toFixed(1) }} ~ {{ trainStore.memoryEstimate.max_gb.toFixed(1) }} GB</strong>
-              （约占统一内存 {{ Math.round(trainStore.memoryEstimate.usage_ratio * 100) }}%）
+              预计峰值{{ memTermLabel }}：<strong>{{ trainStore.memoryEstimate.min_gb.toFixed(1) }} ~ {{ trainStore.memoryEstimate.max_gb.toFixed(1) }} GB</strong>
+              （约占{{ envStore.isTorch ? (envStore.provider === 'cpu' ? '可用内存' : '显存预算') : '统一内存' }} {{ Math.round(trainStore.memoryEstimate.usage_ratio * 100) }}%）
             </span>
             <span>{{ trainStore.memoryEstimate.advice }}</span>
           </div>
@@ -439,7 +558,7 @@ async function confirmDeleteRun(): Promise<void> {
             <select v-model="form.base_model_id" class="select">
               <option value="" disabled>请选择本地模型</option>
               <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
-                {{ m.repo_id }}
+                {{ m.repo_id }}{{ envStore.isTorch && m.format === 'mlx' ? '（仅 macOS MLX 可训练）' : '' }}
               </option>
             </select>
           </div>
@@ -462,10 +581,50 @@ async function confirmDeleteRun(): Promise<void> {
           <div class="form-field">
             <label class="field-label">微调方法</label>
             <select v-model="form.mode" class="select">
-              <option value="qlora">QLoRA（省内存推荐）</option>
+              <option
+                value="qlora"
+                :disabled="!canQLoRA"
+                :title="qloraDisabledReason || undefined"
+              >
+                QLoRA（{{ canQLoRA ? '省显存推荐' : '当前后端不可用' }}）
+              </option>
               <option value="lora">LoRA</option>
-              <option value="dora">DoRA</option>
+              <option
+                value="dora"
+                :disabled="!canDoRA"
+                :title="doraDisabledReason || undefined"
+              >
+                DoRA{{ canDoRA ? '' : '（当前后端不可用）' }}
+              </option>
             </select>
+            <span v-if="!canQLoRA || !canDoRA" class="field-hint">
+              <template v-if="!canQLoRA">QLoRA：{{ qloraDisabledReason }}</template>
+              <template v-if="!canQLoRA && !canDoRA">；</template>
+              <template v-if="!canDoRA">DoRA：{{ doraDisabledReason }}</template>
+            </span>
+          </div>
+          <div v-if="envStore.isTorch" class="form-field">
+            <label class="field-label">计算精度（dtype）</label>
+            <select v-model="form.dtype" class="select">
+              <option value="">自动推荐</option>
+              <option
+                value="bf16"
+                :disabled="!canBF16"
+                :title="bf16DisabledReason || undefined"
+              >
+                BF16{{ canBF16 ? '' : '（不支持）' }}
+              </option>
+              <option
+                value="fp16"
+                :disabled="!canFP16"
+                :title="fp16DisabledReason || undefined"
+              >
+                FP16{{ canFP16 ? '' : '（不支持）' }}
+              </option>
+              <option value="fp32">FP32</option>
+            </select>
+            <span v-if="!canBF16" class="field-hint">{{ bf16DisabledReason }}</span>
+            <span v-else-if="!canFP16" class="field-hint">{{ fp16DisabledReason }}</span>
           </div>
           <div class="form-field">
             <label class="field-label">迭代步数（iters）</label>
@@ -580,7 +739,7 @@ async function confirmDeleteRun(): Promise<void> {
             </div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">峰值内存</div>
+            <div class="kpi-label">峰值{{ memTermLabel }}</div>
             <div class="kpi-value kpi-sm">
               {{ latestTrainPoint?.peak_mem_gb ? `${latestTrainPoint.peak_mem_gb.toFixed(2)} GB` : '—' }}
             </div>
@@ -592,7 +751,11 @@ async function confirmDeleteRun(): Promise<void> {
         <LogPanel
           :logs="displayLogs"
           title="训练实时日志"
-          empty-text="启动训练任务后，mlx_lm.lora 输出日志将在此实时滚动。"
+          :empty-text="
+            envStore.isTorch
+              ? '启动训练任务后，torch_train_helper.py 输出日志将在此实时滚动。'
+              : '启动训练任务后，mlx_lm.lora 输出日志将在此实时滚动。'
+          "
           max-height="220px"
         />
       </div>
@@ -707,7 +870,9 @@ async function confirmDeleteRun(): Promise<void> {
           <div class="form-field">
             <label class="field-label">选择起点检查点</label>
             <select v-model="resumeCheckpoint" class="select">
-              <option value="">默认使用最终权重（adapters.safetensors）</option>
+              <option value="">
+                {{ envStore.isTorch ? '默认使用最终权重（PEFT Adapter）' : '默认使用最终权重（adapters.safetensors）' }}
+              </option>
               <option
                 v-for="ckpt in resumeCheckpoints"
                 :key="ckpt.filename"

@@ -114,8 +114,16 @@ export function DatasetValidateFile(arg1) {
   return window['go']['main']['App']['DatasetValidateFile'](arg1);
 }
 
+export function DialogPickGGUFFile() {
+  return window['go']['main']['App']['DialogPickGGUFFile']();
+}
+
 export function EnvDetect() {
   return window['go']['main']['App']['EnvDetect']();
+}
+
+export function EnvDownloadGGUFScript() {
+  return window['go']['main']['App']['EnvDownloadGGUFScript']();
 }
 
 export function EnvDownloadKBModel() {
@@ -136,6 +144,10 @@ export function EnvInstallKB(arg1) {
 
 export function EnvInstallMLX(arg1, arg2) {
   return window['go']['main']['App']['EnvInstallMLX'](arg1, arg2);
+}
+
+export function EnvInstallRuntime(arg1, arg2) {
+  return window['go']['main']['App']['EnvInstallRuntime'](arg1, arg2);
 }
 
 export function ExportImportToOllama(arg1, arg2) {

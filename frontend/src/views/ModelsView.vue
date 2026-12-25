@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   Boxes,
   Download,
@@ -20,6 +20,7 @@ import {
 import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import {
+  basenamePath,
   formatBytes,
   formatCount,
   formatModelSource,
@@ -46,8 +47,22 @@ const activeTab = ref<ModelsTab>('local')
 
 // 搜索与下载
 const searchQuery = ref('mlx-community Qwen')
+const searchQueryTouched = ref(false)
 const downloadList = computed(() => Object.values(modelsStore.downloads).reverse())
 const downloadedRepoSet = computed(() => new Set(modelsStore.localModels.map((m) => m.repo_id)))
+
+watch(
+  () => envStore.isTorch,
+  (isTorch) => {
+    if (isTorch && activeTab.value === 'convert') {
+      activeTab.value = 'local'
+    }
+    if (!searchQueryTouched.value) {
+      searchQuery.value = isTorch ? 'Qwen/Qwen2.5-0.5B-Instruct' : 'mlx-community Qwen'
+    }
+  },
+  { immediate: true },
+)
 
 // 导入本地目录弹窗
 const importOpen = ref(false)
@@ -87,11 +102,15 @@ const isConverting = computed(
   () => converting.value || tasksStore.activeTask?.kind === 'convert_mlx',
 )
 
-const totalMemGB = computed(() => envStore.status?.total_mem_gb || appStore.totalMemGB || 0)
+const totalMemGB = computed(() => {
+  if (envStore.isTorch && envStore.vramGB > 0) return envStore.vramGB
+  return envStore.status?.total_mem_gb || appStore.totalMemGB || 0
+})
 
 function presetFitBadge(preset: PresetModel): { label: string; cls: string } {
+  const memUnit = envStore.isTorch && envStore.vramGB > 0 ? '显存' : '内存'
   if (totalMemGB.value <= 0) return { label: `建议 ${preset.min_mem_gb} GB+`, cls: 'badge-neutral' }
-  if (totalMemGB.value >= preset.min_mem_gb * 1.25) return { label: '内存充足', cls: 'badge-ok' }
+  if (totalMemGB.value >= preset.min_mem_gb * 1.25) return { label: `${memUnit}充足`, cls: 'badge-ok' }
   if (totalMemGB.value >= preset.min_mem_gb) return { label: '推荐尝试', cls: 'badge-accent' }
   return { label: `建议 ${preset.min_mem_gb} GB+`, cls: 'badge-warn' }
 }
@@ -128,7 +147,14 @@ async function handleReveal(path: string): Promise<void> {
   try {
     await wailsApi.revealInFinder(path)
   } catch (err) {
-    workbench.notify(err instanceof Error ? err.message : '无法在访达中打开路径', 'err')
+    workbench.notify(
+      err instanceof Error
+        ? err.message
+        : envStore.isTorch
+          ? '无法在资源管理器中打开路径'
+          : '无法在访达中打开路径',
+      'err',
+    )
   }
 }
 
@@ -140,11 +166,13 @@ function openImportModal(): void {
 
 async function pickImportDir(): Promise<void> {
   try {
-    const dir = await wailsApi.dialog.selectDirectory('选择本地 MLX 模型目录')
+    const dir = await wailsApi.dialog.selectDirectory(
+      envStore.isTorch ? '选择本地模型目录' : '选择本地 MLX 模型目录',
+    )
     if (dir) {
       importDir.value = dir
       if (!importAlias.value) {
-        const seg = dir.split('/').filter(Boolean).pop() || ''
+        const seg = basenamePath(dir)
         importAlias.value = seg ? `local/${seg}` : ''
       }
     }
@@ -195,7 +223,7 @@ async function pickConvertSource(): Promise<void> {
     if (dir) {
       convertForm.value.source_path = dir
       if (!convertForm.value.repo_id) {
-        const name = dir.split('/').filter(Boolean).pop() || 'model'
+        const name = basenamePath(dir) || 'model'
         convertForm.value.repo_id = `converted/${name}${convertForm.value.quantize ? `-${convertForm.value.q_bits}bit` : ''}`
       }
     }
@@ -286,6 +314,7 @@ async function submitConvert(): Promise<void> {
           </span>
         </button>
         <button
+          v-if="!envStore.isTorch"
           type="button"
           class="segmented-item"
           :class="{ active: activeTab === 'convert' }"
@@ -328,9 +357,11 @@ async function submitConvert(): Promise<void> {
 
       <div v-if="modelsStore.localModels.length === 0" class="empty-state">
         <div class="empty-state-icon"><Boxes :size="18" /></div>
-        <h4 class="empty-state-title">尚未发现本地 MLX 模型</h4>
+        <h4 class="empty-state-title">
+          {{ envStore.isTorch ? '尚未发现本地 Hugging Face 模型' : '尚未发现本地 MLX 模型' }}
+        </h4>
         <p class="empty-state-desc">
-          可以从「推荐与搜索」下载适配当前内存的量化模型，或点击右上角「导入本地目录」。
+          可以从「推荐与搜索」下载适配当前{{ envStore.isTorch ? '显存' : '内存' }}的模型，或点击右上角「导入本地目录」。
         </p>
         <button type="button" class="btn btn-primary" @click="activeTab = 'search'">
           <Sparkles :size="14" />
@@ -365,10 +396,21 @@ async function submitConvert(): Promise<void> {
                   <span class="badge badge-accent tabular-nums">
                     {{ formatQuantLabel(m.quant_bits) }}
                   </span>
+                  <span
+                    v-if="envStore.isTorch && m.format === 'mlx'"
+                    class="badge badge-warn"
+                    title="MLX 量化/权重格式仅支持在 macOS Apple Silicon 上训练"
+                  >
+                    仅 macOS MLX 可训练
+                  </span>
                 </div>
               </td>
               <td>
-                <span v-if="m.native_gguf" class="badge badge-ok" title="支持通过 mlx_lm 原生导出 F16 GGUF">
+                <span
+                  v-if="!envStore.isTorch && m.native_gguf"
+                  class="badge badge-ok"
+                  title="支持通过 mlx_lm 原生导出 F16 GGUF"
+                >
                   原生 F16 GGUF
                 </span>
                 <span v-else class="badge badge-neutral" title="导出 GGUF 时需使用通用 llama.cpp 转换链路">
@@ -381,6 +423,8 @@ async function submitConvert(): Promise<void> {
                   <button
                     type="button"
                     class="btn btn-sm btn-soft"
+                    :disabled="envStore.isTorch && m.format === 'mlx'"
+                    :title="envStore.isTorch && m.format === 'mlx' ? '仅 macOS MLX 可训练' : undefined"
                     @click="workbench.openTrainWith({ baseModelId: m.id })"
                   >
                     <Play :size="12" />
@@ -397,7 +441,7 @@ async function submitConvert(): Promise<void> {
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost"
-                    title="在访达中显示"
+                    :title="envStore.isTorch ? '在资源管理器中显示' : '在访达中显示'"
                     @click="handleReveal(m.local_path)"
                   >
                     <FolderOpen :size="13" />
@@ -424,7 +468,9 @@ async function submitConvert(): Promise<void> {
         <div class="panel-header">
           <div>
             <h3 class="section-title">精选推荐模型</h3>
-            <p class="section-sub">已根据当前统一内存（{{ totalMemGB > 0 ? `${totalMemGB.toFixed(0)} GB` : '检测中' }}）评估适配度</p>
+            <p class="section-sub">
+              已根据当前{{ envStore.isTorch && envStore.vramGB > 0 ? '显存' : '统一内存' }}（{{ totalMemGB > 0 ? `${totalMemGB.toFixed(0)} GB` : '检测中' }}）评估适配度
+            </p>
           </div>
         </div>
         <div class="panel-body">
@@ -483,7 +529,12 @@ async function submitConvert(): Promise<void> {
                 v-model="searchQuery"
                 type="text"
                 class="input input-sm search-input"
-                placeholder="输入关键词，如 mlx-community Qwen2.5"
+                :placeholder="
+                  envStore.isTorch
+                    ? '输入 HF 仓库名或关键词，如 Qwen/Qwen2.5-0.5B-Instruct'
+                    : '输入关键词，如 mlx-community Qwen2.5'
+                "
+                @input="searchQueryTouched = true"
               />
             </div>
             <button
@@ -500,7 +551,12 @@ async function submitConvert(): Promise<void> {
         <div v-if="modelsStore.searchResults.length === 0" class="empty-state">
           <div class="empty-state-icon"><Search :size="18" /></div>
           <h4 class="empty-state-title">输入关键词搜索更多模型</h4>
-          <p class="empty-state-desc">建议搜索包含 <code>mlx-community</code> 的 4-bit / 8-bit 量化仓库以获得更佳速度与内存表现。</p>
+          <p v-if="envStore.isTorch" class="empty-state-desc">
+            建议搜索标准 Hugging Face safetensors 仓库，如 <code>Qwen/Qwen2.5-0.5B-Instruct</code> 或 <code>Qwen/Qwen2.5-1.5B-Instruct</code>。
+          </p>
+          <p v-else class="empty-state-desc">
+            建议搜索包含 <code>mlx-community</code> 的 4-bit / 8-bit 量化仓库以获得更佳速度与内存表现。
+          </p>
         </div>
 
         <div v-else class="table-wrap">
@@ -722,7 +778,7 @@ async function submitConvert(): Promise<void> {
     <div v-if="importOpen" class="modal-backdrop" @click.self="!importing && (importOpen = false)">
       <div class="modal-dialog" role="dialog" aria-modal="true">
         <div class="modal-header">
-          <h3 class="modal-title">导入本地 MLX 模型目录</h3>
+          <h3 class="modal-title">{{ envStore.isTorch ? '导入本地模型目录' : '导入本地 MLX 模型目录' }}</h3>
           <button
             type="button"
             class="btn btn-ghost btn-icon"

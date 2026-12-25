@@ -213,6 +213,8 @@ export type TokenStatus = main.TokenStatus
 export type CleanCopyResult = main.CleanCopyResult
 export type SysSnapshot = sysmon.Snapshot
 export type EnvStatus = env.Status
+export type GPUInfo = env.GPUInfo
+export type BackendCapabilities = env.BackendCapabilities
 export type ActiveTask = task.ActiveTask
 export type LogLine = task.LogLine
 export type PresetModel = model.PresetModel
@@ -312,8 +314,11 @@ export const wailsApi = {
 
   env: {
     detect: (): Promise<EnvStatus> => call(() => WailsApp.EnvDetect()),
+    installRuntime: (pypiMirror: string, upgrade: boolean): Promise<void> =>
+      call(() => WailsApp.EnvInstallRuntime(pypiMirror, upgrade)),
     installMLX: (pypiMirror: string, upgrade: boolean): Promise<void> =>
       call(() => WailsApp.EnvInstallMLX(pypiMirror, upgrade)),
+    downloadGGUFScript: (): Promise<string> => call(() => WailsApp.EnvDownloadGGUFScript()),
     installGGUF: (pypiMirror: string, convertScriptPath: string): Promise<void> =>
       call(() => WailsApp.EnvInstallGGUF(pypiMirror, convertScriptPath)),
     installKB: (pypiMirror: string): Promise<void> =>
@@ -337,6 +342,7 @@ export const wailsApi = {
       call(() => WailsApp.SelectFile(title, patterns)),
     selectFiles: (title: string, patterns: string[] = []): Promise<string[]> =>
       call(() => WailsApp.SelectFiles(title, patterns)),
+    pickGGUFFile: (): Promise<string> => call(() => WailsApp.DialogPickGGUFFile()),
     saveFile: (title: string, defaultFilename: string, patterns: string[] = []): Promise<string> =>
       call(() => WailsApp.SaveFile(title, defaultFilename, patterns)),
   },

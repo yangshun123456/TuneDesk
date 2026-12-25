@@ -17,6 +17,7 @@ import {
 import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import {
+  basenamePath,
   formatBytes,
   formatExportRoute,
   formatExportStatus,
@@ -223,6 +224,14 @@ async function pickLlamaDirAndSave(): Promise<void> {
   }
 }
 
+async function handleDownloadGGUFScript(): Promise<void> {
+  const outPath = await envStore.downloadGGUFScript()
+  if (outPath) {
+    workbench.notify(`已下载 convert_hf_to_gguf.py：${outPath}`, 'ok')
+    schedulePlan()
+  }
+}
+
 async function handleInstallGGUFVenv(): Promise<void> {
   installLogs.value = []
   const mirror = appStore.settings?.pypi_mirror || ''
@@ -267,13 +276,20 @@ async function handleReveal(path: string): Promise<void> {
   try {
     await wailsApi.revealInFinder(path)
   } catch (err) {
-    workbench.notify(err instanceof Error ? err.message : '无法打开访达', 'err')
+    workbench.notify(
+      err instanceof Error
+        ? err.message
+        : envStore.isTorch
+          ? '无法打开资源管理器'
+          : '无法打开访达',
+      'err',
+    )
   }
 }
 
 function openOllamaModal(job: ExportJobRecord): void {
   ollamaJob.value = job
-  const fileBase = job.output_path.split('/').filter(Boolean).pop()?.replace(/\.gguf$/i, '') || 'mlx-model'
+  const fileBase = basenamePath(job.output_path).replace(/\.gguf$/i, '') || 'local-model'
   ollamaModelName.value = fileBase.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
   const srcModel = modelsStore.localModels.find((m) => m.id === job.source_model_id)
   ollamaModelType.value = srcModel?.model_type || ''
@@ -416,9 +432,17 @@ async function handleImportOllama(): Promise<void> {
               <span class="field-label">自动判定导出链路：</span>
               <span
                 class="badge"
-                :class="trainStore.exportPlan.route === 'native_f16' ? 'badge-ok' : 'badge-accent'"
+                :class="
+                  !envStore.isTorch && trainStore.exportPlan.route === 'native_f16'
+                    ? 'badge-ok'
+                    : 'badge-accent'
+                "
               >
-                {{ formatExportRoute(trainStore.exportPlan.route) }}
+                {{
+                  envStore.isTorch
+                    ? 'llama.cpp 转换+量化'
+                    : formatExportRoute(trainStore.exportPlan.route)
+                }}
               </span>
               <span v-if="trainStore.exportPlan.needs_dequantize" class="badge badge-warn">
                 含反量化步骤
@@ -467,11 +491,25 @@ async function handleImportOllama(): Promise<void> {
           <div v-if="missingLlama" class="dep-row">
             <div class="dep-info">
               <div class="dep-title">缺少 llama.cpp（需要 llama-quantize 与 convert_hf_to_gguf.py）</div>
-              <div class="field-hint">
+              <div v-if="envStore.isTorch" class="field-hint">
+                复用 torch-venv 并自动下载 convert_hf_to_gguf.py；如导出量化格式（Q4_K_M / Q8_0 等），请同时指定包含 <code>llama-quantize.exe</code> 的 llama.cpp 目录。
+              </div>
+              <div v-else class="field-hint">
                 可通过终端运行 <code>brew install llama.cpp</code> 或编译源码目录，然后指定本地路径。
               </div>
             </div>
             <div class="dep-actions">
+              <button
+                v-if="envStore.isTorch"
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="envStore.downloadingGGUFScript"
+                @click="handleDownloadGGUFScript"
+              >
+                <Loader2 v-if="envStore.downloadingGGUFScript" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>下载 convert_hf_to_gguf.py</span>
+              </button>
               <button type="button" class="btn btn-sm btn-secondary" @click="pickLlamaDirAndSave">
                 指定 llama.cpp 目录
               </button>
@@ -480,15 +518,32 @@ async function handleImportOllama(): Promise<void> {
 
           <div v-if="missingGGUFVenv" class="dep-row">
             <div class="dep-info">
-              <div class="dep-title">缺少独立 gguf-venv 转换环境</div>
-              <div class="field-hint">
+              <div class="dep-title">
+                {{ envStore.isTorch ? 'GGUF 转换运行环境准备' : '缺少独立 gguf-venv 转换环境' }}
+              </div>
+              <div v-if="envStore.isTorch" class="field-hint">
+                复用 torch-venv 并自动下载 convert_hf_to_gguf.py；如需隔离环境也可手动安装 gguf-venv。
+              </div>
+              <div v-else class="field-hint">
                 将创建独立隔离环境安装 gguf / torch / sentencepiece 等依赖，不会污染 mlx-venv 训练环境。
               </div>
             </div>
             <div class="dep-actions">
               <button
+                v-if="envStore.isTorch"
                 type="button"
                 class="btn btn-sm btn-primary"
+                :disabled="envStore.downloadingGGUFScript"
+                @click="handleDownloadGGUFScript"
+              >
+                <Loader2 v-if="envStore.downloadingGGUFScript" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>下载 convert_hf_to_gguf.py</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.isTorch ? 'btn-secondary' : 'btn-primary'"
                 :disabled="envStore.installingGGUF"
                 @click="handleInstallGGUFVenv"
               >
@@ -580,7 +635,7 @@ async function handleImportOllama(): Promise<void> {
                     v-if="job.output_path"
                     type="button"
                     class="btn btn-sm btn-ghost"
-                    title="在访达中显示"
+                    :title="envStore.isTorch ? '在资源管理器中显示' : '在访达中显示'"
                     @click="handleReveal(job.output_path)"
                   >
                     <FolderOpen :size="13" />
@@ -786,6 +841,13 @@ async function handleImportOllama(): Promise<void> {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.dep-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .header-with-icon {

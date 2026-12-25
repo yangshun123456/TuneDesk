@@ -17,13 +17,21 @@ import {
 } from 'lucide-vue-next'
 import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
-import { formatBytes, formatDurationMs, formatTime, copyToClipboard } from '@/lib/format'
+import {
+  basenamePath,
+  copyToClipboard,
+  formatBytes,
+  formatDurationMs,
+  formatTime,
+} from '@/lib/format'
 import { parseTaskConflict, wailsApi, type AdapterRecord } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
+import { useEnvStore } from '@/stores/env'
 import { useModelsStore } from '@/stores/models'
 import { useTasksStore } from '@/stores/tasks'
 import { useTrainStore } from '@/stores/train'
 
+const envStore = useEnvStore()
 const modelsStore = useModelsStore()
 const trainStore = useTrainStore()
 const tasksStore = useTasksStore()
@@ -59,6 +67,18 @@ const compareForm = ref({
   temperature: 0.7,
   max_tokens: 512,
 })
+const comparePromptTouched = ref(false)
+watch(
+  () => envStore.isTorch,
+  (isTorch) => {
+    if (!comparePromptTouched.value) {
+      compareForm.value.prompt = isTorch
+        ? '请用简洁中文解释什么是 LoRA 微调，以及它在本地 GPU 上有什么优势。'
+        : '请用简洁中文解释什么是 LoRA 微调，以及它在 Apple Silicon 上有什么优势。'
+    }
+  },
+  { immediate: true },
+)
 const copiedSide = ref<'base' | 'adapter' | ''>('')
 
 // 融合弹窗
@@ -102,10 +122,11 @@ const fuseLogs = computed(() => {
 })
 
 const compareStageText = computed(() => {
+  const memLabel = envStore.isTorch ? '显存' : '统一内存'
   if (trainStore.compareStage === 'adapter' || tasksStore.compareStage === 'adapter') {
-    return '阶段 2/2：正在加载 LoRA 适配器并生成回复（顺序执行以节省统一内存）…'
+    return `阶段 2/2：正在加载 LoRA 适配器并生成回复（顺序执行以节省${memLabel}）…`
   }
-  return '阶段 1/2：正在运行基座模型推理（顺序执行以节省统一内存）…'
+  return `阶段 1/2：正在运行基座模型推理（顺序执行以节省${memLabel}）…`
 })
 
 function syncSelectedAdapter(adapter: AdapterRecord | null): void {
@@ -151,7 +172,14 @@ async function handleReveal(path: string): Promise<void> {
   try {
     await wailsApi.revealInFinder(path)
   } catch (err) {
-    workbench.notify(err instanceof Error ? err.message : '无法打开访达', 'err')
+    workbench.notify(
+      err instanceof Error
+        ? err.message
+        : envStore.isTorch
+          ? '无法打开资源管理器'
+          : '无法打开访达',
+      'err',
+    )
   }
 }
 
@@ -171,7 +199,7 @@ async function pickImportDir(): Promise<void> {
     if (dir) {
       importForm.value.dir_path = dir
       if (!importForm.value.name) {
-        importForm.value.name = dir.split('/').filter(Boolean).pop() || '外部 Adapter'
+        importForm.value.name = basenamePath(dir) || '外部 Adapter'
       }
     }
   } catch (err) {
@@ -315,7 +343,12 @@ async function submitFuse(): Promise<void> {
         lastFuseTaskId.value = tasksStore.activeTask.id
       }
       fuseOpen.value = false
-      workbench.notify('已开始融合独立 MLX 模型，完成后将自动出现在本地模型库', 'info')
+      workbench.notify(
+        envStore.isTorch
+          ? '已开始融合为独立 HF 模型，完成后将自动出现在本地模型库'
+          : '已开始融合独立 MLX 模型，完成后将自动出现在本地模型库',
+        'info',
+      )
       return
     }
     const conflict = parseTaskConflict(trainStore.error)
@@ -336,7 +369,13 @@ async function submitFuse(): Promise<void> {
     <div class="page-toolbar">
       <div>
         <h3 class="section-title">LoRA Adapter 与检查点管理</h3>
-        <p class="section-sub">管理微调权重、重命名与备注、执行基座 vs LoRA 同屏对比或融合为独立 MLX 模型</p>
+        <p class="section-sub">
+          {{
+            envStore.isTorch
+              ? '管理微调权重、重命名与备注、执行基座 vs LoRA 同屏对比或融合为独立 HF 模型'
+              : '管理微调权重、重命名与备注、执行基座 vs LoRA 同屏对比或融合为独立 MLX 模型'
+          }}
+        </p>
       </div>
       <button type="button" class="btn btn-secondary" @click="openImportModal">
         <FolderPlus :size="14" />
@@ -375,7 +414,10 @@ async function submitFuse(): Promise<void> {
               <span class="badge badge-neutral tabular-nums">{{ a.checkpoints?.length || 0 }}</span>
             </div>
             <div class="adapter-item-meta">
-              <span>{{ a.base_model_name || '未绑定基座' }}</span>
+              <span>
+                {{ a.base_model_name || '未绑定基座' }}
+                <template v-if="envStore.isTorch && a.format"> · {{ a.format.toUpperCase() }}</template>
+              </span>
               <span class="tabular-nums">{{ formatBytes(a.size_bytes) }}</span>
             </div>
           </button>
@@ -394,7 +436,7 @@ async function submitFuse(): Promise<void> {
             <div class="page-toolbar-group">
               <button type="button" class="btn btn-sm btn-soft" @click="openFuseModal()">
                 <Merge :size="13" />
-                <span>融合为独立 MLX 模型</span>
+                <span>{{ envStore.isTorch ? '融合为独立 HF 模型' : '融合为独立 MLX 模型' }}</span>
               </button>
               <button
                 type="button"
@@ -407,7 +449,7 @@ async function submitFuse(): Promise<void> {
               <button
                 type="button"
                 class="btn btn-sm btn-ghost"
-                title="在访达中显示"
+                :title="envStore.isTorch ? '在资源管理器中显示' : '在访达中显示'"
                 @click="handleReveal(selectedAdapter.adapter_path)"
               >
                 <FolderOpen :size="13" />
@@ -541,7 +583,9 @@ async function submitFuse(): Promise<void> {
               <Scale :size="15" />
               <div>
                 <h3 class="section-title">基座 vs LoRA 同屏对比</h3>
-                <p class="section-sub">先运行基座、再加载 LoRA 顺序执行，避免双倍统一内存峰值</p>
+                <p class="section-sub">
+                  先运行基座、再加载 LoRA 顺序执行，避免双倍{{ envStore.isTorch ? '显存' : '统一内存' }}峰值
+                </p>
               </div>
             </div>
             <button
@@ -601,7 +645,12 @@ async function submitFuse(): Promise<void> {
 
             <div class="form-field">
               <label class="field-label">测试问题</label>
-              <textarea v-model="compareForm.prompt" class="textarea" rows="2" />
+              <textarea
+                v-model="compareForm.prompt"
+                class="textarea"
+                rows="2"
+                @input="comparePromptTouched = true"
+              />
             </div>
 
             <div v-if="trainStore.compareResult" class="compare-grid">
@@ -712,11 +761,11 @@ async function submitFuse(): Promise<void> {
       </div>
     </div>
 
-    <!-- 融合为独立 MLX 模型弹窗 -->
+    <!-- 融合为独立模型弹窗 -->
     <div v-if="fuseOpen" class="modal-backdrop" @click.self="!fusing && (fuseOpen = false)">
       <div class="modal-dialog" role="dialog" aria-modal="true">
         <div class="modal-header">
-          <h3 class="modal-title">融合为独立 MLX 模型</h3>
+          <h3 class="modal-title">{{ envStore.isTorch ? '融合为独立 HF 模型' : '融合为独立 MLX 模型' }}</h3>
           <button type="button" class="btn btn-ghost btn-icon" @click="fuseOpen = false">
             <X :size="15" />
           </button>

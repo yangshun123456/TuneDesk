@@ -12,6 +12,7 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  FolderOpen,
   Loader2,
   MessageSquarePlus,
   Play,
@@ -22,17 +23,19 @@ import {
   X,
 } from 'lucide-vue-next'
 import ErrorCard from '@/components/ErrorCard.vue'
-import { copyToClipboard, formatServerState } from '@/lib/format'
-import { parseTaskConflict, type ChatMessage, type ChatTurn } from '@/lib/wails'
+import { basenamePath, copyToClipboard, formatServerState } from '@/lib/format'
+import { parseTaskConflict, wailsApi, type ChatMessage, type ChatTurn } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useAppStore } from '@/stores/app'
 import { useChatStore } from '@/stores/chat'
 import { useDatasetsStore } from '@/stores/datasets'
+import { useEnvStore } from '@/stores/env'
 import { useKBStore } from '@/stores/kb'
 import { useModelsStore } from '@/stores/models'
 import { useTrainStore } from '@/stores/train'
 
 const appStore = useAppStore()
+const envStore = useEnvStore()
 const modelsStore = useModelsStore()
 const trainStore = useTrainStore()
 const datasetsStore = useDatasetsStore()
@@ -41,8 +44,11 @@ const chatStore = useChatStore()
 const workbench = useWorkbench()
 
 // API 服务配置
+const modelSourceMode = ref<'dir' | 'gguf'>('dir')
 const serverForm = ref({
   model_id: '',
+  gguf_path: '',
+  gpu_layers: -1,
   adapter_id: '',
   checkpoint: '',
   lan_enabled: false,
@@ -81,6 +87,58 @@ const curating = ref(false)
 const selectedAdapter = computed(() =>
   trainStore.adapters.find((a) => a.id === serverForm.value.adapter_id) ?? null,
 )
+
+const completedGGUFJobs = computed(() =>
+  trainStore.exportJobs.filter(
+    (j) =>
+      j.status === 'completed' &&
+      j.output_path &&
+      j.output_path.toLowerCase().endsWith('.gguf'),
+  ),
+)
+
+const hasCustomGGUFPath = computed(() => {
+  const path = serverForm.value.gguf_path.trim()
+  if (!path) return false
+  return !completedGGUFJobs.value.some((j) => j.output_path === path)
+})
+
+const canStartServer = computed(() =>
+  modelSourceMode.value === 'gguf'
+    ? Boolean(serverForm.value.gguf_path.trim())
+    : Boolean(serverForm.value.model_id),
+)
+
+function switchModelSourceMode(mode: 'dir' | 'gguf'): void {
+  if (isServerRunning.value || modelSourceMode.value === mode) return
+  modelSourceMode.value = mode
+  if (mode === 'gguf') {
+    // Decision 1.A：GGUF 模式必须清空并隐藏 LoRA Adapter 与目录模型选择。
+    serverForm.value.adapter_id = ''
+    serverForm.value.checkpoint = ''
+    if (!serverForm.value.gguf_path && completedGGUFJobs.value.length > 0) {
+      serverForm.value.gguf_path = completedGGUFJobs.value[0].output_path
+    }
+  } else {
+    serverForm.value.gguf_path = ''
+    if (!serverForm.value.model_id && modelsStore.localModels.length > 0) {
+      serverForm.value.model_id = modelsStore.localModels[0].id
+    }
+  }
+}
+
+async function pickGGUFFile(): Promise<void> {
+  try {
+    const file = await wailsApi.dialog.pickGGUFFile()
+    if (file) {
+      serverForm.value.gguf_path = file
+      serverForm.value.adapter_id = ''
+      serverForm.value.checkpoint = ''
+    }
+  } catch (err) {
+    workbench.notify(err instanceof Error ? err.message : '选择 GGUF 文件失败', 'err')
+  }
+}
 
 const selectedKb = computed(() =>
   kbStore.bases.find((b) => b.id === selectedKbId.value) ?? null,
@@ -146,8 +204,10 @@ watch(
 
 onMounted(async () => {
   await Promise.all([
+    envStore.detect(),
     modelsStore.scanAndList(),
     trainStore.loadAdapters(),
+    trainStore.loadExportJobs(),
     datasetsStore.loadDatasets(),
     kbStore.loadBases(),
     chatStore.refreshServerStatus(),
@@ -168,14 +228,24 @@ onMounted(async () => {
 })
 
 async function handleStartServer(): Promise<void> {
-  if (!serverForm.value.model_id) {
+  const isGGUF = modelSourceMode.value === 'gguf'
+  if (isGGUF && !serverForm.value.gguf_path.trim()) {
+    workbench.notify('请先选择要加载的 GGUF 模型文件', 'warn')
+    return
+  }
+  if (!isGGUF && !serverForm.value.model_id) {
     workbench.notify('请先选择要挂载的本地模型', 'warn')
     return
   }
+  const rawLayers = String(serverForm.value.gpu_layers ?? '').trim()
+  const parsedLayers = rawLayers === '' ? -1 : Number(rawLayers)
+  const gpuLayers = Number.isFinite(parsedLayers) ? parsedLayers : -1
   const ok = await chatStore.startServer({
-    model_id: serverForm.value.model_id,
-    adapter_id: serverForm.value.adapter_id,
-    checkpoint: serverForm.value.checkpoint,
+    model_id: isGGUF ? '' : serverForm.value.model_id,
+    gguf_path: isGGUF ? serverForm.value.gguf_path.trim() : '',
+    gpu_layers: isGGUF ? gpuLayers : 0,
+    adapter_id: isGGUF ? '' : serverForm.value.adapter_id,
+    checkpoint: isGGUF ? '' : serverForm.value.checkpoint,
     host: serverForm.value.lan_enabled ? '0.0.0.0' : '127.0.0.1',
     port: Number(serverForm.value.port) || 8080,
     api_key: serverForm.value.api_key.trim(),
@@ -394,6 +464,26 @@ async function submitCurate(): Promise<void> {
         </div>
 
         <div class="page-toolbar-group">
+          <div class="segmented" role="tablist" aria-label="模型加载方式">
+            <button
+              type="button"
+              class="segmented-item"
+              :class="{ active: modelSourceMode === 'dir' }"
+              :disabled="isServerRunning"
+              @click="switchModelSourceMode('dir')"
+            >
+              目录模型
+            </button>
+            <button
+              type="button"
+              class="segmented-item"
+              :class="{ active: modelSourceMode === 'gguf' }"
+              :disabled="isServerRunning"
+              @click="switchModelSourceMode('gguf')"
+            >
+              GGUF 文件
+            </button>
+          </div>
           <button type="button" class="btn btn-sm btn-secondary" @click="snippetsOpen = !snippetsOpen">
             <Code2 :size="13" />
             <span>{{ snippetsOpen ? '隐藏接入示例' : '查看接入示例' }}</span>
@@ -412,7 +502,7 @@ async function submitCurate(): Promise<void> {
             v-else
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="isServerBusyState || !serverForm.model_id"
+            :disabled="isServerBusyState || !canStartServer"
             @click="handleStartServer"
           >
             <Loader2 v-if="isServerBusyState" :size="12" class="spin" />
@@ -423,33 +513,84 @@ async function submitCurate(): Promise<void> {
       </div>
 
       <div class="server-controls-grid">
-        <div class="form-field">
-          <label class="field-label">模型</label>
-          <select v-model="serverForm.model_id" class="select select-sm" :disabled="isServerRunning">
-            <option value="" disabled>选择本地模型</option>
-            <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
-              {{ m.repo_id }}
-            </option>
-          </select>
-        </div>
-        <div class="form-field">
-          <label class="field-label">LoRA Adapter（可选）</label>
-          <select v-model="serverForm.adapter_id" class="select select-sm" :disabled="isServerRunning">
-            <option value="">不挂载 Adapter</option>
-            <option v-for="a in trainStore.adapters" :key="a.id" :value="a.id">
-              {{ a.name }}
-            </option>
-          </select>
-        </div>
-        <div class="form-field">
-          <label class="field-label">检查点</label>
-          <select v-model="serverForm.checkpoint" class="select select-sm" :disabled="isServerRunning || !selectedAdapter">
-            <option value="">最终权重</option>
-            <option v-for="c in selectedAdapter?.checkpoints || []" :key="c.filename" :value="c.filename">
-              {{ c.filename }}
-            </option>
-          </select>
-        </div>
+        <template v-if="modelSourceMode === 'dir'">
+          <div class="form-field">
+            <label class="field-label">模型</label>
+            <select v-model="serverForm.model_id" class="select select-sm" :disabled="isServerRunning">
+              <option value="" disabled>选择本地模型</option>
+              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+                {{ m.repo_id }}
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label">LoRA Adapter（可选）</label>
+            <select v-model="serverForm.adapter_id" class="select select-sm" :disabled="isServerRunning">
+              <option value="">不挂载 Adapter</option>
+              <option v-for="a in trainStore.adapters" :key="a.id" :value="a.id">
+                {{ a.name }}
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="field-label">检查点</label>
+            <select v-model="serverForm.checkpoint" class="select select-sm" :disabled="isServerRunning || !selectedAdapter">
+              <option value="">最终权重</option>
+              <option v-for="c in selectedAdapter?.checkpoints || []" :key="c.filename" :value="c.filename">
+                {{ c.filename }}
+              </option>
+            </select>
+          </div>
+        </template>
+        <template v-else>
+          <div class="form-field gguf-field">
+            <label class="field-label">GGUF 模型文件</label>
+            <div class="input-row">
+              <select
+                v-model="serverForm.gguf_path"
+                class="select select-sm"
+                :disabled="isServerRunning"
+              >
+                <option value="" disabled>
+                  {{ completedGGUFJobs.length > 0 ? '选择已导出的 GGUF 或点击右侧浏览' : '暂无已导出记录，请点击右侧浏览' }}
+                </option>
+                <option
+                  v-if="hasCustomGGUFPath"
+                  :value="serverForm.gguf_path"
+                >
+                  {{ basenamePath(serverForm.gguf_path) }}（手动选择）
+                </option>
+                <option
+                  v-for="job in completedGGUFJobs"
+                  :key="job.id"
+                  :value="job.output_path"
+                >
+                  {{ basenamePath(job.output_path) }}（{{ job.target_format.toUpperCase() }}）
+                </option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                :disabled="isServerRunning"
+                @click="pickGGUFFile"
+              >
+                <FolderOpen :size="12" />
+                <span>选择文件</span>
+              </button>
+            </div>
+          </div>
+          <div class="form-field gpu-layers-field">
+            <label class="field-label" title="-1 自动将全部层卸载到 GPU，0 为纯 CPU">GPU 层数</label>
+            <input
+              v-model.number="serverForm.gpu_layers"
+              type="number"
+              min="-1"
+              class="input input-sm tabular-nums"
+              :disabled="isServerRunning"
+              title="-1 自动将全部层卸载到 GPU，0 为纯 CPU"
+            />
+          </div>
+        </template>
         <div class="form-field port-field">
           <label class="field-label">端口</label>
           <input v-model.number="serverForm.port" type="number" class="input input-sm tabular-nums" :disabled="isServerRunning" />
@@ -475,6 +616,20 @@ async function submitCurate(): Promise<void> {
             <input v-model="serverForm.lan_enabled" type="checkbox" :disabled="isServerRunning" />
             <span>允许局域网访问（0.0.0.0）</span>
           </label>
+        </div>
+      </div>
+
+      <div v-if="modelSourceMode === 'gguf'" class="banner banner-info">
+        <AlertTriangle :size="14" class="banner-icon" />
+        <div class="banner-content">
+          GGUF 模型需先融合再导出，不支持动态挂载 PEFT LoRA
+        </div>
+      </div>
+
+      <div v-if="modelSourceMode === 'gguf' && !envStore.llamaServerPath" class="banner banner-warn">
+        <AlertTriangle :size="14" class="banner-icon" />
+        <div class="banner-content">
+          未检测到 <code>llama-server</code>：请在「环境设置」中配置或安装 llama.cpp 后再启动 GGUF 推理服务。
         </div>
       </div>
 
@@ -938,6 +1093,16 @@ async function submitCurate(): Promise<void> {
 .port-field {
   flex: 0 0 88px !important;
   min-width: 88px !important;
+}
+
+.gguf-field {
+  flex: 2 !important;
+  min-width: 240px !important;
+}
+
+.gpu-layers-field {
+  flex: 0 0 92px !important;
+  min-width: 92px !important;
 }
 
 .key-field {

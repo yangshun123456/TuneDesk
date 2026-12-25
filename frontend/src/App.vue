@@ -164,15 +164,21 @@ const showOnboarding = computed(() => {
   if (wizardDismissed.value) return false
   const needDone = appStore.settings ? !appStore.settings.onboarding_done : false
   const archBad = envStore.status ? !envStore.archSupported : false
-  const mlxMissing = envStore.status ? !envStore.mlxReady : false
-  return needDone || archBad || mlxMissing
+  const runtimeMissing = envStore.status ? !envStore.runtimeReady : false
+  return needDone || archBad || runtimeMissing
 })
 
 const pageMeta = computed<{ title: string; subtitle: string }>(() => {
+  const isTorch = envStore.isTorch
   switch (appStore.currentRoute) {
     case 'home':
     case 'models':
-      return { title: '模型下载与库', subtitle: '本地模型扫描、推荐下载与 HF 转 MLX 量化' }
+      return {
+        title: '模型下载与库',
+        subtitle: isTorch
+          ? '本地模型扫描、推荐下载与 Hugging Face 模型管理'
+          : '本地模型扫描、推荐下载与 HF 转 MLX 量化',
+      }
     case 'datasets':
       return { title: '训练数据', subtitle: 'JSONL 逐行校验、切分、Token 分布分析与样本合并' }
     case 'kb':
@@ -180,23 +186,51 @@ const pageMeta = computed<{ title: string; subtitle: string }>(() => {
     case 'train':
       return { title: '微调训练', subtitle: '显存估算预警、超参数预设、实时 Loss 曲线与续训' }
     case 'adapters':
-      return { title: 'LoRA 管理', subtitle: '检查点维护、基座 vs LoRA 同屏对比与权重融合' }
+      return {
+        title: 'LoRA 管理',
+        subtitle: isTorch
+          ? '检查点维护、基座 vs LoRA 同屏对比与权重融合（PEFT）'
+          : '检查点维护、基座 vs LoRA 同屏对比与权重融合',
+      }
     case 'export':
-      return { title: '导出 GGUF', subtitle: '自动链路判定、空间预检与 Ollama Modelfile 生成' }
+      return {
+        title: '导出 GGUF',
+        subtitle: isTorch
+          ? 'llama.cpp 转换量化、空间预检与 Ollama Modelfile 生成'
+          : '自动链路判定、空间预检与 Ollama Modelfile 生成',
+      }
     case 'server':
     case 'chat':
-      return { title: 'API 与聊天', subtitle: '本地 OpenAI 兼容服务、流式对话与样本回流修正' }
+      return {
+        title: 'API 与聊天',
+        subtitle: isTorch
+          ? '本地 OpenAI 兼容服务（Transformers / llama-server）、流式对话与样本回流'
+          : '本地 OpenAI 兼容服务、流式对话与样本回流修正',
+      }
     case 'settings':
-      return { title: '环境设置', subtitle: '硬件检测、双独立 venv、镜像源、Token 与诊断导出' }
+      return {
+        title: '环境设置',
+        subtitle: isTorch
+          ? 'GPU 档位、独立 venv、PyTorch 源、llama-server 与诊断导出'
+          : '硬件检测、双独立 venv、镜像源、Token 与诊断导出',
+      }
     default:
-      return { title: '模型下载与库', subtitle: 'Apple Silicon 本地大模型微调工作台' }
+      return {
+        title: '模型下载与库',
+        subtitle: isTorch
+          ? 'Windows 本地大模型微调工作台'
+          : 'Apple Silicon 本地大模型微调工作台',
+      }
   }
 })
 
 function handleOnboardingDone(): void {
   manualOnboarding.value = false
   wizardDismissed.value = true
-  notify('环境准备完成，欢迎使用 MLX 工作台', 'ok')
+  notify(
+    envStore.isTorch ? '环境准备完成，欢迎使用本地微调工作台' : '环境准备完成，欢迎使用 MLX 工作台',
+    'ok',
+  )
 }
 
 function handleOnboardingSkip(): void {
@@ -255,7 +289,7 @@ onUnmounted(() => {
             运行中：{{ formatTaskKind(tasksStore.activeTask.kind) }}
           </span>
           <button
-            v-if="appStore.wailsReady && !envStore.mlxReady"
+            v-if="appStore.wailsReady && !envStore.runtimeReady"
             type="button"
             class="btn btn-sm btn-soft"
             @click="openOnboarding"

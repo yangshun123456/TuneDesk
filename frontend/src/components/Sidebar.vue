@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-vue-next'
 import appIcon from '@/assets/appicon.png'
+import { formatProviderLabel } from '@/lib/format'
 import MemoryMeter from './MemoryMeter.vue'
 import { useAppStore, type WorkbenchRoute } from '@/stores/app'
 import { useEnvStore } from '@/stores/env'
@@ -58,6 +59,19 @@ function isActive(route: WorkbenchRoute): boolean {
   if (route === 'chat' && props.currentRoute === 'server') return true
   return props.currentRoute === route
 }
+
+const brandSub = computed(() =>
+  envStore.isTorch
+    ? envStore.provider
+      ? `Windows · ${formatProviderLabel(envStore.provider)}`
+      : 'Windows Torch'
+    : 'Apple Silicon',
+)
+
+const meterLabel = computed(() => {
+  if (!envStore.isTorch) return '统一内存'
+  return envStore.vramGB > 0 ? '显存（VRAM）' : '系统内存'
+})
 </script>
 
 <template>
@@ -66,7 +80,7 @@ function isActive(route: WorkbenchRoute): boolean {
       <img :src="appIcon" alt="MLX 工作台" class="brand-mark-img" />
       <div class="brand-text">
         <span class="brand-name">MLX 工作台</span>
-        <span class="brand-sub">Apple Silicon</span>
+        <span class="brand-sub">{{ brandSub }}</span>
       </div>
     </div>
 
@@ -87,25 +101,38 @@ function isActive(route: WorkbenchRoute): boolean {
 
     <div class="sidebar-footer no-drag">
       <button
-        v-if="!envStore.mlxReady"
+        v-if="!envStore.runtimeReady"
         type="button"
         class="setup-hint-btn"
         @click="emit('openOnboarding')"
       >
         <Sparkles :size="12" />
-        <span>配置 MLX 运行环境</span>
+        <span>{{ envStore.isTorch ? '配置训练运行环境' : '配置 MLX 运行环境' }}</span>
       </button>
 
-      <MemoryMeter @navigate="emit('navigate', $event)" />
+      <MemoryMeter
+        :label="meterLabel"
+        unit="GB"
+        :total-gb="envStore.isTorch && envStore.vramGB > 0 ? envStore.vramGB : undefined"
+        @navigate="emit('navigate', $event)"
+      />
 
       <div class="version-row">
         <span class="version-text tabular-nums">v{{ appStore.version }}</span>
         <span
           class="env-dot"
-          :class="{ ready: envStore.mlxReady }"
-          :title="envStore.mlxReady ? 'MLX 环境已就绪' : 'MLX 环境尚未就绪'"
+          :class="{ ready: envStore.runtimeReady }"
+          :title="
+            envStore.runtimeReady
+              ? envStore.isTorch
+                ? 'torch-venv 环境已就绪'
+                : 'MLX 环境已就绪'
+              : envStore.isTorch
+                ? 'torch-venv 环境尚未就绪'
+                : 'MLX 环境尚未就绪'
+          "
         >
-          {{ envStore.mlxReady ? '环境就绪' : '待配置' }}
+          {{ envStore.runtimeReady ? '环境就绪' : '待配置' }}
         </span>
       </div>
     </div>

@@ -68,7 +68,11 @@ export function DatasetTokenStats(arg1:string,arg2:string,arg3:number):Promise<d
 
 export function DatasetValidateFile(arg1:string):Promise<dataset.ValidationReport>;
 
+export function DialogPickGGUFFile():Promise<string>;
+
 export function EnvDetect():Promise<env.Status>;
+
+export function EnvDownloadGGUFScript():Promise<string>;
 
 export function EnvDownloadKBModel():Promise<void>;
 
@@ -79,6 +83,8 @@ export function EnvInstallGGUF(arg1:string,arg2:string):Promise<void>;
 export function EnvInstallKB(arg1:string):Promise<void>;
 
 export function EnvInstallMLX(arg1:string,arg2:boolean):Promise<void>;
+
+export function EnvInstallRuntime(arg1:string,arg2:boolean):Promise<void>;
 
 export function ExportImportToOllama(arg1:string,arg2:string):Promise<void>;
 

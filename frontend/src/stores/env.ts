@@ -1,20 +1,47 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { FrontendError, isWailsAvailable, parseAppError, wailsApi, type EnvStatus } from '@/lib/wails'
+import {
+  FrontendError,
+  isWailsAvailable,
+  parseAppError,
+  wailsApi,
+  type BackendCapabilities,
+  type EnvStatus,
+  type GPUInfo,
+} from '@/lib/wails'
 
 export const useEnvStore = defineStore('env', () => {
   const status = ref<EnvStatus | null>(null)
   const detecting = ref(false)
+  const installingRuntime = ref(false)
   const installingMLX = ref(false)
   const installingGGUF = ref(false)
+  const downloadingGGUFScript = ref(false)
   const installingKB = ref(false)
   const downloadingKBModel = ref(false)
   const exportingDiagnostics = ref(false)
   const error = ref<FrontendError | null>(null)
 
   const archSupported = computed(() => Boolean(status.value?.arch_supported))
+  const backend = computed<'mlx' | 'torch'>(() =>
+    status.value?.backend === 'torch' ? 'torch' : 'mlx',
+  )
+  const isTorch = computed(() => backend.value === 'torch')
   const uvReady = computed(() => Boolean(status.value?.uv_path))
   const mlxReady = computed(() => Boolean(status.value?.mlx_venv_ready))
+  const runtimeReady = computed(() => {
+    if (!status.value) return false
+    if (typeof status.value.runtime_venv_ready === 'boolean') {
+      return status.value.runtime_venv_ready || (!isTorch.value && Boolean(status.value.mlx_venv_ready))
+    }
+    return Boolean(status.value.mlx_venv_ready)
+  })
+  const provider = computed(() => status.value?.provider || (isTorch.value ? '' : 'mlx'))
+  const providerMismatch = computed(() => Boolean(status.value?.provider_mismatch))
+  const capabilities = computed<BackendCapabilities | null>(() => status.value?.capabilities ?? null)
+  const vramGB = computed(() => status.value?.vram_gb ?? 0)
+  const gpuCandidates = computed<GPUInfo[]>(() => status.value?.gpu_candidates ?? [])
+  const llamaServerPath = computed(() => status.value?.llama_server_path || '')
   const ggufReady = computed(() => Boolean(status.value?.gguf_venv_ready))
   const kbReady = computed(() => Boolean(status.value?.kb_venv_ready))
   const kbModelReady = computed(() => Boolean(status.value?.kb_model_ready))
@@ -42,18 +69,39 @@ export const useEnvStore = defineStore('env', () => {
     }
   }
 
-  async function installMLX(pypiMirror = '', upgrade = false): Promise<boolean> {
+  async function installRuntime(pypiMirror = '', upgrade = false): Promise<boolean> {
+    installingRuntime.value = true
     installingMLX.value = true
     clearError()
     try {
-      await wailsApi.env.installMLX(pypiMirror, upgrade)
+      await wailsApi.env.installRuntime(pypiMirror, upgrade)
       await detect()
       return true
     } catch (err) {
       error.value = new FrontendError(parseAppError(err))
       return false
     } finally {
+      installingRuntime.value = false
       installingMLX.value = false
+    }
+  }
+
+  async function installMLX(pypiMirror = '', upgrade = false): Promise<boolean> {
+    return installRuntime(pypiMirror, upgrade)
+  }
+
+  async function downloadGGUFScript(): Promise<string | null> {
+    downloadingGGUFScript.value = true
+    clearError()
+    try {
+      const outPath = await wailsApi.env.downloadGGUFScript()
+      await detect()
+      return outPath
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return null
+    } finally {
+      downloadingGGUFScript.value = false
     }
   }
 
@@ -119,21 +167,34 @@ export const useEnvStore = defineStore('env', () => {
   return {
     status,
     detecting,
+    installingRuntime,
     installingMLX,
     installingGGUF,
+    downloadingGGUFScript,
     installingKB,
     downloadingKBModel,
     exportingDiagnostics,
     error,
     archSupported,
+    backend,
+    isTorch,
     uvReady,
     mlxReady,
+    runtimeReady,
+    provider,
+    providerMismatch,
+    capabilities,
+    vramGB,
+    gpuCandidates,
+    llamaServerPath,
     ggufReady,
     kbReady,
     kbModelReady,
     llamaReady,
     detect,
+    installRuntime,
     installMLX,
+    downloadGGUFScript,
     installGGUF,
     installKB,
     downloadKBModel,
