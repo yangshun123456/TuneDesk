@@ -456,6 +456,16 @@ func (s *Service) DeleteCheckpoint(id, filename string) error {
 		if !isDirectChildOf(target, ckptsRoot) {
 			return errorsx.New("invalid_path", "拒绝删除 Adapter checkpoints 目录之外的文件。", trimmedFile)
 		}
+		rootInfo, err := os.Lstat(ckptsRoot)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("检查点目录不存在: %s", ref.normName)
+			}
+			return fmt.Errorf("读取 checkpoints 目录信息失败: %w", err)
+		}
+		if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+			return errorsx.New("invalid_path", "拒绝操作：checkpoints 目录不能是软链接且必须为真实目录。", trimmedFile)
+		}
 		linfo, err := os.Lstat(target)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {

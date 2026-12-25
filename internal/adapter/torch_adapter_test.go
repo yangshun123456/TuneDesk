@@ -320,3 +320,51 @@ func TestCompareBaseVsLoRA_TorchBackendPassesFlagsSequentially(t *testing.T) {
 		t.Fatalf("unexpected compare result: %+v", res)
 	}
 }
+
+func TestDeleteCheckpoint_PEFTRejectsSymlinkedCheckpointsDir(t *testing.T) {
+	te, _ := setupTorchAdapterTestEnv(t)
+
+	// 1. 正常 PEFT step 目录可删除，不影响其他检查点。
+	peftDir := makePEFTAdapterDir(t, t.TempDir(), "peft-del-normal")
+	rec, err := te.svc.ImportExternal("PEFT正常删除", te.baseID, peftDir, "")
+	if err != nil {
+		t.Fatalf("ImportExternal failed: %v", err)
+	}
+	if err := te.svc.DeleteCheckpoint(rec.ID, "checkpoints/step-50"); err != nil {
+		t.Fatalf("DeleteCheckpoint normal step-50 failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(peftDir, "checkpoints", "step-50")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected step-50 removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(peftDir, "checkpoints", "step-100")); err != nil {
+		t.Fatalf("expected step-100 intact: %v", err)
+	}
+
+	// 2. 若 <adapterDir>/checkpoints 本身是软链接指向外部目录，必须拒绝删除且保留外部目录。
+	outsideDir := filepath.Join(t.TempDir(), "outside-checkpoints")
+	writeFile(t, filepath.Join(outsideDir, "step-50", "adapter_config.json"), `{"peft_type":"LORA"}`)
+	writeFile(t, filepath.Join(outsideDir, "step-50", "adapter_model.safetensors"), "keep-outside")
+
+	symAdapterDir := filepath.Join(t.TempDir(), "peft-del-symlink")
+	writeFile(t, filepath.Join(symAdapterDir, "adapter_config.json"), `{"peft_type":"LORA"}`)
+	writeFile(t, filepath.Join(symAdapterDir, "adapter_model.safetensors"), "root-peft")
+	if err := os.Symlink(outsideDir, filepath.Join(symAdapterDir, "checkpoints")); err != nil {
+		t.Skipf("os.Symlink unavailable in current environment: %v", err)
+	}
+
+	symRec, err := te.svc.ImportExternal("PEFT软链防御", te.baseID, symAdapterDir, "")
+	if err != nil {
+		t.Fatalf("ImportExternal symlink adapter failed: %v", err)
+	}
+	err = te.svc.DeleteCheckpoint(symRec.ID, "checkpoints/step-50")
+	if err == nil {
+		t.Fatal("expected DeleteCheckpoint to reject symlinked checkpoints directory")
+	}
+	if !strings.Contains(err.Error(), "软链接") {
+		t.Fatalf("expected Chinese error mentioning 软链接, got: %v", err)
+	}
+	data, readErr := os.ReadFile(filepath.Join(outsideDir, "step-50", "adapter_model.safetensors"))
+	if readErr != nil || string(data) != "keep-outside" {
+		t.Fatalf("outside directory must remain intact: err=%v content=%q", readErr, string(data))
+	}
+}
