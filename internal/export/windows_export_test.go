@@ -255,3 +255,33 @@ func TestStartExport_TorchMissingConvertScriptReturnsWindowsGuidance(t *testing.
 		t.Fatalf("Windows guidance must not mention brew install, got: %q", msg)
 	}
 }
+
+func TestStartExport_TorchMissingLlamaQuantizeDistinguishesFromScript(t *testing.T) {
+	we := newWindowsExportTestEnv(t)
+	we.svc.detectEnvFn = func(context.Context) (env.Status, error) {
+		return env.Status{
+			Backend:           "torch",
+			Provider:          "cuda",
+			RuntimeVenvReady:  true,
+			GGUFVenvReady:     true,
+			LlamaQuantizePath: filepath.Join(we.home, "missing", "llama-quantize.exe"),
+			ConvertScriptPath: we.convertScript,
+		}, nil
+	}
+
+	_, err := we.svc.StartExport(context.Background(), ExportRequest{
+		BaseModelID: we.hfModelID,
+		Target:      TargetQ4KM,
+		OutputDir:   we.outDir,
+	})
+	if err == nil {
+		t.Fatal("expected error when llama-quantize.exe is missing on torch backend")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "补齐 GGUF 依赖") {
+		t.Fatalf("missing llama-quantize.exe must not claim 补齐 GGUF 依赖 installs it: %q", msg)
+	}
+	if !strings.Contains(msg, "custom_llama_cpp_dir") || !strings.Contains(msg, "官方") {
+		t.Fatalf("expected official release + custom_llama_cpp_dir guidance, got: %q", msg)
+	}
+}

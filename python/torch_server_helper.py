@@ -221,6 +221,31 @@ def resolve_torch_dtype(torch_mod: Any, provider: str) -> Any:
     return torch_mod.bfloat16 if detect_bf16_support(torch_mod, prov) else torch_mod.float16
 
 
+def is_dml_dtype_error(exc: BaseException) -> bool:
+    """判断异常是否属于 DirectML 不支持 FP16/Half 精度算子导致的运行期错误。"""
+    msg = str(exc).lower()
+    dtype_tokens = ("half", "float16", "fp16", "bfloat16", "bf16")
+    op_tokens = ("not implemented", "unsupported", "doesn't support", "not supported", "dml", "directml")
+    return any(dt in msg for dt in dtype_tokens) and any(ot in msg for ot in op_tokens)
+
+
+def _try_dml_fp32_fallback(state: Any, exc: BaseException) -> bool:
+    """在 DirectML + FP16 遇到算子不支持时，将模型回退至 FP32 并记录告警（仅触发一次）。"""
+    if (
+        getattr(state, "provider", "") == "directml"
+        and getattr(state, "dtype", None) == state.torch.float16
+        and is_dml_dtype_error(exc)
+    ):
+        sys.stderr.write(
+            f"[torch_server_helper] DirectML FP16 算子不受支持，已自动回退 FP32 并重试一次: {exc}\n"
+        )
+        sys.stderr.flush()
+        state.model = state.model.to(dtype=state.torch.float32)
+        state.dtype = state.torch.float32
+        return True
+    return False
+
+
 def _resolve_device(torch_mod: Any, provider: str, gpu_index: int) -> Tuple[Any, str]:
     prov = (provider or "cpu").strip().lower()
     idx = max(0, int(gpu_index or 0))
@@ -402,7 +427,7 @@ def _make_handler(state: _TorchModelState):
             model_id: str,
             created: int,
         ) -> None:
-            with state.lock:
+            def _run_once() -> Tuple[int, int, str]:
                 inputs, prompt_len = state.prepare_inputs(messages)
                 gen_kwargs = state.build_gen_kwargs(req, inputs)
                 with state.torch.inference_mode():
@@ -410,6 +435,15 @@ def _make_handler(state: _TorchModelState):
                 generated_ids = output_ids[0][prompt_len:]
                 completion_tokens = int(generated_ids.shape[0])
                 text = state.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                return prompt_len, completion_tokens, text
+
+            with state.lock:
+                try:
+                    prompt_len, completion_tokens, text = _run_once()
+                except Exception as exc:
+                    if not _try_dml_fp32_fallback(state, exc):
+                        raise
+                    prompt_len, completion_tokens, text = _run_once()
 
             text, _ = apply_stop_strings(text, stop_strings)
             self._send_json(
@@ -438,68 +472,112 @@ def _make_handler(state: _TorchModelState):
                 self.wfile.write(chunk.encode("utf-8"))
                 self.wfile.flush()
 
-            gen_error: List[BaseException] = []
-            stop_event = threading.Event()
-            headers_sent = False
-            thread: Optional[threading.Thread] = None
-
-            with state.lock:
-                # 先完成输入准备与参数校验，失败时仍可返回标准 HTTP 500 JSON，避免提前提交 200 SSE 响应头。
-                try:
-                    inputs, _ = state.prepare_inputs(messages)
-                    streamer = state.TextIteratorStreamer(
-                        state.tokenizer,
-                        skip_prompt=True,
-                        skip_special_tokens=True,
-                    )
-                    stopping_criteria = build_hf_stopping_criteria(
-                        stop_event,
-                        state.StoppingCriteria,
-                        state.StoppingCriteriaList,
-                    )
-                    gen_kwargs = state.build_gen_kwargs(
-                        req,
-                        {
-                            **inputs,
-                            "streamer": streamer,
-                            "stopping_criteria": stopping_criteria,
-                        },
-                    )
-                except Exception as exc:
-                    sys.stderr.write(f"[torch_server_helper] 流式输入准备失败: {type(exc).__name__}: {exc}\n")
-                    self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
-                    return
-
+            def _send_sse_headers() -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("X-Accel-Buffering", "no")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                headers_sent = True
+                _write_sse(format_sse_chunk(completion_id, model_id, created, role="assistant"))
+
+            gen_error: List[BaseException] = []
+            stop_event = threading.Event()
+            headers_sent = False
+            retried_fp32 = False
+            thread: Optional[threading.Thread] = None
+
+            def _prepare_attempt() -> Tuple[Any, Dict[str, Any], threading.Event]:
+                attempt_stop = threading.Event()
+                inputs, _ = state.prepare_inputs(messages)
+                streamer = state.TextIteratorStreamer(
+                    state.tokenizer,
+                    skip_prompt=True,
+                    skip_special_tokens=True,
+                )
+                stopping_criteria = build_hf_stopping_criteria(
+                    attempt_stop,
+                    state.StoppingCriteria,
+                    state.StoppingCriteriaList,
+                )
+                gen_kwargs = state.build_gen_kwargs(
+                    req,
+                    {
+                        **inputs,
+                        "streamer": streamer,
+                        "stopping_criteria": stopping_criteria,
+                    },
+                )
+                return streamer, gen_kwargs, attempt_stop
+
+            def _start_worker(streamer: Any, gen_kwargs: Dict[str, Any], err_box: List[BaseException]) -> threading.Thread:
+                def _worker() -> None:
+                    try:
+                        with state.torch.inference_mode():
+                            state.model.generate(**gen_kwargs)
+                    except BaseException as exc:
+                        err_box.append(exc)
+                        streamer.end()
+
+                t = threading.Thread(target=_worker, daemon=True)
+                t.start()
+                return t
+
+            with state.lock:
+                # 先完成输入准备与参数校验；若 DirectML FP16 报错则回退 FP32 并重试一次。
+                while True:
+                    try:
+                        streamer, gen_kwargs, stop_event = _prepare_attempt()
+                        break
+                    except Exception as exc:
+                        if not retried_fp32 and _try_dml_fp32_fallback(state, exc):
+                            retried_fp32 = True
+                            continue
+                        sys.stderr.write(f"[torch_server_helper] 流式输入准备失败: {type(exc).__name__}: {exc}\n")
+                        self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
+                        return
 
                 try:
-                    _write_sse(format_sse_chunk(completion_id, model_id, created, role="assistant"))
-
-                    def _worker() -> None:
-                        try:
-                            with state.torch.inference_mode():
-                                state.model.generate(**gen_kwargs)
-                        except BaseException as exc:
-                            gen_error.append(exc)
-                            streamer.end()
-
-                    thread = threading.Thread(target=_worker, daemon=True)
-                    thread.start()
-
                     accumulated = ""
                     emitted_len = 0
                     max_stop_len = max((len(s) for s in stop_strings), default=0)
                     stopped = False
 
-                    for piece in streamer:
-                        if not piece:
-                            continue
+                    while True:
+                        gen_error = []
+                        thread = _start_worker(streamer, gen_kwargs, gen_error)
+                        first_piece: Optional[str] = None
+                        for piece in streamer:
+                            if not piece:
+                                continue
+                            first_piece = piece
+                            break
+
+                        if first_piece is None and gen_error:
+                            stop_event.set()
+                            thread.join()
+                            thread = None
+                            if not retried_fp32 and _try_dml_fp32_fallback(state, gen_error[0]):
+                                retried_fp32 = True
+                                try:
+                                    streamer, gen_kwargs, stop_event = _prepare_attempt()
+                                    continue
+                                except Exception as exc:
+                                    sys.stderr.write(f"[torch_server_helper] 流式 FP32 回退准备失败: {type(exc).__name__}: {exc}\n")
+                                    self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
+                                    return
+                            err = gen_error[0]
+                            sys.stderr.write(f"[torch_server_helper] 流式首帧生成失败: {type(err).__name__}: {err}\n")
+                            self._send_error(500, f"{type(err).__name__}: {err}", err_type="server_error")
+                            return
+                        break
+
+                    # 首个 token 已就绪（或生成已无错结束），此时才提交 200 SSE 响应头。
+                    _send_sse_headers()
+                    headers_sent = True
+
+                    def _emit_piece(piece: str) -> bool:
+                        nonlocal accumulated, emitted_len, stopped
                         accumulated += piece
                         if stop_strings:
                             trimmed, hit = apply_stop_strings(accumulated, stop_strings)
@@ -509,7 +587,7 @@ def _make_handler(state: _TorchModelState):
                                     _write_sse(format_sse_chunk(completion_id, model_id, created, content=tail))
                                 stopped = True
                                 stop_event.set()
-                                break
+                                return True
                             safe_end = max(emitted_len, len(accumulated) - max_stop_len)
                             if safe_end > emitted_len:
                                 _write_sse(
@@ -524,6 +602,15 @@ def _make_handler(state: _TorchModelState):
                         else:
                             _write_sse(format_sse_chunk(completion_id, model_id, created, content=piece))
                             emitted_len = len(accumulated)
+                        return False
+
+                    if first_piece is not None:
+                        if not _emit_piece(first_piece):
+                            for piece in streamer:
+                                if not piece:
+                                    continue
+                                if _emit_piece(piece):
+                                    break
 
                     if not stopped and stop_strings and len(accumulated) > emitted_len:
                         _write_sse(

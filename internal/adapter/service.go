@@ -908,11 +908,11 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 			s.updateProgress(taskID, 0, "模型融合已取消")
 			return
 		}
-		if runErr != nil || jsonErr != "" {
-			mu.Lock()
-			raw := strings.Join(captured, "\n")
-			jErr := jsonErr
-			mu.Unlock()
+		mu.Lock()
+		raw := strings.Join(captured, "\n")
+		jErr := jsonErr
+		mu.Unlock()
+		if runErr != nil || jErr != "" {
 			if jErr != "" {
 				raw = jErr
 			} else if runErr != nil {

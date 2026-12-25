@@ -361,6 +361,26 @@ class TorchTrainHelperTests(unittest.TestCase):
         self.assertEqual(th.resolve_dtype("rocm", "bf16", bf16_supported=False), "fp16")
         self.assertEqual(th.resolve_dtype("xpu", "bf16", bf16_supported=False), "fp16")
 
+    def test_extract_runtime_int_options(self):
+        import torch_train_helper as th
+
+        self.assertEqual(
+            th.extract_runtime_int_options({}),
+            {"gpu_index": 0, "val_batches": 10, "seed": 42},
+        )
+        self.assertEqual(
+            th.extract_runtime_int_options({"gpu_index": None, "val_batches": None, "seed": None}),
+            {"gpu_index": 0, "val_batches": 10, "seed": 42},
+        )
+        self.assertEqual(
+            th.extract_runtime_int_options({"gpu_index": -1, "val_batches": 0, "seed": 0}),
+            {"gpu_index": 0, "val_batches": 0, "seed": 0},
+        )
+        self.assertEqual(
+            th.extract_runtime_int_options({"gpu_index": 2, "val_batches": 5, "seed": 123}),
+            {"gpu_index": 2, "val_batches": 5, "seed": 123},
+        )
+
 
 class TorchFuseHelperTests(unittest.TestCase):
     def test_normalize_fuse_dtype(self):
@@ -484,6 +504,141 @@ class TorchServerHelperTests(unittest.TestCase):
         self.assertTrue(hf_list[0](None, None))
         ev.clear()
         self.assertFalse(hf_list[0](None, None))
+
+    def test_dml_fp16_fallback_sync_and_stream(self):
+        import contextlib
+        import threading
+        import torch_server_helper as ts
+
+        self.assertTrue(ts.is_dml_dtype_error(RuntimeError("Half precision not implemented for DML")))
+        self.assertFalse(ts.is_dml_dtype_error(RuntimeError("out of memory")))
+
+        class _FakeTorch:
+            float16 = "fp16"
+            float32 = "fp32"
+
+            @staticmethod
+            def inference_mode():
+                return contextlib.nullcontext()
+
+        class _FakeTensor:
+            def __init__(self, vals):
+                self._vals = vals
+                self.shape = (len(vals),)
+
+            def __getitem__(self, item):
+                return _FakeTensor(self._vals[item])
+
+        class _FakeModel:
+            def __init__(self, mode):
+                self.mode = mode
+                self.calls = 0
+                self.cast_to = None
+
+            def to(self, dtype=None):
+                self.cast_to = dtype
+                return self
+
+            def generate(self, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("float16 unsupported operator on DirectML")
+                streamer = kwargs.get("streamer")
+                if streamer is not None:
+                    streamer.push("ok")
+                    streamer.end()
+                    return None
+                return [_FakeTensor([10, 20, 30])]
+
+        class _FakeStreamer:
+            def __init__(self, _tok, skip_prompt=True, skip_special_tokens=True):
+                del skip_prompt, skip_special_tokens
+                self._items = []
+                self._done = False
+                self._cv = threading.Condition()
+
+            def push(self, val):
+                with self._cv:
+                    self._items.append(val)
+                    self._cv.notify_all()
+
+            def end(self):
+                with self._cv:
+                    self._done = True
+                    self._cv.notify_all()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                with self._cv:
+                    while not self._items and not self._done:
+                        self._cv.wait()
+                    if self._items:
+                        return self._items.pop(0)
+                    raise StopIteration
+
+        class _FakeTok:
+            pad_token_id = 0
+
+            @staticmethod
+            def decode(_ids, skip_special_tokens=True):
+                del skip_special_tokens
+                return "recovered"
+
+        class _BaseCriteria:
+            pass
+
+        def _make_state():
+            st = types.SimpleNamespace()
+            st.torch = _FakeTorch()
+            st.provider = "directml"
+            st.dtype = "fp16"
+            st.model_id = "demo"
+            st.created = 1
+            st.lock = threading.Lock()
+            st.model = _FakeModel("both")
+            st.tokenizer = _FakeTok()
+            st.TextIteratorStreamer = _FakeStreamer
+            st.StoppingCriteria = _BaseCriteria
+            st.StoppingCriteriaList = list
+            st.prepare_inputs = lambda _msgs: ({"input_ids": _FakeTensor([1, 2])}, 2)
+            st.build_gen_kwargs = lambda _req, extra=None: dict(extra or {})
+            return st
+
+        def _invoke(handler_cls, state, req_body):
+            raw_resp = io.BytesIO()
+            inst = handler_cls.__new__(handler_cls)
+            inst.wfile = raw_resp
+            inst._status = None
+            inst._headers = {}
+            inst.send_response = lambda code: setattr(inst, "_status", code)
+            inst.send_header = lambda k, v: inst._headers.__setitem__(k, v)
+            inst.end_headers = lambda: None
+            if req_body.get("stream"):
+                inst._handle_stream(req_body, req_body["messages"], [], "c1", "demo", 1)
+            else:
+                inst._handle_sync(req_body, req_body["messages"], [], "c1", "demo", 1)
+            return inst._status, inst._headers, raw_resp.getvalue().decode("utf-8")
+
+        sync_state = _make_state()
+        sync_handler = ts._make_handler(sync_state)
+        status, _hdrs, body = _invoke(sync_handler, sync_state, {"messages": [{"role": "user", "content": "hi"}], "stream": False})
+        self.assertEqual(status, 200)
+        self.assertEqual(sync_state.dtype, "fp32")
+        self.assertEqual(sync_state.model.cast_to, "fp32")
+        self.assertEqual(sync_state.model.calls, 2)
+        self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "recovered")
+
+        stream_state = _make_state()
+        stream_handler = ts._make_handler(stream_state)
+        status, _hdrs, body = _invoke(stream_handler, stream_state, {"messages": [{"role": "user", "content": "hi"}], "stream": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(stream_state.dtype, "fp32")
+        self.assertEqual(stream_state.model.cast_to, "fp32")
+        self.assertEqual(stream_state.model.calls, 2)
+        self.assertIn('"content": "ok"', body)
+        self.assertTrue(body.endswith(ts.SSE_DONE))
 
 
 if __name__ == "__main__":

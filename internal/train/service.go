@@ -358,6 +358,7 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			bestValLoss    *float64
 			finalTrainLoss *float64
 			jsonErr        string
+			hasErrEvent    bool
 		)
 
 		recordMetric := func(pt MetricPoint) {
@@ -413,11 +414,6 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			cleanLine := reANSI.ReplaceAllString(line, "")
 			displayLine := strings.TrimRight(cleanLine, " \t\r\n")
 			trimmed := strings.TrimSpace(cleanLine)
-			if trimmed != "" {
-				mu.Lock()
-				captured = appendTail(captured, trimmed, maxCapturedErrLines)
-				mu.Unlock()
-			}
 
 			if isTorch {
 				if stream == "stdout" {
@@ -435,21 +431,36 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 						case "done":
 							s.logLine(taskID, "stdout", fmt.Sprintf("训练完成：final_step=%d best_val_loss=%.4f", ev.FinalStep, ev.BestValLoss))
 						case "error":
+							msg := strings.TrimSpace(ev.Message)
+							if msg == "" {
+								msg = strings.TrimSpace(ev.Code)
+							}
+							if msg == "" {
+								msg = "未知训练错误"
+							}
 							mu.Lock()
-							jsonErr = ev.Message
+							hasErrEvent = true
+							jsonErr = msg
 							mu.Unlock()
-							s.logLine(taskID, "stderr", ev.Message)
+							s.logLine(taskID, "stderr", msg)
 						}
 						return
 					}
 				}
+				// 仅将 stderr 与非结构化 stdout（如原始 traceback）写入错误尾部缓存，避免 JSON 指标事件挤掉真实报错。
 				if trimmed != "" {
+					mu.Lock()
+					captured = appendTail(captured, trimmed, maxCapturedErrLines)
+					mu.Unlock()
 					s.logLine(taskID, stream, displayLine)
 				}
 				return
 			}
 
 			if trimmed != "" {
+				mu.Lock()
+				captured = appendTail(captured, trimmed, maxCapturedErrLines)
+				mu.Unlock()
 				s.logLine(taskID, stream, displayLine)
 			}
 			pt, ok := ParseMetricLine(line)
@@ -464,6 +475,7 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 		finalTrain := finalTrainLoss
 		errLines := append([]string(nil), captured...)
 		errEventMsg := jsonErr
+		errEventSeen := hasErrEvent
 		mu.Unlock()
 
 		// 无论完成、停止还是失败，均扫描并登记已落盘的检查点文件。
@@ -477,7 +489,7 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			s.finalizeRun(runID, StatusStopped, finalBestVal, finalTrain, finishedAt, "")
 			s.logLine(taskID, "stderr", "训练任务已停止，已保留并扫描已保存的检查点。")
 			s.updateProgress(taskID, 0, "训练已停止")
-		case runErr != nil || errEventMsg != "":
+		case runErr != nil || errEventSeen || errEventMsg != "":
 			raw := errEventMsg
 			tail := strings.Join(errLines, "\n")
 			if raw != "" && tail != "" {

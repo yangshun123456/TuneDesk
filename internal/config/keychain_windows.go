@@ -52,13 +52,18 @@ func (windowsCredentialBackend) Get(service, account string) (string, error) {
 	if err := procCredReadW.Find(); err != nil {
 		return "", fmt.Errorf("advapi32 CredReadW unavailable: %w", err)
 	}
+	if err := procCredFree.Find(); err != nil {
+		return "", fmt.Errorf("advapi32 CredFree unavailable: %w", err)
+	}
 	targetPtr, err := syscall.UTF16PtrFromString(service + ":" + account)
 	if err != nil {
 		return "", fmt.Errorf("encode credential target: %w", err)
 	}
 
 	var cred *windowsCredential
-	r1, _, callErr := procCredReadW.Call(
+	// 先 Find 再直接通过 syscall.SyscallN 传入指针，遵循 unsafe.Pointer 规则 (4)。
+	r1, _, callErr := syscall.SyscallN(
+		procCredReadW.Addr(),
 		uintptr(unsafe.Pointer(targetPtr)),
 		credTypeGeneric,
 		0,
@@ -71,9 +76,12 @@ func (windowsCredentialBackend) Get(service, account string) (string, error) {
 		}
 		return "", fmt.Errorf("CredReadW: %w", callErr)
 	}
-	defer procCredFree.Call(uintptr(unsafe.Pointer(cred)))
+	if cred == nil {
+		return "", ErrTokenNotFound
+	}
+	defer syscall.SyscallN(procCredFree.Addr(), uintptr(unsafe.Pointer(cred)))
 
-	if cred == nil || cred.CredentialBlob == nil || cred.CredentialBlobSize == 0 {
+	if cred.CredentialBlob == nil || cred.CredentialBlobSize == 0 {
 		return "", ErrTokenNotFound
 	}
 	blob := unsafe.Slice(cred.CredentialBlob, int(cred.CredentialBlobSize))
@@ -109,7 +117,7 @@ func (w windowsCredentialBackend) Set(service, account, value string) error {
 		Persist:            credPersistLocalMachine,
 		UserName:           userPtr,
 	}
-	r1, _, callErr := procCredWriteW.Call(uintptr(unsafe.Pointer(&cred)), 0)
+	r1, _, callErr := syscall.SyscallN(procCredWriteW.Addr(), uintptr(unsafe.Pointer(&cred)), 0)
 	runtime.KeepAlive(targetPtr)
 	runtime.KeepAlive(userPtr)
 	runtime.KeepAlive(blob)
@@ -128,7 +136,8 @@ func (windowsCredentialBackend) Delete(service, account string) error {
 	if err != nil {
 		return fmt.Errorf("encode credential target: %w", err)
 	}
-	r1, _, callErr := procCredDeleteW.Call(
+	r1, _, callErr := syscall.SyscallN(
+		procCredDeleteW.Addr(),
 		uintptr(unsafe.Pointer(targetPtr)),
 		credTypeGeneric,
 		0,

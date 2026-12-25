@@ -603,7 +603,7 @@ async function confirmDeleteRun(): Promise<void> {
                 :disabled="!canQLoRA"
                 :title="qloraDisabledReason || undefined"
               >
-                QLoRA（{{ canQLoRA ? '省显存推荐' : '当前后端不可用' }}）
+                QLoRA（{{ canQLoRA ? (envStore.isTorch ? '省显存推荐' : '省内存推荐') : '当前后端不可用' }}）
               </option>
               <option value="lora">LoRA</option>
               <option

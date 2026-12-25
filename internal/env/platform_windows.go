@@ -4,8 +4,10 @@ package env
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func defaultLlamaPrefixes() []string {
@@ -40,4 +42,16 @@ func volumeRoot(cur string) string {
 		return sysDrive + string(filepath.Separator)
 	}
 	return string(filepath.Separator)
+}
+
+// HideCmdWindow 在 Windows 平台为子进程设置 HideWindow，并保留已有的 SysProcAttr 字段。
+func HideCmdWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		return
+	}
+	cmd.SysProcAttr.HideWindow = true
 }

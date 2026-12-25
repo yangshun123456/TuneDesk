@@ -575,6 +575,18 @@ def _evaluate_validation(
     return (total_loss / float(done)) if done > 0 else 0.0
 
 
+def extract_runtime_int_options(cfg: Dict[str, Any]) -> Dict[str, int]:
+    """提取整型运行参数：保留显式 0（val_batches/seed）并将 gpu_index 钳位至非负值。"""
+    raw_gpu = cfg.get("gpu_index")
+    raw_val_batches = cfg.get("val_batches")
+    raw_seed = cfg.get("seed")
+    return {
+        "gpu_index": max(0, int(0 if raw_gpu is None else raw_gpu)),
+        "val_batches": int(10 if raw_val_batches is None else raw_val_batches),
+        "seed": int(42 if raw_seed is None else raw_seed),
+    }
+
+
 def run_training(cfg: Dict[str, Any]) -> None:
     validate_provider_options(cfg)
 
@@ -583,7 +595,8 @@ def run_training(cfg: Dict[str, Any]) -> None:
     model_path = os.path.expanduser(str(cfg.get("model_path", "")).strip())
     data_dir = os.path.expanduser(str(cfg.get("data_dir", "")).strip())
     adapter_dir = os.path.expanduser(str(cfg.get("adapter_dir", "")).strip())
-    gpu_index = int(cfg.get("gpu_index", 0) or 0)
+    int_opts = extract_runtime_int_options(cfg)
+    gpu_index = int_opts["gpu_index"]
     requested_dtype = str(cfg.get("dtype", "auto") or "auto").strip().lower()
 
     raw_iters = cfg["iters"] if "iters" in cfg else 100
@@ -603,8 +616,8 @@ def run_training(cfg: Dict[str, Any]) -> None:
     steps_per_report = max(1, int(cfg.get("steps_per_report", 10) or 10))
     steps_per_eval = int(cfg.get("steps_per_eval", 0) or 0)
     save_every = max(1, int(cfg.get("save_every", iters) or iters))
-    val_batches = int(cfg.get("val_batches", 10) or 10)
-    seed = int(cfg.get("seed", 42) or 42)
+    val_batches = int_opts["val_batches"]
+    seed = int_opts["seed"]
 
     if not model_path:
         raise ValueError("缺少 model_path 配置。")

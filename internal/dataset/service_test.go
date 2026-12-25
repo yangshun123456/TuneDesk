@@ -631,3 +631,42 @@ func TestRenameDataset(t *testing.T) {
 		t.Fatalf("DirPath changed from %q to %q", rec.DirPath, updated.DirPath)
 	}
 }
+
+func TestRequireMLXPython_TorchRoutingAndWindowsExe(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	tmp := t.TempDir()
+	winExe := filepath.Join(tmp, "Scripts", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(winExe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(winExe, []byte("fake-win-python"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.goos = "windows"
+	svc.backendFn = func() string { return "torch" }
+	svc.runtimePythonFn = func() string { return winExe }
+
+	got, err := svc.requireMLXPython()
+	if err != nil {
+		t.Fatalf("expected non-0o111 .exe to pass on windows torch backend, got: %v", err)
+	}
+	if got != winExe {
+		t.Fatalf("got %q, want %q", got, winExe)
+	}
+
+	svc.runtimePythonFn = func() string { return filepath.Join(tmp, "Scripts", "missing.exe") }
+	_, err = svc.requireMLXPython()
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "torch_env_missing" || !strings.Contains(appErr.UserMessage, "PyTorch") {
+		t.Fatalf("expected torch_env_missing AppError, got %#v (err=%v)", appErr, err)
+	}
+
+	svc.goos = "darwin"
+	svc.backendFn = func() string { return "mlx" }
+	svc.runtimePythonFn = func() string { return filepath.Join(tmp, "bin", "missing") }
+	_, err = svc.requireMLXPython()
+	if !errors.As(err, &appErr) || appErr.Code != "mlx_env_missing" || !strings.Contains(appErr.UserMessage, "MLX") {
+		t.Fatalf("expected mlx_env_missing AppError, got %#v (err=%v)", appErr, err)
+	}
+}

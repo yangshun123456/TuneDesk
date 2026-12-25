@@ -146,7 +146,7 @@ func BuildPlanForBackend(backend, modelType string, quantBits int, modelSizeByte
 
 	if needsLlama && !llamaReady {
 		if isTorch {
-			warnings = append(warnings, "未检测到完整的 llama.cpp 转换工具（convert_hf_to_gguf.py / llama-quantize.exe），请前往「环境设置」点击「补齐 GGUF 依赖」或在设置中指定本地 llama.cpp 目录。")
+			warnings = append(warnings, "未检测到完整的 llama.cpp 转换工具：缺少 convert_hf_to_gguf.py 时可前往「环境设置」点击「补齐 GGUF 依赖」自动下载；缺少 llama-quantize.exe 时请下载官方 llama.cpp Windows 发行包并在「环境设置」中配置 custom_llama_cpp_dir（本地 llama.cpp 目录）。")
 		} else {
 			warnings = append(warnings, "未检测到完整的 llama.cpp 转换工具（convert_hf_to_gguf.py / llama-quantize），请先执行 brew install llama.cpp 或在设置中指定本地目录。")
 		}

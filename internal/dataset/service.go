@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -82,6 +83,11 @@ type Service struct {
 	envSvc   *env.Service
 
 	mu sync.Mutex // 串行化 pending 追加与版本合并，防止文件与计数竞态
+
+	// 测试注入钩子，默认使用 runtime.GOOS 与 s.envSvc。
+	goos            string
+	backendFn       func() string
+	runtimePythonFn func() string
 }
 
 // NewService 创建训练数据管理服务实例。
@@ -889,6 +895,7 @@ func (s *Service) runTokenizerHelper(ctx context.Context, args []string) ([]byte
 
 	cmdArgs := append([]string{scriptPath}, args...)
 	cmd := exec.CommandContext(ctx, pythonPath, cmdArgs...)
+	env.HideCmdWindow(cmd)
 	cmd.Env = hfEnv
 
 	var stdout, stderr bytes.Buffer
@@ -930,15 +937,37 @@ func (s *Service) runTokenizerHelper(ctx context.Context, args []string) ([]byte
 	return trimmedOut, nil
 }
 
+func (s *Service) effectiveGOOS() string {
+	if s.goos != "" {
+		return s.goos
+	}
+	return runtime.GOOS
+}
+
 func (s *Service) requireMLXPython() (string, error) {
 	var pyPath string
-	if s.envSvc != nil {
-		pyPath = s.envSvc.MLXPythonPath()
-	} else {
+	isTorch := false
+	if s.backendFn != nil {
+		isTorch = strings.EqualFold(strings.TrimSpace(s.backendFn()), "torch")
+	} else if s.envSvc != nil {
+		isTorch = s.envSvc.Backend() == "torch"
+	}
+	switch {
+	case s.runtimePythonFn != nil:
+		pyPath = s.runtimePythonFn()
+	case s.envSvc != nil:
+		pyPath = s.envSvc.RuntimePythonPath()
+	default:
 		pyPath = filepath.Join(s.paths.MLXVenvDir, "bin", "python")
 	}
-	info, err := os.Stat(pyPath)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !env.IsExecutableFileForOS(s.effectiveGOOS(), pyPath) {
+		if isTorch {
+			return "", errorsx.New(
+				"torch_env_missing",
+				"PyTorch 运行环境尚未就绪：请先前往「环境设置」完成运行时虚拟环境安装后重试。",
+				"python not found or not executable: "+pyPath,
+			)
+		}
 		return "", errorsx.New(
 			"mlx_env_missing",
 			"MLX 运行环境尚未就绪：请先前往「环境设置」完成 MLX 虚拟环境安装后重试。",

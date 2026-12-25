@@ -1243,7 +1243,9 @@ func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, er
 	provider := strings.TrimSpace(cfg.Provider)
 	budgetGB := totalMemGB * 0.75
 	if a.env != nil {
-		if st, detectErr := a.env.Detect(a.opContext()); detectErr == nil {
+		if st, ok := a.env.CachedStatus(); ok {
+			provider, budgetGB = resolveTorchEstimateInputs(cfg.Provider, st, totalMemGB)
+		} else if st, detectErr := a.env.Detect(a.opContext()); detectErr == nil {
 			provider, budgetGB = resolveTorchEstimateInputs(cfg.Provider, st, totalMemGB)
 		}
 	}

@@ -169,7 +169,12 @@ async function handleInstallGGUF(): Promise<void> {
     form.value.pypi_mirror.trim(),
     envStore.status?.convert_script_path || '',
   )
-  if (ok) workbench.notify('gguf-venv 安装/修复完成', 'ok')
+  if (ok) {
+    workbench.notify(
+      envStore.isTorch ? 'torch-venv（GGUF 依赖）安装/修复完成' : 'gguf-venv 安装/修复完成',
+      'ok',
+    )
+  }
 }
 
 async function handleInstallKB(): Promise<void> {
@@ -420,7 +425,7 @@ async function handleExportDiagnostics(): Promise<void> {
           <div class="form-field">
             <label class="field-label">首选计算后端（preferred_provider）</label>
             <select v-model="form.preferred_provider" class="select">
-              <option value="">自动推荐（{{ formatProviderLabel(envStore.provider) }}）</option>
+              <option value="">自动推荐（{{ formatProviderLabel(envStore.status?.selected_gpu?.recommended_provider || envStore.provider) }}）</option>
               <option value="cuda">CUDA（NVIDIA）</option>
               <option value="xpu">Intel XPU（Arc / Core Ultra）</option>
               <option value="rocm">AMD ROCm（官方 Win11 支持型号）</option>
@@ -615,7 +620,7 @@ async function handleExportDiagnostics(): Promise<void> {
               >
                 <Loader2 v-if="envStore.installingGGUF" :size="12" class="spin" />
                 <Download v-else :size="12" />
-                <span>{{ envStore.ggufReady ? '修复 gguf-venv' : '安装 gguf-venv' }}</span>
+                <span>{{ envStore.isTorch ? '补装 GGUF 依赖' : envStore.ggufReady ? '修复 gguf-venv' : '安装 gguf-venv' }}</span>
               </button>
             </div>
           </div>

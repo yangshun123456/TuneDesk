@@ -251,7 +251,7 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 		if target != TargetF16 && !isExecutableFile(st.LlamaQuantizePath) {
 			msg := "未找到 llama-quantize 可执行文件：量化 GGUF 导出依赖 llama.cpp，请先运行 brew install llama.cpp 或在设置中指定本地目录。"
 			if isTorch {
-				msg = "未找到 llama-quantize.exe 可执行文件：量化 GGUF 导出依赖 Windows 版 llama.cpp，请前往「环境设置」点击「补齐 GGUF 依赖」或下载官方 Windows 发行包并在设置中指定本地目录。"
+				msg = "未找到 llama-quantize.exe 可执行文件：量化 GGUF 导出依赖 Windows 版 llama.cpp，请下载官方 llama.cpp Windows 发行包并在「环境设置」中配置本地 llama.cpp 目录（custom_llama_cpp_dir）。"
 			}
 			return "", errorsx.New(
 				errorsx.CodeMissingLlamaCPP,

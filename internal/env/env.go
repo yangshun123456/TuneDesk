@@ -394,7 +394,7 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 
-	cp := status
+	cp := cloneStatus(status)
 	s.lastStatusMu.Lock()
 	s.lastStatus = &cp
 	s.lastStatusMu.Unlock()
@@ -459,6 +459,7 @@ func (s *Service) probeRuntimeVenvAt(ctx context.Context, pythonPath string) (ru
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, pythonPath, probeScript)
+	HideCmdWindow(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -494,6 +495,7 @@ func (s *Service) probeGGUFDepsAt(ctx context.Context, pythonPath string) (bool,
 	defer cancel()
 
 	cmd := exec.CommandContext(probeCtx, pythonPath, "-c", ggufProbeScript)
+	HideCmdWindow(cmd)
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -561,6 +563,7 @@ func (s *Service) probeKBVenv(ctx context.Context) (kbProbePayload, bool, error)
 		"--model="+DefaultKBEmbedModel,
 		"--cache-dir="+s.paths.KBModelsDir,
 	)
+	HideCmdWindow(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
@@ -594,14 +597,39 @@ func formatKBPackages(p kbProbePayload) string {
 	return strings.Join(pkgs, ", ")
 }
 
-func (s *Service) cachedStatus() *Status {
+// CachedStatus 返回最近一次环境自检结果的深拷贝；尚无缓存时返回 (Status{}, false)。
+func (s *Service) CachedStatus() (Status, bool) {
 	s.lastStatusMu.RLock()
 	defer s.lastStatusMu.RUnlock()
 	if s.lastStatus == nil {
+		return Status{}, false
+	}
+	return cloneStatus(*s.lastStatus), true
+}
+
+func (s *Service) cachedStatus() *Status {
+	st, ok := s.CachedStatus()
+	if !ok {
 		return nil
 	}
-	cp := *s.lastStatus
-	return &cp
+	return &st
+}
+
+func cloneStatus(src Status) Status {
+	cp := src
+	if src.GPUCandidates != nil {
+		cp.GPUCandidates = make([]GPUInfo, len(src.GPUCandidates))
+		copy(cp.GPUCandidates, src.GPUCandidates)
+	}
+	if src.SelectedGPU != nil {
+		gpu := *src.SelectedGPU
+		cp.SelectedGPU = &gpu
+	}
+	if src.Capabilities.Warnings != nil {
+		cp.Capabilities.Warnings = make([]string, len(src.Capabilities.Warnings))
+		copy(cp.Capabilities.Warnings, src.Capabilities.Warnings)
+	}
+	return cp
 }
 
 func (s *Service) trackTaskID(id string) {

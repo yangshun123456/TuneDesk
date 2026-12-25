@@ -383,7 +383,7 @@ async function handleSkipLater(): Promise<void> {
             <div class="form-field">
               <label class="field-label">计算后端（Provider）</label>
               <select v-model="preferredProvider" class="select">
-                <option value="">自动推荐（当前：{{ formatProviderLabel(envStore.provider) }}）</option>
+                <option value="">自动推荐（当前：{{ formatProviderLabel(envStore.status?.selected_gpu?.recommended_provider || envStore.provider) }}）</option>
                 <option value="cuda">CUDA（NVIDIA 显卡）</option>
                 <option value="xpu">Intel XPU（Arc / Core Ultra）</option>
                 <option value="rocm">AMD ROCm（仅官方 Win11 支持型号）</option>

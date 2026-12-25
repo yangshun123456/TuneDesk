@@ -327,6 +327,7 @@ func MergeGPUCandidates(nvsmi, wmi []GPUInfo, osVersion string) []GPUInfo {
 	for _, nv := range nvsmi {
 		normNV := normalizeGPUName(nv.Name)
 		targetIdx := -1
+		// 先执行精确归一化名称匹配，避免 RTX 4070 误匹配到 RTX 4070 Ti。
 		for i := range merged {
 			if matched[i] {
 				continue
@@ -335,9 +336,24 @@ func MergeGPUCandidates(nvsmi, wmi []GPUInfo, osVersion string) []GPUInfo {
 				continue
 			}
 			normWMI := normalizeGPUName(merged[i].Name)
-			if normWMI == normNV || (normNV != "" && normWMI != "" && (strings.Contains(normWMI, normNV) || strings.Contains(normNV, normWMI))) {
+			if normNV != "" && normWMI == normNV {
 				targetIdx = i
 				break
+			}
+		}
+		if targetIdx < 0 && normNV != "" {
+			for i := range merged {
+				if matched[i] {
+					continue
+				}
+				if merged[i].Vendor != "nvidia" && merged[i].Vendor != "unknown" {
+					continue
+				}
+				normWMI := normalizeGPUName(merged[i].Name)
+				if normWMI != "" && (strings.Contains(normWMI, normNV) || strings.Contains(normNV, normWMI)) {
+					targetIdx = i
+					break
+				}
 			}
 		}
 
@@ -351,7 +367,7 @@ func MergeGPUCandidates(nvsmi, wmi []GPUInfo, osVersion string) []GPUInfo {
 				dst.VRAMGB = bytesToRoundedGB(nv.VRAMBytes)
 				dst.VRAMUncertain = nv.VRAMUncertain
 			}
-			if nv.DriverVersion != "" {
+			if !isPlaceholderDriverVersion(nv.DriverVersion) {
 				dst.DriverVersion = nv.DriverVersion
 			}
 			if nv.CUDAVersion != "" {
@@ -370,6 +386,11 @@ func MergeGPUCandidates(nvsmi, wmi []GPUInfo, osVersion string) []GPUInfo {
 		classifyGPUProvider(&merged[i], osVersion)
 	}
 	return merged
+}
+
+func isPlaceholderDriverVersion(v string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(v))
+	return trimmed == "" || trimmed == "[n/a]" || trimmed == "[not supported]" || trimmed == "n/a"
 }
 
 // SelectGPUAndProvider 根据首选策略与硬件优先级从候选列表中选择显卡及最终 Provider。
@@ -567,7 +588,11 @@ func BuildCapabilities(goos, provider string, experimentalQLoRA bool, selected *
 	}
 
 	if selected != nil && selected.VRAMUncertain {
-		caps.Warnings = append(caps.Warnings, "当前仅读取到约 4 GiB 的 WMI 显存上限值，实际显存容量可能大于此数值，请在训练前手动确认显卡显存以避免估算偏差。")
+		if selected.VRAMBytes == 0 {
+			caps.Warnings = append(caps.Warnings, "当前未能读取到有效显存容量（WMI 返回值为 0），请在训练前手动确认显卡显存以避免估算偏差。")
+		} else {
+			caps.Warnings = append(caps.Warnings, "当前仅读取到约 4 GiB 的 WMI 显存上限值，实际显存容量可能大于此数值，请在训练前手动确认显卡显存以避免估算偏差。")
+		}
 	}
 	return caps
 }

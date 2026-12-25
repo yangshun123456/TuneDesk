@@ -195,7 +195,11 @@ function openImportModal(): void {
 
 async function pickImportDir(): Promise<void> {
   try {
-    const dir = await wailsApi.dialog.selectDirectory('选择包含 adapters.safetensors 的目录')
+    const dir = await wailsApi.dialog.selectDirectory(
+      envStore.isTorch
+        ? '选择包含 adapter_model.safetensors 的 PEFT 目录'
+        : '选择包含 adapters.safetensors 的目录',
+    )
     if (dir) {
       importForm.value.dir_path = dir
       if (!importForm.value.name) {

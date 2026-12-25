@@ -281,6 +281,12 @@ func TestTranslateForOSWindowsMessages(t *testing.T) {
 			wantCode:  CodeCUDAOrDriverError,
 			wantHints: []string{"CUDA", "驱动"},
 		},
+		{
+			name:      "windows pytorch found no nvidia driver",
+			raw:       "AssertionError: Found no NVIDIA driver on your system. Please check that you have an NVIDIA GPU and installed a driver",
+			wantCode:  CodeCUDAOrDriverError,
+			wantHints: []string{"CUDA", "驱动"},
+		},
 	}
 
 	for _, tc := range cases {

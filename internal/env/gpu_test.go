@@ -212,6 +212,32 @@ func TestMergeGPUCandidates(t *testing.T) {
 	}
 }
 
+func TestMergeGPUCandidates_ExactMatchAndDriverPlaceholder(t *testing.T) {
+	const gib = uint64(1024 * 1024 * 1024)
+	wmi := []GPUInfo{
+		{Index: 0, Name: "NVIDIA GeForce RTX 4070 Ti", Vendor: "nvidia", DriverVersion: "32.0.15.6094", VRAMBytes: 12 * gib, VRAMGB: 12},
+		{Index: 1, Name: "NVIDIA GeForce RTX 4070", Vendor: "nvidia", DriverVersion: "32.0.15.6080", VRAMBytes: 4 * gib, VRAMGB: 4, VRAMUncertain: true},
+	}
+	nvsmi := []GPUInfo{
+		{Index: 0, Name: "NVIDIA GeForce RTX 4070", Vendor: "nvidia", DriverVersion: "[N/A]", VRAMBytes: 12 * gib, VRAMGB: 12, CUDAVersion: "12.6"},
+		{Index: 1, Name: "NVIDIA GeForce RTX 4070 Ti", Vendor: "nvidia", DriverVersion: "[Not Supported]", VRAMBytes: 12 * gib, VRAMGB: 12, CUDAVersion: "12.6"},
+	}
+	merged := MergeGPUCandidates(nvsmi, wmi, "10.0.26100")
+	if len(merged) != 2 {
+		t.Fatalf("len(merged) = %d, want 2 (%+v)", len(merged), merged)
+	}
+	// 精确匹配：RTX 4070（index 1）应更新显存并保留原有 WMI 驱动版本。
+	if merged[1].VRAMUncertain || merged[1].VRAMGB != 12 {
+		t.Fatalf("expected RTX 4070 to be matched exactly and updated, got %+v", merged[1])
+	}
+	if merged[0].DriverVersion != "32.0.15.6094" {
+		t.Fatalf("placeholder [Not Supported] overwrote WMI driver: %q", merged[0].DriverVersion)
+	}
+	if merged[1].DriverVersion != "32.0.15.6080" {
+		t.Fatalf("placeholder [N/A] overwrote WMI driver: %q", merged[1].DriverVersion)
+	}
+}
+
 func TestSelectGPUAndProvider_HybridLaptop(t *testing.T) {
 	const gib = uint64(1024 * 1024 * 1024)
 
@@ -413,13 +439,24 @@ func TestBuildCapabilitiesMatrix(t *testing.T) {
 	}
 
 	t.Run("VRAMUncertain appends warning", func(t *testing.T) {
-		got := BuildCapabilities("windows", "directml", false, &GPUInfo{
+		zero := BuildCapabilities("windows", "directml", false, &GPUInfo{
 			Name:          "AMD Radeon RX 6750 GRE 12GB",
+			VRAMBytes:     0,
 			VRAMUncertain: true,
 		})
-		joined := strings.Join(got.Warnings, "\n")
-		if !strings.Contains(joined, "显存") {
-			t.Fatalf("expected VRAM uncertainty warning, got %v", got.Warnings)
+		joinedZero := strings.Join(zero.Warnings, "\n")
+		if !strings.Contains(joinedZero, "显存") || strings.Contains(joinedZero, "4 GiB") {
+			t.Fatalf("expected zero-VRAM warning without 4 GiB claim, got %v", zero.Warnings)
+		}
+
+		capped := BuildCapabilities("windows", "directml", false, &GPUInfo{
+			Name:          "AMD Radeon RX 6750 GRE 12GB",
+			VRAMBytes:     4 * 1024 * 1024 * 1024,
+			VRAMUncertain: true,
+		})
+		joinedCapped := strings.Join(capped.Warnings, "\n")
+		if !strings.Contains(joinedCapped, "4 GiB") {
+			t.Fatalf("expected capped-VRAM warning mentioning 4 GiB, got %v", capped.Warnings)
 		}
 	})
 

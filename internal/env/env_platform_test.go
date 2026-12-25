@@ -379,3 +379,63 @@ func TestDetectWindowsROCmReadiness(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedStatus_ReturnsDeepCopy(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(paths)
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+	svc := NewService(paths, store, tokens, task.NewManager(nil))
+
+	if _, ok := svc.CachedStatus(); ok {
+		t.Fatal("expected CachedStatus ok=false before Detect")
+	}
+
+	svc.goos = "windows"
+	svc.exePathFn = func() (string, error) { return "", os.ErrNotExist }
+	svc.lookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+	svc.readSysmonFn = func(string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{Arch: "amd64", OSVersion: "10.0.22631", TotalMemBytes: 16 * 1024 * 1024 * 1024, FreeDiskBytes: 64 * 1024 * 1024 * 1024}, nil
+	}
+	svc.detectGPUsFn = func(context.Context) []GPUInfo {
+		return []GPUInfo{{Index: 0, Name: "RTX 4060", Vendor: "nvidia", VRAMGB: 8, RecommendedProvider: "cuda"}}
+	}
+	svc.probeTorchVenvFn = func(context.Context) (runtimeProbePayload, bool, error) {
+		return runtimeProbePayload{TorchVersion: "2.5.1+cu124", CUDAAvailable: true}, true, nil
+	}
+
+	if _, err := svc.Detect(context.Background()); err != nil {
+		t.Fatalf("Detect failed: %v", err)
+	}
+
+	snap1, ok := svc.CachedStatus()
+	if !ok {
+		t.Fatal("expected CachedStatus ok=true after Detect")
+	}
+	snap1.GPUCandidates[0].Name = "MUTATED"
+	snap1.SelectedGPU.Name = "MUTATED"
+	if len(snap1.Capabilities.Warnings) > 0 {
+		snap1.Capabilities.Warnings[0] = "MUTATED"
+	} else {
+		snap1.Capabilities.Warnings = append(snap1.Capabilities.Warnings, "MUTATED")
+	}
+
+	snap2, ok := svc.CachedStatus()
+	if !ok {
+		t.Fatal("expected CachedStatus ok=true on second call")
+	}
+	if snap2.GPUCandidates[0].Name != "RTX 4060" {
+		t.Fatalf("GPUCandidates mutated through CachedStatus: %+v", snap2.GPUCandidates)
+	}
+	if snap2.SelectedGPU == nil || snap2.SelectedGPU.Name != "RTX 4060" {
+		t.Fatalf("SelectedGPU mutated through CachedStatus: %+v", snap2.SelectedGPU)
+	}
+	for _, w := range snap2.Capabilities.Warnings {
+		if w == "MUTATED" {
+			t.Fatalf("Capabilities.Warnings mutated through CachedStatus: %v", snap2.Capabilities.Warnings)
+		}
+	}
+}

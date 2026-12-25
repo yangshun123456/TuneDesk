@@ -238,7 +238,7 @@ async function handleInstallGGUFVenv(): Promise<void> {
   const scriptPath = envStore.status?.convert_script_path || ''
   const ok = await envStore.installGGUF(mirror, scriptPath)
   if (ok) {
-    workbench.notify('gguf-venv 转换依赖安装完成', 'ok')
+    workbench.notify(envStore.isTorch ? 'torch-venv（GGUF 依赖）安装完成' : 'gguf-venv 转换依赖安装完成', 'ok')
     schedulePlan()
   }
 }
@@ -553,7 +553,7 @@ async function handleImportOllama(): Promise<void> {
           <LogPanel
             v-if="envStore.installingGGUF || installLogs.length > 0"
             :logs="installLogs"
-            title="gguf-venv 安装日志"
+            :title="envStore.isTorch ? 'torch-venv（GGUF 依赖）安装日志' : 'gguf-venv 安装日志'"
             max-height="190px"
             show-clear
             @clear="installLogs = []"

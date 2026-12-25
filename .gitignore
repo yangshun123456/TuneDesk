@@ -11,3 +11,6 @@ packaging-bin/
 __pycache__/
 *.pyc
 frontend/package.json.md5
+build/windows/installer/wails_tools.nsh
+build/windows/installer/tmp/
+build/windows/installer/resources/

@@ -13,6 +13,7 @@ import (
 
 	"mlx-workbench/internal/config"
 	"mlx-workbench/internal/db"
+	"mlx-workbench/internal/env"
 	"mlx-workbench/internal/errorsx"
 )
 
@@ -556,5 +557,28 @@ func TestKBHelperEnv(t *testing.T) {
 	}
 	if _, exists := extractEnv["HF_HUB_OFFLINE"]; exists {
 		t.Fatalf("HF_HUB_OFFLINE should not be forced for extract: %#v", extractEnv)
+	}
+}
+
+func TestDefaultRunHelper_WindowsExecutableCheck(t *testing.T) {
+	svc, _, paths := newTestKBService(t)
+	exePath := filepath.Join(t.TempDir(), "python.exe")
+	if err := os.WriteFile(exePath, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !env.IsExecutableFileForOS("windows", exePath) {
+		t.Fatalf("expected non-0o111 .exe to be treated as executable on windows: %s", exePath)
+	}
+	if env.IsExecutableFileForOS("darwin", exePath) {
+		t.Fatalf("expected non-0o111 .exe not to be treated as executable on darwin: %s", exePath)
+	}
+
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+	envSvc := env.NewService(paths, config.NewStore(paths), tokens, nil)
+	svc.envSvc = envSvc
+	_, err := svc.defaultRunHelper(context.Background(), []string{"probe"}, nil)
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) || appErr.Code != errorsx.CodeMissingDependency {
+		t.Fatalf("expected CodeMissingDependency when kb python missing, got %T: %v", err, err)
 	}
 }

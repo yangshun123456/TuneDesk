@@ -469,7 +469,7 @@ async function submitConvert(): Promise<void> {
           <div>
             <h3 class="section-title">精选推荐模型</h3>
             <p class="section-sub">
-              已根据当前{{ envStore.isTorch && envStore.vramGB > 0 ? '显存' : '统一内存' }}（{{ totalMemGB > 0 ? `${totalMemGB.toFixed(0)} GB` : '检测中' }}）评估适配度
+              已根据当前{{ envStore.isTorch ? (envStore.vramGB > 0 ? '显存' : '系统内存') : '统一内存' }}（{{ totalMemGB > 0 ? `${totalMemGB.toFixed(0)} GB` : '检测中' }}）评估适配度
             </p>
           </div>
         </div>

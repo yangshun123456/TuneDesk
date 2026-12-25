@@ -37,12 +37,16 @@ const (
 	// TorchIndexCPU 为 PyTorch CPU 官方 wheel 索引源。
 	TorchIndexCPU = "https://download.pytorch.org/whl/cpu"
 
-	// PinnedLlamaCPPCommit 固定 llama.cpp 上游标签，与 PinnedGGUFVersion 保持严格同步。
+	// PinnedLlamaCPPCommit 为 llama.cpp 上游参考标签（与 PinnedGGUFVersion 同步）；
+	// 发布打包前应核验并将引用固定为不可变的 40 位 commit SHA，同时填入下方 defaultConvertScriptSHA256。
 	PinnedLlamaCPPCommit = "gguf-v0.19.0"
 	// PinnedGGUFVersion 固定 PyPI gguf 包版本，与 convert_hf_to_gguf.py 来源标签一致。
 	PinnedGGUFVersion = "0.19.0"
 	// ConvertHFToGGUFURL 为固定标签的 convert_hf_to_gguf.py 下载地址。
 	ConvertHFToGGUFURL = "https://raw.githubusercontent.com/ggml-org/llama.cpp/" + PinnedLlamaCPPCommit + "/convert_hf_to_gguf.py"
+	// defaultConvertScriptSHA256 默认留空（仅在显式配置校验值时 fail-closed）；
+	// 发布打包阶段应核验上游文件后将其固定为 40 位 commit SHA 对应的真实 SHA-256。
+	defaultConvertScriptSHA256 = ""
 
 	torchConstraintsFileName  = "torch_constraints.txt"
 	providerStateFileName     = "provider_state.json"
@@ -202,9 +206,13 @@ func (s *Service) EnsureTorchVenv(ctx context.Context, provider, pypiMirror stri
 		autoProvider string
 		gpus         []GPUInfo
 	)
+	effectivePref := strings.TrimSpace(provider)
+	if effectivePref == "" {
+		effectivePref = cfg.PreferredProvider
+	}
 	if s.detectGPUsFn != nil {
 		gpus = s.detectGPUsFn(ctx)
-		selectedGPU, autoProvider = SelectGPUAndProvider(gpus, cfg.PreferredProvider, cfg.PreferredGPUIndex)
+		selectedGPU, autoProvider = SelectGPUAndProvider(gpus, effectivePref, cfg.PreferredGPUIndex)
 	}
 
 	rawProvider := strings.TrimSpace(provider)
@@ -366,7 +374,7 @@ func (s *Service) ensureWindowsGGUFDeps(ctx context.Context, pypiMirror, convert
 	}
 
 	constraintsPath := filepath.Join(s.paths.TorchVenvDir, torchConstraintsFileName)
-	if !isRegularFile(constraintsPath) {
+	if !hasValidTorchConstraint(constraintsPath) {
 		torchVersion, err := s.probeInstalledTorchVersion(ctx, runFn, torchPython, cmds[0].Env, logger)
 		if err != nil {
 			return err
@@ -388,7 +396,7 @@ func (s *Service) ensureWindowsGGUFDeps(ctx context.Context, pypiMirror, convert
 		scriptPath = FindLlamaCPPForOS(s.effectiveGOOS(), cfg.CustomLlamaCPPDir, s.paths.GGUFToolsDir, os.Getenv("PATH"), s.brewPrefixes).ConvertScriptPath
 	}
 	if scriptPath == "" {
-		if _, err := s.DownloadConvertHFToGGUF(ctx, onLog); err != nil {
+		if _, err := s.downloadConvertHFToGGUF(ctx, logger.emit); err != nil {
 			return err
 		}
 	}
@@ -398,58 +406,121 @@ func (s *Service) ensureWindowsGGUFDeps(ctx context.Context, pypiMirror, convert
 // DownloadConvertHFToGGUF 下载固定标签版本的 convert_hf_to_gguf.py 到 paths.GGUFToolsDir，
 // 进行非空/可选 SHA-256 校验并以原子方式落盘，失败时不会残留半成品或临时文件。
 func (s *Service) DownloadConvertHFToGGUF(ctx context.Context, onLog func(string)) (string, error) {
-	downloadURL := strings.TrimSpace(s.convertScriptURL)
-	if downloadURL == "" {
-		downloadURL = ConvertHFToGGUFURL
-	}
-	emit := func(line string) {
+	emit := func(stream, line string) {
 		if s.tasks == nil {
-			s.appendFallbackLog("[stdout] " + line)
+			s.appendFallbackLog(fmt.Sprintf("[%s] %s", stream, line))
 		}
 		if onLog != nil {
 			onLog(line)
 		}
 	}
+	return s.downloadConvertHFToGGUF(ctx, emit)
+}
 
-	emit(fmt.Sprintf("正在下载 convert_hf_to_gguf.py（来源：%s）...", downloadURL))
+func (s *Service) downloadConvertHFToGGUF(ctx context.Context, emit func(stream, line string)) (string, error) {
+	downloadURL := strings.TrimSpace(s.convertScriptURL)
+	if downloadURL == "" {
+		downloadURL = ConvertHFToGGUFURL
+	}
+	logLine := func(stream, line string) {
+		if emit != nil {
+			emit(stream, line)
+		}
+	}
+
+	logLine("stdout", fmt.Sprintf("正在下载 convert_hf_to_gguf.py（来源：%s）...", downloadURL))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("创建下载请求失败: %w", err)
+		err = fmt.Errorf("创建下载请求失败: %w", err)
+		logLine("stderr", err.Error())
+		return "", err
 	}
 	client := &http.Client{Timeout: convertDownloadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("下载 convert_hf_to_gguf.py 失败: %w", err)
+		wrapped := formatConvertDownloadError(downloadURL, err)
+		logLine("stderr", wrapped.Error())
+		return "", wrapped
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载 convert_hf_to_gguf.py 失败：HTTP %d %s", resp.StatusCode, resp.Status)
+		err = fmt.Errorf("下载 convert_hf_to_gguf.py 失败：HTTP %d %s", resp.StatusCode, resp.Status)
+		logLine("stderr", err.Error())
+		return "", err
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxConvertScriptSizeBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("读取 convert_hf_to_gguf.py 内容失败: %w", err)
+		wrapped := formatConvertDownloadError(downloadURL, err)
+		logLine("stderr", wrapped.Error())
+		return "", wrapped
 	}
 	if len(data) > maxConvertScriptSizeBytes {
-		return "", fmt.Errorf("convert_hf_to_gguf.py 文件超过大小上限（%d MiB），已拒绝写入", maxConvertScriptSizeBytes/(1024*1024))
+		err = fmt.Errorf("convert_hf_to_gguf.py 文件超过大小上限（%d MiB），已拒绝写入", maxConvertScriptSizeBytes/(1024*1024))
+		logLine("stderr", err.Error())
+		return "", err
 	}
 
-	shaHex, err := validateDownloadedScript(data, s.convertScriptSHA256)
+	expectedSHA := strings.TrimSpace(s.convertScriptSHA256)
+	if expectedSHA == "" {
+		expectedSHA = defaultConvertScriptSHA256
+	}
+	shaHex, err := validateDownloadedScript(data, expectedSHA)
 	if err != nil {
+		logLine("stderr", err.Error())
 		return "", err
 	}
 
 	if referencesGGUFPy(data) {
-		emit(fmt.Sprintf("提示：该脚本包含 gguf-py 路径引用；运行时将优先使用已安装的 PyPI gguf==%s。", PinnedGGUFVersion))
+		logLine("stdout", fmt.Sprintf("提示：该脚本包含 gguf-py 路径引用；运行时将优先使用已安装的 PyPI gguf==%s。", PinnedGGUFVersion))
 	}
 
 	targetPath := filepath.Join(s.paths.GGUFToolsDir, convertHFToGGUFFileName)
 	if err := writeFileAtomic(targetPath, data, 0o644); err != nil {
-		return "", fmt.Errorf("原子写入 convert_hf_to_gguf.py 失败: %w", err)
+		err = fmt.Errorf("原子写入 convert_hf_to_gguf.py 失败: %w", err)
+		logLine("stderr", err.Error())
+		return "", err
 	}
-	emit(fmt.Sprintf("已下载 convert_hf_to_gguf.py：%s（SHA-256: %s）", targetPath, shaHex))
+	logLine("stdout", fmt.Sprintf("已下载 convert_hf_to_gguf.py：%s（SHA-256: %s）", targetPath, shaHex))
 	return targetPath, nil
+}
+
+func formatConvertDownloadError(downloadURL string, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	raw := err.Error()
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errorsx.TranslateForOS("windows", raw).Code == errorsx.CodeNetworkTimeout {
+		return errorsx.New(
+			errorsx.CodeNetworkTimeout,
+			fmt.Sprintf("下载 convert_hf_to_gguf.py 失败（网络超时或连接重置）：国内网络访问 GitHub 可能受限，请手动下载 convert_hf_to_gguf.py（来源：%s）放入本地目录，并在「环境设置」中配置 custom_llama_cpp_dir（本地 llama.cpp 目录）后重试。", downloadURL),
+			raw,
+		)
+	}
+	return fmt.Errorf("下载 convert_hf_to_gguf.py 失败: %w", err)
+}
+
+func hasValidTorchConstraint(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "torch==") {
+			continue
+		}
+		ver := strings.TrimSpace(strings.TrimPrefix(trimmed, "torch=="))
+		if ver != "" && reTorchVersion.MatchString(ver) {
+			return true
+		}
+	}
+	return false
 }
 
 type taskLogger struct {
@@ -678,7 +749,23 @@ func removeTorchVenvDir(venvDir string) error {
 	if trimmed == "" || trimmed == "." || trimmed == "/" || trimmed == `\` {
 		return fmt.Errorf("refusing to remove unsafe torch-venv dir %q", venvDir)
 	}
-	return os.RemoveAll(trimmed)
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == filepath.Dir(cleaned) || isWindowsDriveRoot(cleaned) {
+		return fmt.Errorf("refusing to remove unsafe root torch-venv dir %q", venvDir)
+	}
+	return os.RemoveAll(cleaned)
+}
+
+func isWindowsDriveRoot(p string) bool {
+	if len(p) < 2 || len(p) > 3 {
+		return false
+	}
+	drive := p[0]
+	isLetter := (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+	if !isLetter || p[1] != ':' {
+		return false
+	}
+	return len(p) == 2 || p[2] == '\\' || p[2] == '/'
 }
 
 func writeProviderState(torchVenvDir, provider, torchVersion string) error {

@@ -360,3 +360,61 @@ func TestEstimateMemoryForBackend_DirectMLUsesVRAM(t *testing.T) {
 		t.Fatalf("mlx EstimateMemoryForBackend=%+v != legacy EstimateMemory=%+v", mlxEst, legacyEst)
 	}
 }
+
+func TestStartTorchBackend_EmptyErrorEventOnExitZeroMarksFailed(t *testing.T) {
+	te := setupTorchTestEnv(t, "cuda", "Qwen/Qwen2.5-1.5B-Instruct", `{"model_type":"qwen2","torch_dtype":"bfloat16"}`)
+	te.svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		onLine("stdout", `{"event":"error","code":"E_BOOM","message":""}`)
+		return nil
+	}
+
+	cfg := baseRunConfig(te.modelID, te.dataID)
+	cfg.Mode = ModeLoRA
+	runID, err := te.svc.Start(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	rec := waitForRunStatus(t, te.svc, runID, StatusFailed)
+	waitForTaskIdle(t, te.tasks)
+	if rec.Status != StatusFailed {
+		t.Fatalf("Status = %q, want %q", rec.Status, StatusFailed)
+	}
+	if rec.ErrorSummary == "" {
+		t.Fatal("expected non-empty ErrorSummary for empty error event")
+	}
+	ids := te.tasks.RecentTaskIDs(5)
+	if len(ids) == 0 {
+		t.Fatal("expected task log record")
+	}
+	var logs strings.Builder
+	for _, entry := range te.tasks.Logs(ids[len(ids)-1]) {
+		logs.WriteString(entry.Line)
+		logs.WriteByte('\n')
+	}
+	if !strings.Contains(logs.String(), "E_BOOM") {
+		t.Fatalf("expected fallback code E_BOOM in task logs, got %q", logs.String())
+	}
+}
+
+func TestStartTorchBackend_MetricsDoNotEvictStderrTraceback(t *testing.T) {
+	te := setupTorchTestEnv(t, "cuda", "Qwen/Qwen2.5-1.5B-Instruct", `{"model_type":"qwen2","torch_dtype":"bfloat16"}`)
+	te.svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		onLine("stderr", "RuntimeError: CUDA out of memory. Tried to allocate 4.00 GiB")
+		for i := 1; i <= 150; i++ {
+			onLine("stdout", `{"event":"metric","split":"train","step":1,"loss":1.5,"lr":1e-5,"it_per_sec":1.0,"tok_per_sec":100,"peak_mem_gb":4.0}`)
+		}
+		return errors.New("exit status 1")
+	}
+
+	cfg := baseRunConfig(te.modelID, te.dataID)
+	cfg.Mode = ModeLoRA
+	runID, err := te.svc.Start(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	rec := waitForRunStatus(t, te.svc, runID, StatusFailed)
+	waitForTaskIdle(t, te.tasks)
+	if !strings.Contains(rec.ErrorSummary, "显存") && !strings.Contains(rec.ErrorSummary, "VRAM") {
+		t.Fatalf("expected stderr OOM to survive JSON metric lines, got %q", rec.ErrorSummary)
+	}
+}

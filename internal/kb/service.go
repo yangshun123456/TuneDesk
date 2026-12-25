@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -149,8 +150,16 @@ type Service struct {
 	db       *db.DB
 	envSvc   *env.Service
 
-	// 测试注入钩子，用于替代真实 Python 子进程调用。
+	// 测试注入钩子，用于替代真实 Python 子进程调用与模拟目标平台。
+	goos        string
 	runHelperFn func(ctx context.Context, args []string, stdinData []byte) ([]byte, error)
+}
+
+func (s *Service) effectiveGOOS() string {
+	if s.goos != "" {
+		return s.goos
+	}
+	return runtime.GOOS
 }
 
 // NewService 创建知识库服务实例。
@@ -1093,8 +1102,7 @@ func (s *Service) defaultRunHelper(ctx context.Context, args []string, stdinData
 		)
 	}
 	pyPath := s.envSvc.KBPythonPath()
-	info, err := os.Stat(pyPath)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !env.IsExecutableFileForOS(s.effectiveGOOS(), pyPath) {
 		return nil, errorsx.New(
 			errorsx.CodeMissingDependency,
 			"知识库组件尚未安装：请先在「知识库」或「环境设置」中一键安装知识库组件。",
@@ -1111,6 +1119,7 @@ func (s *Service) defaultRunHelper(ctx context.Context, args []string, stdinData
 
 	cmdArgs := append([]string{scriptPath}, args...)
 	cmd := exec.CommandContext(cmdCtx, pyPath, cmdArgs...)
+	env.HideCmdWindow(cmd)
 	subcmd := ""
 	if len(args) > 0 {
 		subcmd = args[0]

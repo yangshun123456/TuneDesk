@@ -623,6 +623,135 @@ func TestDownloadConvertHFToGGUF(t *testing.T) {
 		}
 		assertNoTempFiles(t, paths.GGUFToolsDir)
 	})
+
+	t.Run("network error returns actionable CN guidance", func(t *testing.T) {
+		svc, _, _, _ := newWindowsTorchTestService(t, 50*1024*1024*1024)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}))
+		svc.convertScriptURL = srv.URL
+		defer srv.Close()
+
+		_, err := svc.DownloadConvertHFToGGUF(context.Background(), nil)
+		if err == nil {
+			t.Fatal("expected network error")
+		}
+		if !strings.Contains(err.Error(), "custom_llama_cpp_dir") {
+			// Connection EOF / reset triggers CodeNetworkTimeout guidance.
+			var appErr errorsx.AppError
+			if !errors.As(err, &appErr) {
+				t.Fatalf("expected CN guidance mentioning custom_llama_cpp_dir, got %v", err)
+			}
+			t.Fatalf("expected custom_llama_cpp_dir in AppError %+v", appErr)
+		}
+	})
+}
+
+func TestEnsureGGUFVenv_ZeroByteConstraintsRegeneratedAndLogsToTask(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("#!/usr/bin/env python3\nimport gguf\n"))
+	}))
+	defer srv.Close()
+
+	svc, paths, _, _ := newWindowsTorchTestService(t, 50*1024*1024*1024)
+	svc.convertScriptURL = srv.URL
+	_ = writeFile(t, filepath.Join(paths.TorchVenvDir, "Scripts", "python.exe"), 0o644)
+	constraintsPath := filepath.Join(paths.TorchVenvDir, "torch_constraints.txt")
+	if err := os.WriteFile(constraintsPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var recorded []task.ProcessSpec
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
+		recorded = append(recorded, spec)
+		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+			onLine("stdout", "2.5.1+cu124")
+		}
+		return nil
+	}
+
+	if err := svc.EnsureGGUFVenv(context.Background(), "tsinghua", "", nil); err != nil {
+		t.Fatalf("EnsureGGUFVenv failed: %v", err)
+	}
+	if len(recorded) != 2 {
+		t.Fatalf("expected probe + install commands when constraints file is 0 bytes, got %d: %+v", len(recorded), recorded)
+	}
+	data, err := os.ReadFile(constraintsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "torch==2.5.1+cu124" {
+		t.Fatalf("expected regenerated torch_constraints.txt, got %q", string(data))
+	}
+
+	ids := svc.tasks.RecentTaskIDs(5)
+	if len(ids) == 0 {
+		t.Fatal("expected active task record")
+	}
+	var joined strings.Builder
+	for _, entry := range svc.tasks.Logs(ids[len(ids)-1]) {
+		joined.WriteString(entry.Line)
+		joined.WriteByte('\n')
+	}
+	if !strings.Contains(joined.String(), "convert_hf_to_gguf.py") {
+		t.Fatalf("expected download log lines in task logs, got %q", joined.String())
+	}
+}
+
+func TestRemoveTorchVenvDir_RejectsRoots(t *testing.T) {
+	for _, bad := range []string{"", ".", "/", `\`, `C:\`, `D:/`, "C:"} {
+		if err := removeTorchVenvDir(bad); err == nil {
+			t.Errorf("removeTorchVenvDir(%q) = nil, want error", bad)
+		}
+	}
+}
+
+func TestEnsureTorchVenv_ExplicitProviderOverridesPreferred(t *testing.T) {
+	svc, paths, store, _ := newWindowsTorchTestService(t, 50*1024*1024*1024)
+	cfg, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PreferredProvider = "cuda"
+	cfg.PreferredGPUIndex = -1
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.detectGPUsFn = func(context.Context) []GPUInfo {
+		return []GPUInfo{
+			{Index: 0, Name: "NVIDIA RTX 4060", Vendor: "nvidia", VRAMGB: 8, IsDiscrete: true, CUDAVersion: "12.6", RecommendedProvider: "cuda"},
+			{Index: 1, Name: "AMD Radeon RX 6750 GRE 12GB", Vendor: "amd", VRAMGB: 12, IsDiscrete: true, ArchTag: "gfx1031", RecommendedProvider: "directml"},
+		}
+	}
+	var recorded []task.ProcessSpec
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, onLine func(string, string)) error {
+		recorded = append(recorded, spec)
+		if len(spec.Args) >= 2 && spec.Args[0] == "-c" && strings.Contains(spec.Args[1], "torch.__version__") {
+			onLine("stdout", "2.4.1")
+		}
+		return nil
+	}
+
+	if err := svc.EnsureTorchVenv(context.Background(), "directml", "tsinghua", false, nil); err != nil {
+		t.Fatalf("EnsureTorchVenv(directml) failed: %v", err)
+	}
+	if len(recorded) < 2 || !slices.Contains(recorded[1].Args, "torch-directml") {
+		t.Fatalf("expected torch-directml install step when overriding provider=directml, got %+v", recorded)
+	}
+	st, ok := readProviderState(paths.TorchVenvDir)
+	if !ok || st.Provider != "directml" {
+		t.Fatalf("expected provider_state directml, got ok=%v st=%+v", ok, st)
+	}
 }
 
 func hasFlagValue(args []string, flag, want string) bool {
