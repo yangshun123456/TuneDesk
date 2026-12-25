@@ -167,8 +167,8 @@ func TestStartMetricsAndAdapterRegistration(t *testing.T) {
 	})
 	te.svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
 		seenArgs = append([]string(nil), spec.Args...)
-		if len(spec.Args) >= 4 && spec.Args[2] == "-c" {
-			data, err := os.ReadFile(spec.Args[3])
+		if len(spec.Args) >= 5 && spec.Args[3] == "-c" {
+			data, err := os.ReadFile(spec.Args[4])
 			if err != nil {
 				return err
 			}
@@ -199,7 +199,7 @@ func TestStartMetricsAndAdapterRegistration(t *testing.T) {
 	rec := waitForRunStatus(t, te.svc, runID, StatusCompleted)
 	waitForTaskIdle(t, te.tasks)
 
-	if len(seenArgs) < 4 || seenArgs[0] != "-m" || seenArgs[1] != "mlx_lm.lora" || seenArgs[2] != "-c" {
+	if len(seenArgs) < 5 || seenArgs[0] != "-m" || seenArgs[1] != "mlx_lm" || seenArgs[2] != "lora" || seenArgs[3] != "-c" {
 		t.Fatalf("unexpected args: %v", seenArgs)
 	}
 	if !strings.Contains(seenYAML, "fine_tune_type: lora") {
@@ -264,7 +264,7 @@ func TestForkedResumeCreatesNewRunAndPreservesParentDir(t *testing.T) {
 
 	var childYAML string
 	te.svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
-		data, err := os.ReadFile(spec.Args[3])
+		data, err := os.ReadFile(spec.Args[4])
 		if err != nil {
 			return err
 		}
@@ -353,7 +353,7 @@ func TestFailureTranslatesErrorAndStopRegistersPartialCheckpoint(t *testing.T) {
 	started := make(chan struct{})
 	te.svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
 		var parsed map[string]any
-		raw, _ := os.ReadFile(spec.Args[3])
+		raw, _ := os.ReadFile(spec.Args[4])
 		_ = yaml.Unmarshal(raw, &parsed)
 		adapterDir, _ := parsed["adapter_path"].(string)
 		_ = os.WriteFile(filepath.Join(adapterDir, "0000020_adapters.safetensors"), []byte("partial"), 0o644)

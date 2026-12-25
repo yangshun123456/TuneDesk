@@ -160,6 +160,7 @@ func (s *Service) HFEnv() ([]string, error) {
 	updates := map[string]string{
 		"HF_ENDPOINT":              cfg.HFEndpoint,
 		"HF_HUB_DISABLE_TELEMETRY": "1",
+		"NO_COLOR":                 "1",
 	}
 	if strings.TrimSpace(token) != "" {
 		updates["HF_TOKEN"] = strings.TrimSpace(token)

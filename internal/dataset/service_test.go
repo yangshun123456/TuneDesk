@@ -601,3 +601,33 @@ func TestCreateMessagesDataset_SingleSampleNeedsMoreSamples(t *testing.T) {
 		t.Fatalf("expected 1/0 split for single sample, got %d/%d", rec.TrainCount, rec.ValidCount)
 	}
 }
+
+func TestRenameDataset(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	convs := [][]ChatTurn{
+		{{Role: "user", Content: "q1"}, {Role: "assistant", Content: "a1"}},
+		{{Role: "user", Content: "q2"}, {Role: "assistant", Content: "a2"}},
+	}
+	rec, err := svc.CreateMessagesDataset("train", convs)
+	if err != nil {
+		t.Fatalf("CreateMessagesDataset failed: %v", err)
+	}
+
+	if _, err := svc.Rename(rec.ID, "   "); err == nil {
+		t.Fatal("expected error for blank name")
+	}
+	if _, err := svc.Rename("missing-id", "新名称"); err == nil {
+		t.Fatal("expected error for missing dataset id")
+	}
+
+	updated, err := svc.Rename(rec.ID, "  客服问答-v1  ")
+	if err != nil {
+		t.Fatalf("Rename failed: %v", err)
+	}
+	if updated.Name != "客服问答-v1" {
+		t.Fatalf("Name = %q, want %q", updated.Name, "客服问答-v1")
+	}
+	if updated.DirPath != rec.DirPath {
+		t.Fatalf("DirPath changed from %q to %q", rec.DirPath, updated.DirPath)
+	}
+}

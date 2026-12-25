@@ -30,13 +30,18 @@ const autoScroll = ref(true)
 const copied = ref(false)
 const scrollEl = ref<HTMLDivElement | null>(null)
 
+const ANSI_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]/g
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_RE, '')
+}
+
 const filteredLogs = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  return props.logs.filter((entry) => {
-    if (streamFilter.value !== 'all' && entry.stream !== streamFilter.value) return false
-    if (!kw) return true
-    return entry.line.toLowerCase().includes(kw)
-  })
+  return props.logs
+    .filter((entry) => streamFilter.value === 'all' || entry.stream === streamFilter.value)
+    .map((entry) => ({ ...entry, line: stripAnsi(entry.line) }))
+    .filter((entry) => !kw || entry.line.toLowerCase().includes(kw))
 })
 
 watch(

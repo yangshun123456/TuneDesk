@@ -218,6 +218,18 @@ export const useDatasetsStore = defineStore('datasets', () => {
     }
   }
 
+  async function renameDataset(id: string, name: string): Promise<DatasetRecord | null> {
+    clearError()
+    try {
+      const updated = await wailsApi.dataset.rename(id, name)
+      await loadDatasets()
+      return updated
+    } catch (err) {
+      setError(err)
+      return null
+    }
+  }
+
   async function deleteDataset(id: string, deleteFiles: boolean): Promise<boolean> {
     clearError()
     try {
@@ -249,6 +261,7 @@ export const useDatasetsStore = defineStore('datasets', () => {
     createMessages,
     computeTokenStats,
     previewChatTemplate,
+    renameDataset,
     deleteDataset,
     clearValidation,
     clearError,

@@ -263,8 +263,8 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			}
 		}()
 
-		s.updateProgress(taskID, 0.01, "正在启动 mlx_lm.lora...")
-		s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s -m mlx_lm.lora -c %s", pythonPath, configPath))
+		s.updateProgress(taskID, 0.01, "正在启动 mlx_lm lora...")
+		s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s -m mlx_lm lora -c %s", pythonPath, configPath))
 
 		var (
 			mu             sync.Mutex
@@ -275,18 +275,20 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 
 		spec := task.ProcessSpec{
 			Cmd:  pythonPath,
-			Args: []string{"-m", "mlx_lm.lora", "-c", configPath},
+			Args: []string{"-m", "mlx_lm", "lora", "-c", configPath},
 			Dir:  runDir,
 			Env:  hfEnv,
 		}
 
 		runErr := runFn(trainCtx, spec, func(stream, line string) {
-			trimmed := strings.TrimSpace(line)
+			cleanLine := reANSI.ReplaceAllString(line, "")
+			displayLine := strings.TrimRight(cleanLine, " \t\r\n")
+			trimmed := strings.TrimSpace(cleanLine)
 			if trimmed != "" {
 				mu.Lock()
 				captured = appendTail(captured, trimmed, maxCapturedErrLines)
 				mu.Unlock()
-				s.logLine(taskID, stream, trimmed)
+				s.logLine(taskID, stream, displayLine)
 			}
 
 			pt, ok := ParseMetricLine(line)

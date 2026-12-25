@@ -61,6 +61,8 @@ export function DatasetMergePending(arg1:string,arg2:string,arg3:number,arg4:num
 
 export function DatasetPreviewChatTemplate(arg1:string,arg2:string,arg3:number):Promise<Array<dataset.TemplatePreview>>;
 
+export function DatasetRename(arg1:string,arg2:string):Promise<dataset.DatasetRecord>;
+
 export function DatasetTokenStats(arg1:string,arg2:string,arg3:number):Promise<dataset.TokenStats>;
 
 export function DatasetValidateFile(arg1:string):Promise<dataset.ValidationReport>;

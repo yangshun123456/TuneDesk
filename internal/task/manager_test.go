@@ -287,3 +287,18 @@ func TestManager_RecentTaskIDsAndPruning(t *testing.T) {
 	m.FinishLight(lightID)
 	m.ReleaseHeavy(activeID)
 }
+
+func TestAppendLogStripsANSISequences(t *testing.T) {
+	m := NewManager(nil)
+	id := m.StartLight(KindDatasetOp, "ansi-test")
+	m.AppendLog(id, "stdout", "\x1b[38;5;244m  10\x1b[0m  \x1b[1;32m2.405 ▼\x1b[0m \x1b[?25l\x1b]0;title\x07ok")
+	logs := m.Logs(id)
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log line, got %d", len(logs))
+	}
+	want := "  10  2.405 ▼ ok"
+	if logs[0].Line != want {
+		t.Fatalf("got %q, want %q", logs[0].Line, want)
+	}
+	m.FinishLight(id)
+}

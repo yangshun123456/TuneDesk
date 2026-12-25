@@ -11,6 +11,7 @@ import {
   FolderPlus,
   GitMerge,
   Loader2,
+  Pencil,
   RefreshCw,
   Trash2,
   Upload,
@@ -67,6 +68,11 @@ const mergeValidPct = ref(10)
 const mergeTestPct = ref(0)
 const mergeSeed = ref(42)
 const merging = ref(false)
+
+// 重命名弹窗
+const renameTarget = ref<DatasetRecord | null>(null)
+const renameValue = ref('')
+const renaming = ref(false)
 
 // 删除确认弹窗
 const deleteTarget = ref<DatasetRecord | null>(null)
@@ -297,6 +303,34 @@ async function confirmMerge(): Promise<void> {
     }
   } finally {
     merging.value = false
+  }
+}
+
+function openRenameModal(ds: DatasetRecord): void {
+  renameTarget.value = ds
+  renameValue.value = ds.name
+}
+
+async function confirmRename(): Promise<void> {
+  if (!renameTarget.value) return
+  const nextName = renameValue.value.trim()
+  if (!nextName) {
+    workbench.notify('请填写数据集名称', 'warn')
+    return
+  }
+  if (nextName === renameTarget.value.name) {
+    renameTarget.value = null
+    return
+  }
+  renaming.value = true
+  try {
+    const updated = await datasetsStore.renameDataset(renameTarget.value.id, nextName)
+    if (updated) {
+      renameTarget.value = null
+      workbench.notify(`已重命名为「${updated.name}」`, 'ok')
+    }
+  } finally {
+    renaming.value = false
   }
 }
 
@@ -560,9 +594,9 @@ async function confirmDelete(): Promise<void> {
                 </button>
                 <span v-else class="field-hint">无</span>
               </td>
-              <td class="tabular-nums field-hint">{{ formatTime(ds.created_at) }}</td>
+              <td class="tabular-nums field-hint ds-time">{{ formatTime(ds.created_at) }}</td>
               <td>
-                <div class="cell-actions" @click.stop>
+                <div class="cell-actions ds-actions" @click.stop>
                   <button
                     type="button"
                     class="btn btn-sm btn-secondary"
@@ -570,6 +604,14 @@ async function confirmDelete(): Promise<void> {
                   >
                     <BarChart3 :size="12" />
                     <span>分析</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    title="重命名数据集"
+                    @click="openRenameModal(ds)"
+                  >
+                    <Pencil :size="13" />
                   </button>
                   <button
                     type="button"
@@ -809,6 +851,54 @@ async function confirmDelete(): Promise<void> {
       </div>
     </div>
 
+    <!-- 重命名弹窗 -->
+    <div v-if="renameTarget" class="modal-backdrop" @click.self="!renaming && (renameTarget = null)">
+      <div class="modal-dialog" role="dialog" aria-modal="true" @keydown.esc="!renaming && (renameTarget = null)">
+        <div class="modal-header">
+          <h3 class="modal-title">重命名数据集</h3>
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon"
+            :disabled="renaming"
+            @click="renameTarget = null"
+          >
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="form-field">
+            <label class="field-label">新名称（仅修改显示名称，不影响磁盘目录与历史训练）</label>
+            <input
+              v-model="renameValue"
+              type="text"
+              class="input"
+              placeholder="例如 客服问答-v1"
+              @keyup.enter="confirmRename"
+            />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="renaming"
+            @click="renameTarget = null"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="renaming || !renameValue.trim()"
+            @click="confirmRename"
+          >
+            <Loader2 v-if="renaming" :size="14" class="spin" />
+            <span>{{ renaming ? '保存中…' : '保存名称' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- 删除确认弹窗 -->
     <div v-if="deleteTarget" class="modal-backdrop" @click.self="!deleting && (deleteTarget = null)">
       <div class="modal-dialog" role="dialog" aria-modal="true">
@@ -954,6 +1044,15 @@ async function confirmDelete(): Promise<void> {
 .ds-name {
   font-weight: 600;
   color: var(--text-primary);
+}
+
+.ds-time {
+  white-space: nowrap;
+}
+
+.ds-actions {
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 
 .row-selected {

@@ -102,6 +102,10 @@ export function DatasetPreviewChatTemplate(arg1, arg2, arg3) {
   return window['go']['main']['App']['DatasetPreviewChatTemplate'](arg1, arg2, arg3);
 }
 
+export function DatasetRename(arg1, arg2) {
+  return window['go']['main']['App']['DatasetRename'](arg1, arg2);
+}
+
 export function DatasetTokenStats(arg1, arg2, arg3) {
   return window['go']['main']['App']['DatasetTokenStats'](arg1, arg2, arg3);
 }

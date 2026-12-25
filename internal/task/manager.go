@@ -2,9 +2,12 @@ package task
 
 import (
 	"fmt"
+	"regexp"
 	"sync"
 	"time"
 )
+
+var reLogANSI = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // Kind 表示任务类型，分为互斥重任务与可并行轻任务。
 type Kind string
@@ -347,11 +350,12 @@ func (m *Manager) UpdateProgress(taskID string, progress float64, msg string) {
 	})
 }
 
-// AppendLog 向指定任务的 2000 行环形缓冲追加一行日志，并广播日志事件。
+// AppendLog 向指定任务的 2000 行环形缓冲追加一行日志（自动清理 ANSI 终端转义码），并广播日志事件。
 func (m *Manager) AppendLog(taskID string, stream, line string) {
+	cleaned := reLogANSI.ReplaceAllString(line, "")
 	entry := LogLine{
 		Stream:    stream,
-		Line:      line,
+		Line:      cleaned,
 		Timestamp: time.Now().UnixMilli(),
 	}
 

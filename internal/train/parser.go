@@ -21,12 +21,14 @@ type MetricPoint struct {
 const numPattern = `([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)`
 
 var (
-	reANSI     = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	reHeader   = regexp.MustCompile(`(?i)\biter(?:ation)?\s+(\d+)\s*:\s*(train|val(?:idation)?)\s+loss\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
-	reLR       = regexp.MustCompile(`(?i)\b(?:learning\s+rate|lr)\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
-	reItPerSec = regexp.MustCompile(`(?i)\bit(?:er)?\s*/\s*sec\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
-	reTokSec   = regexp.MustCompile(`(?i)\btok(?:ens?)?\s*/\s*sec\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
-	rePeakMem  = regexp.MustCompile(`(?i)\bpeak\s+mem(?:ory)?\s*[:=]?\s*` + numPattern + `\s*(gb|gib|mb|mib)?(?:$|\s|[,;)\]|])`)
+	reANSI       = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	reHeader     = regexp.MustCompile(`(?i)\biter(?:ation)?\s+(\d+)\s*:\s*(train|val(?:idation)?)\s+loss\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
+	reTableTrain = regexp.MustCompile(`^\s*(\d+)\s+` + numPattern + `\s*(?:[▼▲])?\s+([\d,]+(?:\.\d+)?)\s+[\d,]+(?:\.\d+)?[kKmM]?\s*$`)
+	reTableVal   = regexp.MustCompile(`(?i)^\s*(\d+)\s+val\s+` + numPattern + `\s+\d+(?:\.\d+)?s\s*$`)
+	reLR         = regexp.MustCompile(`(?i)\b(?:learning\s+rate|lr)\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
+	reItPerSec   = regexp.MustCompile(`(?i)\bit(?:er)?\s*/\s*sec\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
+	reTokSec     = regexp.MustCompile(`(?i)\btok(?:ens?)?\s*/\s*sec\s*[:=]?\s*` + numPattern + `(?:$|\s|[,;)\]|])`)
+	rePeakMem    = regexp.MustCompile(`(?i)\bpeak\s+mem(?:ory)?\s*[:=]?\s*` + numPattern + `\s*(gb|gib|mb|mib)?(?:$|\s|[,;)\]|])`)
 )
 
 // ParseMetricLine 解析单行 `mlx_lm.lora` 输出（兼容多版本字段、大小写、科学计数法、ANSI 码与 \r 回车覆盖）。
@@ -53,6 +55,53 @@ func ParseMetricLine(line string) (MetricPoint, bool) {
 }
 
 func parseMetricSegment(seg string) (MetricPoint, bool) {
+	if pt, ok := parseLegacyMetricSegment(seg); ok {
+		return pt, true
+	}
+	return parseTrainUITableSegment(seg)
+}
+
+func parseTrainUITableSegment(seg string) (MetricPoint, bool) {
+	if m := reTableVal.FindStringSubmatch(seg); len(m) == 3 {
+		step, err := strconv.Atoi(m[1])
+		if err != nil {
+			return MetricPoint{}, false
+		}
+		loss, err := strconv.ParseFloat(m[2], 64)
+		if err != nil || math.IsNaN(loss) || math.IsInf(loss, 0) {
+			return MetricPoint{}, false
+		}
+		return MetricPoint{
+			Step:  step,
+			Split: "val",
+			Loss:  loss,
+		}, true
+	}
+	if m := reTableTrain.FindStringSubmatch(seg); len(m) == 4 {
+		step, err := strconv.Atoi(m[1])
+		if err != nil {
+			return MetricPoint{}, false
+		}
+		loss, err := strconv.ParseFloat(m[2], 64)
+		if err != nil || math.IsNaN(loss) || math.IsInf(loss, 0) {
+			return MetricPoint{}, false
+		}
+		tokStr := strings.ReplaceAll(m[3], ",", "")
+		tokSec, _ := strconv.ParseFloat(tokStr, 64)
+		if math.IsNaN(tokSec) || math.IsInf(tokSec, 0) {
+			tokSec = 0
+		}
+		return MetricPoint{
+			Step:      step,
+			Split:     "train",
+			Loss:      loss,
+			TokPerSec: tokSec,
+		}, true
+	}
+	return MetricPoint{}, false
+}
+
+func parseLegacyMetricSegment(seg string) (MetricPoint, bool) {
 	m := reHeader.FindStringSubmatch(seg)
 	if len(m) != 4 {
 		return MetricPoint{}, false

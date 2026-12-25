@@ -88,6 +88,48 @@ func TestParseMetricLine(t *testing.T) {
 			},
 		},
 		{
+			name:   "mlx_lm 0.32+ TrainUI 验证行（含 ANSI 256 色）",
+			line:   "  \x1b[38;5;244m   1\x1b[0m    \x1b[1;35mval\x1b[0m \x1b[1m2.565\x1b[0m    \x1b[38;5;244m4.37s\x1b[0m",
+			wantOK: true,
+			want: MetricPoint{
+				Step:  1,
+				Split: "val",
+				Loss:  2.565,
+			},
+		},
+		{
+			name:   "mlx_lm 0.32+ TrainUI 训练行（下降箭头与 ANSI）",
+			line:   "  \x1b[38;5;244m  10\x1b[0m    \x1b[1;32m2.405 ▼\x1b[0m    \x1b[1m   26\x1b[0m    \x1b[38;5;244m 0.3k\x1b[0m",
+			wantOK: true,
+			want: MetricPoint{
+				Step:      10,
+				Split:     "train",
+				Loss:      2.405,
+				TokPerSec: 26,
+			},
+		},
+		{
+			name:   "mlx_lm 0.32+ TrainUI 训练行（上升箭头与千分位 tok/s）",
+			line:   "  \x1b[38;5;244m  60\x1b[0m    \x1b[1;33m1.160 ▲\x1b[0m    \x1b[1m1,284\x1b[0m    \x1b[38;5;244m 2.0k\x1b[0m",
+			wantOK: true,
+			want: MetricPoint{
+				Step:      60,
+				Split:     "train",
+				Loss:      1.160,
+				TokPerSec: 1284,
+			},
+		},
+		{
+			name:   "mlx_lm 0.32+ TrainUI 表头行返回 false",
+			line:   "  \x1b[1miter   train_loss     tok/s     tokens\x1b[0m",
+			wantOK: false,
+		},
+		{
+			name:   "mlx_lm 0.32+ TrainUI save 行返回 false",
+			line:   "  \x1b[1;32msave\x1b[0m  \x1b[38;5;244m0000050_adapters.safetensors\x1b[0m",
+			wantOK: false,
+		},
+		{
 			name:   "纯文本日志返回 false",
 			line:   "Loading pretrained model from /models/qwen2.5-7b-4bit",
 			wantOK: false,

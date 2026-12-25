@@ -927,6 +927,17 @@ func (a *App) DatasetValidateFile(path string) (dataset.ValidationReport, error)
 	return rep, rpcError(err)
 }
 
+// DatasetRename 更新指定数据集的显示名称（不改变磁盘路径）。
+func (a *App) DatasetRename(id, name string) (dataset.DatasetRecord, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return dataset.DatasetRecord{}, err
+	}
+	defer done()
+	rec, err := a.datasets.Rename(id, name)
+	return rec, rpcError(err)
+}
+
 // DatasetImportSingleFile 校验并切分单个 JSONL 文件为新的不可变数据集版本。
 func (a *App) DatasetImportSingleFile(name, srcPath string, trainPct, validPct, testPct int, seed int64, skipInvalid bool) (dataset.DatasetRecord, error) {
 	done, err := a.beginOp()

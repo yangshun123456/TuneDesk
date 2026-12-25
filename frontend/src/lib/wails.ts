@@ -405,6 +405,8 @@ export const wailsApi = {
       limit = 5,
     ): Promise<TemplatePreview[]> =>
       call(() => WailsApp.DatasetPreviewChatTemplate(datasetId, modelPath, limit)),
+    rename: (id: string, name: string): Promise<DatasetRecord> =>
+      call(() => WailsApp.DatasetRename(id, name)),
     delete: (id: string, deleteFiles: boolean): Promise<void> =>
       call(() => WailsApp.DatasetDelete(id, deleteFiles)),
   },

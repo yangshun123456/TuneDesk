@@ -828,6 +828,31 @@ func (s *Service) List() ([]DatasetRecord, error) {
 	return out, nil
 }
 
+// Rename 更新指定数据集的显示名称（不修改磁盘目录路径，确保历史训练引用稳定）。
+func (s *Service) Rename(id, newName string) (DatasetRecord, error) {
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID == "" {
+		return DatasetRecord{}, errors.New("数据集 ID 不能为空")
+	}
+	trimmedName := strings.TrimSpace(newName)
+	if trimmedName == "" {
+		return DatasetRecord{}, errors.New("数据集名称不能为空")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.SQL().Exec(`UPDATE datasets SET name = ? WHERE id = ?`, trimmedName, trimmedID)
+	if err != nil {
+		return DatasetRecord{}, fmt.Errorf("重命名数据集失败: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return DatasetRecord{}, fmt.Errorf("未找到数据集记录: %s", trimmedID)
+	}
+	return s.getByID(trimmedID)
+}
+
 // Delete 删除指定数据集记录；deleteFiles 为 true 时同步删除其目录。
 func (s *Service) Delete(id string, deleteFiles bool) error {
 	s.mu.Lock()
