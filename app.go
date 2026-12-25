@@ -280,6 +280,7 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	exportSvc := export.NewService(paths, settingsStore, database, taskMgr, envSvc)
 	kbSvc := kb.NewService(paths, settingsStore, database, envSvc)
 	serverSvc := server.NewService(settingsStore, database, taskMgr, envSvc)
+	serverSvc.SetScriptsDir(paths.ScriptsDir)
 
 	if serverSvc != nil && kbSvc != nil {
 		serverSvc.SetKBRetriever(func(ctx context.Context, kbID, query string, topK int) ([]server.Citation, error) {
@@ -634,14 +635,30 @@ func (a *App) EnvDetect() (env.Status, error) {
 	return st, rpcError(err)
 }
 
-// EnvInstallMLX 创建或升级独立 MLX 虚拟环境（可并行轻任务）。
-func (a *App) EnvInstallMLX(pypiMirror string, upgrade bool) error {
+// EnvInstallRuntime 按当前平台创建或升级主力运行时虚拟环境（darwin -> mlx-venv，windows -> torch-venv）。
+func (a *App) EnvInstallRuntime(pypiMirror string, upgrade bool) error {
 	done, err := a.beginOp()
 	if err != nil {
 		return err
 	}
 	defer done()
-	return rpcError(a.env.EnsureMLXVenv(a.opContext(), pypiMirror, upgrade, nil))
+	return rpcError(a.env.EnsureRuntimeVenv(a.opContext(), pypiMirror, upgrade, nil))
+}
+
+// EnvInstallMLX 保留的兼容别名，内部委托给 EnvInstallRuntime（EnsureRuntimeVenv）。
+func (a *App) EnvInstallMLX(pypiMirror string, upgrade bool) error {
+	return a.EnvInstallRuntime(pypiMirror, upgrade)
+}
+
+// EnvDownloadGGUFScript 下载固定标签版本的 convert_hf_to_gguf.py 脚本到 GGUF 工具目录。
+func (a *App) EnvDownloadGGUFScript() (string, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	outPath, err := a.env.DownloadConvertHFToGGUF(a.opContext(), nil)
+	return outPath, rpcError(err)
 }
 
 // EnvInstallGGUF 创建独立 GGUF 转换虚拟环境（不影响 mlx-venv）。
@@ -770,6 +787,23 @@ func (a *App) SelectFile(title string, patterns []string) (string, error) {
 	return runtime.OpenFileDialog(ctx, opts)
 }
 
+// DialogPickGGUFFile 打开原生文件选择框并筛选 *.gguf 模型文件。
+func (a *App) DialogPickGGUFFile() (string, error) {
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return "", err
+	}
+	return runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
+		Title: "选择 GGUF 模型文件",
+		Filters: []runtime.FileFilter{
+			{
+				DisplayName: "GGUF 模型文件 (*.gguf)",
+				Pattern:     "*.gguf",
+			},
+		},
+	})
+}
+
 // SelectFiles 打开原生多文件选择框并返回所选路径列表。
 func (a *App) SelectFiles(title string, patterns []string) ([]string, error) {
 	done, err := a.beginOp()
@@ -880,15 +914,15 @@ func (a *App) TaskLogs(taskID string) []task.LogLine {
 
 // ---------- 模型库 ----------
 
-// ModelPresets 返回内置推荐的 mlx-community 模型目录。
+// ModelPresets 返回当前平台后端对应的内置推荐模型目录。
 func (a *App) ModelPresets() []model.PresetModel {
 	a.mu.Lock()
-	svc := a.models
+	envSvc := a.env
 	a.mu.Unlock()
-	if svc == nil {
+	if envSvc == nil {
 		return model.DefaultPresets()
 	}
-	return svc.Presets()
+	return model.PresetsForBackend(envSvc.Backend())
 }
 
 // ModelSearchHF 通过 Hugging Face Hub 搜索模型。
@@ -1187,7 +1221,7 @@ func (a *App) TrainRecommendPreset(preset, baseModelID, datasetID string) (train
 	return cfg, nil
 }
 
-// TrainEstimateMemory 基于训练超参与模型元数据估算峰值统一内存区间与风险等级。
+// TrainEstimateMemory 基于训练超参与模型元数据估算峰值统一内存/显存区间与风险等级。
 func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, error) {
 	done, err := a.beginOp()
 	if err != nil {
@@ -1198,7 +1232,32 @@ func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, er
 	if err != nil {
 		return train.MemoryEstimate{}, rpcError(err)
 	}
-	return train.EstimateMemory(cfg, sizeBytes, quantBits, a.totalMemGB()), nil
+	totalMemGB := a.totalMemGB()
+	backend := "mlx"
+	if a.env != nil {
+		backend = strings.ToLower(strings.TrimSpace(a.env.Backend()))
+	}
+	if backend != "torch" {
+		return train.EstimateMemory(cfg, sizeBytes, quantBits, totalMemGB), nil
+	}
+	provider := strings.TrimSpace(cfg.Provider)
+	budgetGB := totalMemGB * 0.75
+	if a.env != nil {
+		if st, detectErr := a.env.Detect(a.opContext()); detectErr == nil {
+			if strings.TrimSpace(st.Provider) != "" {
+				provider = st.Provider
+			}
+			if st.TotalMemGB > 0 {
+				totalMemGB = st.TotalMemGB
+			}
+			if st.VRAMGB > 0 {
+				budgetGB = st.VRAMGB
+			} else {
+				budgetGB = totalMemGB * 0.75
+			}
+		}
+	}
+	return train.EstimateMemoryForBackend(cfg, sizeBytes, backend, provider, budgetGB), nil
 }
 
 // TrainStart 启动 LoRA/DoRA/QLoRA 微调任务并返回 runID。

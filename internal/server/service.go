@@ -14,7 +14,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 	"mlx-workbench/internal/env"
 	"mlx-workbench/internal/errorsx"
 	"mlx-workbench/internal/task"
+	"mlx-workbench/python"
 )
 
 const (
@@ -48,9 +51,11 @@ const (
 	defaultKBTopK        = 4
 )
 
-// ServerConfig 描述启动托管 mlx_lm.server 与本地鉴权代理的配置参数。
+// ServerConfig 描述启动托管模型服务（mlx_lm.server、torch_server_helper.py 或 llama-server）与本地鉴权代理的配置参数。
 type ServerConfig struct {
 	ModelID          string  `json:"model_id"`
+	GGUFPath         string  `json:"gguf_path"`
+	GPULayers        int     `json:"gpu_layers"`
 	AdapterID        string  `json:"adapter_id"`
 	Checkpoint       string  `json:"checkpoint"`
 	Host             string  `json:"host"`
@@ -153,16 +158,20 @@ func (t *lineTail) String() string {
 
 // Service 管理托管 mlx_lm.server 子进程、本地鉴权反向代理、流式聊天调用与聊天历史存储。
 type Service struct {
-	settings *config.Store
-	db       *db.DB
-	tasks    *task.Manager
-	envSvc   *env.Service
+	settings   *config.Store
+	db         *db.DB
+	tasks      *task.Manager
+	envSvc     *env.Service
+	scriptsDir string
 
-	// 可注入钩子，用于单元测试隔离真实 mlx_lm.server 子进程。
-	startBackendFn func(ctx context.Context, cfg ServerConfig, modelPath, adapterPath, taskID string, onLog func(stream, line string)) (*backendHandle, error)
-	pollReadyFn    func(ctx context.Context, baseURL string) error
-	runProcessFn   func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
-	readyTimeout   time.Duration
+	// 可注入钩子，用于单元测试隔离真实子进程与环境探测。
+	startBackendFn  func(ctx context.Context, cfg ServerConfig, modelPath, adapterPath, taskID string, onLog func(stream, line string)) (*backendHandle, error)
+	pollReadyFn     func(ctx context.Context, baseURL string) error
+	runProcessFn    func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	backendFn       func() string
+	detectEnvFn     func(ctx context.Context) (env.Status, error)
+	runtimePythonFn func() string
+	readyTimeout    time.Duration
 
 	mu         sync.RWMutex
 	status     Status
@@ -221,6 +230,13 @@ func (s *Service) SetKBRetriever(fn KBRetrieverFunc) {
 	s.mu.Unlock()
 }
 
+// SetScriptsDir 配置内嵌 Python 脚本目录（用于定位 torch_server_helper.py）。
+func (s *Service) SetScriptsDir(dir string) {
+	s.mu.Lock()
+	s.scriptsDir = strings.TrimSpace(dir)
+	s.mu.Unlock()
+}
+
 // GetStatus 返回当前 API 服务状态副本。
 func (s *Service) GetStatus() Status {
 	s.mu.RLock()
@@ -259,9 +275,18 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 		}
 	}()
 
-	modelPath, modelLabel, err := s.lookupModel(normalized.ModelID)
-	if err != nil {
-		return err
+	var (
+		modelPath  string
+		modelLabel string
+	)
+	if normalized.GGUFPath != "" {
+		modelPath = normalized.GGUFPath
+		modelLabel = filepath.Base(normalized.GGUFPath)
+	} else {
+		modelPath, modelLabel, err = s.lookupModel(normalized.ModelID)
+		if err != nil {
+			return err
+		}
 	}
 
 	stagedAdapterDir := ""
@@ -350,7 +375,10 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 
 	backend, err := s.startBackend(runCtx, normalized, modelPath, stagedAdapterDir, taskID, onLog)
 	if err != nil {
-		appErr := errorsx.Translate(err.Error())
+		var appErr errorsx.AppError
+		if !errors.As(err, &appErr) {
+			appErr = errorsx.Translate(err.Error())
+		}
 		s.finalizeFailure(taskID, nil, true, nil, ln, nil, cleanupFn, runDone, appErr.Error())
 		return appErr
 	}
@@ -840,33 +868,23 @@ func (s *Service) startBackend(ctx context.Context, cfg ServerConfig, modelPath,
 	if s.startBackendFn != nil {
 		return s.startBackendFn(ctx, cfg, modelPath, adapterPath, taskID, onLog)
 	}
-	if s.envSvc == nil {
-		return nil, errors.New("MLX 运行环境服务未初始化")
-	}
 
 	internalPort, err := findFreeLocalPort()
 	if err != nil {
 		return nil, fmt.Errorf("分配内部空闲端口失败: %w", err)
 	}
-	envVars, err := s.envSvc.HFEnv()
+
+	var spec task.ProcessSpec
+	switch {
+	case cfg.GGUFPath != "":
+		spec, err = s.buildLlamaServerSpec(ctx, cfg, modelPath, internalPort)
+	case s.runtimeBackend() == "torch":
+		spec, err = s.buildTorchServerSpec(ctx, modelPath, adapterPath, internalPort)
+	default:
+		spec, err = s.buildMLXServerSpec(modelPath, adapterPath, internalPort)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("读取 MLX 环境变量失败: %w", err)
-	}
-
-	args := []string{
-		"-m", "mlx_lm.server",
-		"--model", modelPath,
-		"--host", "127.0.0.1",
-		"--port", strconv.Itoa(internalPort),
-	}
-	if adapterPath != "" {
-		args = append(args, "--adapter-path", adapterPath)
-	}
-
-	spec := task.ProcessSpec{
-		Cmd:  s.envSvc.MLXPythonPath(),
-		Args: args,
-		Env:  envVars,
+		return nil, err
 	}
 
 	tail := newLineTail(maxCapturedErrLines)
@@ -894,6 +912,169 @@ func (s *Service) startBackend(ctx context.Context, cfg ServerConfig, modelPath,
 		cancel:  bCancel,
 		tail:    tail,
 	}, nil
+}
+
+func (s *Service) buildLlamaServerSpec(ctx context.Context, cfg ServerConfig, ggufPath string, internalPort int) (task.ProcessSpec, error) {
+	st, err := s.detectEnv(ctx)
+	if err != nil {
+		return task.ProcessSpec{}, fmt.Errorf("探测 llama-server 环境失败: %w", err)
+	}
+	llamaServerPath := strings.TrimSpace(st.LlamaServerPath)
+	if llamaServerPath == "" {
+		return task.ProcessSpec{}, errorsx.New(
+			errorsx.CodeMissingLlamaCPP,
+			"未检测到 llama-server（llama.cpp 推理服务）：请在「环境设置」中配置或安装 llama.cpp（Windows 下需包含 llama-server.exe）后再加载 GGUF 模型。",
+			"llama_server_path is empty for gguf: "+ggufPath,
+		)
+	}
+	// Go int 零值 0 在 llama-server 中代表纯 CPU；未指定或非正数时默认 -1（自动卸载全部层到 GPU）。
+	ngl := cfg.GPULayers
+	if ngl <= 0 {
+		ngl = -1
+	}
+	return task.ProcessSpec{
+		Cmd: llamaServerPath,
+		Args: []string{
+			"--host", "127.0.0.1",
+			"--port", strconv.Itoa(internalPort),
+			"-m", ggufPath,
+			"-ngl", strconv.Itoa(ngl),
+		},
+	}, nil
+}
+
+func (s *Service) buildTorchServerSpec(ctx context.Context, modelPath, adapterPath string, internalPort int) (task.ProcessSpec, error) {
+	st, err := s.detectEnv(ctx)
+	if err != nil {
+		return task.ProcessSpec{}, fmt.Errorf("探测 PyTorch 运行环境失败: %w", err)
+	}
+	pyPath, err := s.requireTorchPython()
+	if err != nil {
+		return task.ProcessSpec{}, err
+	}
+	scriptPath, err := s.ensureTorchServerHelperScript()
+	if err != nil {
+		return task.ProcessSpec{}, err
+	}
+	envVars, err := s.hfEnvOptional()
+	if err != nil {
+		return task.ProcessSpec{}, fmt.Errorf("读取运行环境变量失败: %w", err)
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(st.Provider))
+	if provider == "" {
+		provider = "cpu"
+	}
+	args := []string{
+		scriptPath,
+		"--model", modelPath,
+	}
+	if adapterPath != "" {
+		args = append(args, "--adapter-path", adapterPath)
+	}
+	args = append(args,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(internalPort),
+		"--provider", provider,
+	)
+	if st.SelectedGPU != nil {
+		args = append(args, "--gpu-index", strconv.Itoa(st.SelectedGPU.Index))
+	}
+
+	return task.ProcessSpec{
+		Cmd:  pyPath,
+		Args: args,
+		Env:  envVars,
+	}, nil
+}
+
+func (s *Service) buildMLXServerSpec(modelPath, adapterPath string, internalPort int) (task.ProcessSpec, error) {
+	if s.envSvc == nil {
+		return task.ProcessSpec{}, errors.New("MLX 运行环境服务未初始化")
+	}
+	envVars, err := s.envSvc.HFEnv()
+	if err != nil {
+		return task.ProcessSpec{}, fmt.Errorf("读取 MLX 环境变量失败: %w", err)
+	}
+
+	args := []string{
+		"-m", "mlx_lm.server",
+		"--model", modelPath,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(internalPort),
+	}
+	if adapterPath != "" {
+		args = append(args, "--adapter-path", adapterPath)
+	}
+
+	return task.ProcessSpec{
+		Cmd:  s.envSvc.MLXPythonPath(),
+		Args: args,
+		Env:  envVars,
+	}, nil
+}
+
+func (s *Service) runtimeBackend() string {
+	if s.backendFn != nil {
+		return strings.ToLower(strings.TrimSpace(s.backendFn()))
+	}
+	if s.envSvc != nil {
+		return strings.ToLower(strings.TrimSpace(s.envSvc.Backend()))
+	}
+	return "mlx"
+}
+
+func (s *Service) detectEnv(ctx context.Context) (env.Status, error) {
+	if s.detectEnvFn != nil {
+		return s.detectEnvFn(ctx)
+	}
+	if s.envSvc != nil {
+		return s.envSvc.Detect(ctx)
+	}
+	return env.Status{}, errors.New("运行环境服务未初始化")
+}
+
+func (s *Service) requireTorchPython() (string, error) {
+	var pyPath string
+	if s.runtimePythonFn != nil {
+		pyPath = s.runtimePythonFn()
+	} else if s.envSvc != nil {
+		pyPath = s.envSvc.RuntimePythonPath()
+	} else {
+		return "", errors.New("PyTorch 运行环境服务未初始化")
+	}
+	if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+		return "", errorsx.New(
+			"torch_env_missing",
+			"PyTorch 运行环境尚未就绪：请先前往「环境设置」完成运行时虚拟环境安装后重试。",
+			"python not found or not executable: "+pyPath,
+		)
+	}
+	return pyPath, nil
+}
+
+func (s *Service) ensureTorchServerHelperScript() (string, error) {
+	s.mu.RLock()
+	dir := s.scriptsDir
+	s.mu.RUnlock()
+	if dir == "" {
+		return "", errors.New("未配置 Python 脚本目录，无法定位 torch_server_helper.py")
+	}
+	scriptPath := filepath.Join(dir, "torch_server_helper.py")
+	if info, err := os.Stat(scriptPath); err == nil && info.Mode().IsRegular() {
+		return scriptPath, nil
+	}
+	if err := python.SyncScripts(dir); err != nil {
+		return "", fmt.Errorf("同步 torch_server_helper.py 失败: %w", err)
+	}
+	return scriptPath, nil
+}
+
+func (s *Service) hfEnvOptional() ([]string, error) {
+	if s.envSvc == nil {
+		return nil, nil
+	}
+	return s.envSvc.HFEnv()
 }
 
 func (s *Service) pollReady(ctx context.Context, baseURL string) error {
@@ -1084,9 +1265,25 @@ func (s *Service) lookupAdapter(adapterID string) (adapterPath, bestCheckpoint s
 
 func normalizeServerConfig(cfg ServerConfig) (ServerConfig, error) {
 	cfg.ModelID = strings.TrimSpace(cfg.ModelID)
+	cfg.GGUFPath = strings.TrimSpace(cfg.GGUFPath)
 	cfg.AdapterID = strings.TrimSpace(cfg.AdapterID)
 	cfg.Checkpoint = strings.TrimSpace(cfg.Checkpoint)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+
+	if cfg.GGUFPath != "" && cfg.AdapterID != "" {
+		return ServerConfig{}, errorsx.New(
+			"gguf_adapter_unsupported",
+			"GGUF 格式暂不支持直接挂载 PEFT LoRA，请先融合后再导出 GGUF",
+			"gguf_path="+cfg.GGUFPath+" adapter_id="+cfg.AdapterID,
+		)
+	}
+	if cfg.GGUFPath != "" && cfg.ModelID != "" {
+		return ServerConfig{}, errorsx.New(
+			"invalid_config",
+			"模型目录（model_id）与 GGUF 文件路径（gguf_path）不能同时指定。",
+			"model_id="+cfg.ModelID+" gguf_path="+cfg.GGUFPath,
+		)
+	}
 
 	cfg.Host = strings.TrimSpace(cfg.Host)
 	if cfg.Host == "" {
