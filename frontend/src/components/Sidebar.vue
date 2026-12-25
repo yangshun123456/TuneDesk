@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, type Component } from 'vue'
 import {
+  BookOpen,
   Boxes,
   Database,
   FileDown,
@@ -44,6 +45,7 @@ const navItems = computed<NavItem[]>(() => [
     badge: modelsStore.activeDownloads.length || undefined,
   },
   { route: 'datasets', label: '训练数据', icon: Database },
+  { route: 'kb', label: '知识库', icon: BookOpen },
   { route: 'train', label: '微调训练', icon: Flame },
   { route: 'adapters', label: 'LoRA 管理', icon: Layers },
   { route: 'export', label: '导出 GGUF', icon: FileDown },

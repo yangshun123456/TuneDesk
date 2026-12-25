@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-vue-next'
@@ -123,6 +124,24 @@ async function handleInstallGGUF(): Promise<void> {
     envStore.status?.convert_script_path || '',
   )
   if (ok) workbench.notify('gguf-venv 安装/修复完成', 'ok')
+}
+
+async function handleInstallKB(): Promise<void> {
+  installLogs.value = []
+  const ok = await envStore.installKB(form.value.pypi_mirror.trim())
+  if (ok) workbench.notify('知识库组件 (kb-venv) 安装/修复完成', 'ok')
+}
+
+async function handleDownloadKBModel(): Promise<void> {
+  if (!envStore.kbReady) {
+    workbench.notify('请先安装 kb-venv 知识库组件后再下载语义向量模型', 'warn')
+    return
+  }
+  installLogs.value = []
+  const ok = await envStore.downloadKBModel()
+  if (ok) {
+    workbench.notify(`语义向量模型 ${envStore.status?.kb_model_name || 'BAAI/bge-small-zh-v1.5'} 下载完成`, 'ok')
+  }
 }
 
 async function handleSaveToken(): Promise<void> {
@@ -266,12 +285,12 @@ async function handleExportDiagnostics(): Promise<void> {
       </div>
     </section>
 
-    <!-- 双虚拟环境 -->
+    <!-- 独立 Python 运行环境 -->
     <section class="panel">
       <div class="panel-header">
         <div>
-          <h3 class="section-title">双隔离 Python 运行环境</h3>
-          <p class="section-sub">mlx-venv 用于微调与推理，gguf-venv 专用于 GGUF 转换，互不干扰</p>
+          <h3 class="section-title">独立 Python 运行环境</h3>
+          <p class="section-sub">mlx-venv 用于微调与推理，gguf-venv 用于 GGUF 转换，kb-venv 用于知识库文档解析与 CPU 向量检索，三者互不干扰</p>
         </div>
       </div>
       <div class="panel-body form-stack">
@@ -346,10 +365,71 @@ async function handleExportDiagnostics(): Promise<void> {
               </button>
             </div>
           </div>
+
+          <div class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>知识库组件（kb-venv）</strong>
+                <div class="field-hint">
+                  轻量 CPU 依赖（不含 PyTorch），用于 PDF / DOCX 解析与向量推理
+                </div>
+              </div>
+              <span class="badge" :class="envStore.kbReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.kbReady ? '已就绪' : '未安装' }}
+              </span>
+            </div>
+            <div class="path-text">
+              已安装组件：{{ envStore.status?.kb_packages || 'fastembed / pypdf / python-docx（未安装）' }}
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.kbReady ? 'btn-secondary' : 'btn-primary'"
+                :disabled="envStore.installingKB || envStore.downloadingKBModel"
+                @click="handleInstallKB"
+              >
+                <Loader2 v-if="envStore.installingKB" :size="12" class="spin" />
+                <Download v-else :size="12" />
+                <span>{{ envStore.kbReady ? '修复/重检 kb-venv' : '安装 kb-venv' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="venv-card">
+            <div class="venv-head">
+              <div>
+                <strong>语义向量模型</strong>
+                <div class="field-hint">
+                  CPU ONNX 推理（约 95 MB），启用知识库混合检索（BM25 + 向量 + RRF）
+                </div>
+              </div>
+              <span class="badge" :class="envStore.kbModelReady ? 'badge-ok' : 'badge-neutral'">
+                {{ envStore.kbModelReady ? '已下载' : '未下载' }}
+              </span>
+            </div>
+            <div class="path-text">
+              模型名称：{{ envStore.status?.kb_model_name || 'BAAI/bge-small-zh-v1.5' }}
+            </div>
+            <div class="venv-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="envStore.kbReady && !envStore.kbModelReady ? 'btn-primary' : 'btn-secondary'"
+                :disabled="!envStore.kbReady || envStore.installingKB || envStore.downloadingKBModel"
+                :title="!envStore.kbReady ? '请先安装 kb-venv 组件后再下载模型' : undefined"
+                @click="handleDownloadKBModel"
+              >
+                <Loader2 v-if="envStore.downloadingKBModel" :size="12" class="spin" />
+                <Sparkles v-else :size="12" />
+                <span>{{ envStore.kbModelReady ? '重新校验模型' : '下载语义向量模型' }}</span>
+              </button>
+            </div>
+          </div>
         </div>
 
         <LogPanel
-          v-if="envStore.installingMLX || envStore.installingGGUF || installLogs.length > 0"
+          v-if="envStore.installingMLX || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || installLogs.length > 0"
           :logs="installLogs"
           title="环境安装与升级日志"
           max-height="210px"

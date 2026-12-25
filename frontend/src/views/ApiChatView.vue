@@ -2,7 +2,10 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
+  BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Copy,
   Edit3,
@@ -25,6 +28,7 @@ import { useWorkbench } from '@/lib/workbench'
 import { useAppStore } from '@/stores/app'
 import { useChatStore } from '@/stores/chat'
 import { useDatasetsStore } from '@/stores/datasets'
+import { useKBStore } from '@/stores/kb'
 import { useModelsStore } from '@/stores/models'
 import { useTrainStore } from '@/stores/train'
 
@@ -32,6 +36,7 @@ const appStore = useAppStore()
 const modelsStore = useModelsStore()
 const trainStore = useTrainStore()
 const datasetsStore = useDatasetsStore()
+const kbStore = useKBStore()
 const chatStore = useChatStore()
 const workbench = useWorkbench()
 
@@ -55,6 +60,9 @@ const topP = ref(0.95)
 const maxTokens = ref(1024)
 const draft = ref('')
 const chatScrollEl = ref<HTMLDivElement | null>(null)
+const selectedKbId = ref('')
+const kbTopK = 4
+const expandedCitations = ref<Record<string, boolean>>({})
 
 // 重命名 / 删除会话
 const renameTarget = ref<{ id: string; title: string } | null>(null)
@@ -72,6 +80,10 @@ const curating = ref(false)
 
 const selectedAdapter = computed(() =>
   trainStore.adapters.find((a) => a.id === serverForm.value.adapter_id) ?? null,
+)
+
+const selectedKb = computed(() =>
+  kbStore.bases.find((b) => b.id === selectedKbId.value) ?? null,
 )
 
 const messagesDatasets = computed(() =>
@@ -107,6 +119,22 @@ watch(
 )
 
 watch(
+  () => chatStore.currentSessionId,
+  () => {
+    expandedCitations.value = {}
+  },
+)
+
+watch(
+  () => kbStore.bases,
+  (list) => {
+    if (selectedKbId.value && !list.some((b) => b.id === selectedKbId.value)) {
+      selectedKbId.value = ''
+    }
+  },
+)
+
+watch(
   () => [chatStore.messages.length, chatStore.streamingContent, chatStore.streamingReasoning],
   async () => {
     await nextTick()
@@ -121,6 +149,7 @@ onMounted(async () => {
     modelsStore.scanAndList(),
     trainStore.loadAdapters(),
     datasetsStore.loadDatasets(),
+    kbStore.loadBases(),
     chatStore.refreshServerStatus(),
     chatStore.loadSessions(),
   ])
@@ -243,14 +272,31 @@ async function handleSend(): Promise<void> {
     sessionId = sess.id
   }
   draft.value = ''
-  await chatStore.sendMessage({
-    session_id: sessionId,
-    prompt,
-    system_prompt: systemPrompt.value.trim(),
-    temperature: Number(temperature.value),
-    top_p: Number(topP.value),
-    max_tokens: Number(maxTokens.value),
-  })
+  const kbId = selectedKbId.value.trim() || undefined
+  await chatStore.sendMessage(
+    {
+      session_id: sessionId,
+      prompt,
+      system_prompt: systemPrompt.value.trim(),
+      temperature: Number(temperature.value),
+      top_p: Number(topP.value),
+      max_tokens: Number(maxTokens.value),
+    },
+    kbId,
+    kbId ? kbTopK : undefined,
+  )
+}
+
+function toggleCitations(msgId: string): void {
+  expandedCitations.value = {
+    ...expandedCitations.value,
+    [msgId]: !expandedCitations.value[msgId],
+  }
+}
+
+function formatCitationScore(score: number): string {
+  if (!Number.isFinite(score)) return '0.0000'
+  return score.toFixed(4)
 }
 
 function handleComposerKeydown(ev: KeyboardEvent): void {
@@ -572,6 +618,44 @@ async function submitCurate(): Promise<void> {
                 <pre class="think-pre">{{ msg.reasoning }}</pre>
               </details>
               <div class="msg-content">{{ msg.content }}</div>
+              <div
+                v-if="msg.role === 'assistant' && msg.citations && msg.citations.length > 0"
+                class="citations-wrap"
+              >
+                <button
+                  type="button"
+                  class="citations-toggle"
+                  :aria-expanded="Boolean(expandedCitations[msg.id])"
+                  @click="toggleCitations(msg.id)"
+                >
+                  <BookOpen :size="12" />
+                  <span class="tabular-nums">引用来源 ({{ msg.citations.length }})</span>
+                  <ChevronUp v-if="expandedCitations[msg.id]" :size="12" />
+                  <ChevronDown v-else :size="12" />
+                </button>
+                <div v-if="expandedCitations[msg.id]" class="citations-list">
+                  <div
+                    v-for="(cite, cIdx) in msg.citations"
+                    :key="`${cite.chunk_id}-${cIdx}`"
+                    class="citation-card"
+                  >
+                    <div class="citation-head">
+                      <span class="citation-doc">{{ cite.doc_name }}</span>
+                      <span class="badge badge-neutral tabular-nums">#{{ cite.chunk_index }}</span>
+                      <span
+                        class="badge"
+                        :class="cite.mode === 'hybrid' ? 'badge-ok' : 'badge-neutral'"
+                      >
+                        {{ cite.mode === 'hybrid' ? '混合' : '关键词' }}
+                      </span>
+                      <span class="citation-score tabular-nums">
+                        得分 {{ formatCitationScore(cite.score) }}
+                      </span>
+                    </div>
+                    <div class="citation-content">{{ cite.content }}</div>
+                  </div>
+                </div>
+              </div>
               <div v-if="msg.role === 'assistant'" class="msg-footer">
                 <div class="msg-metrics tabular-nums">
                   <span v-if="msg.ttft_ms > 0">首字 {{ Math.round(msg.ttft_ms) }} ms</span>
@@ -613,33 +697,60 @@ async function submitCurate(): Promise<void> {
           </div>
         </div>
 
-        <div class="chat-composer">
-          <textarea
-            v-model="draft"
-            class="textarea composer-input"
-            rows="2"
-            placeholder="输入测试消息（Enter 发送，Shift+Enter 换行）"
-            @keydown="handleComposerKeydown"
-          />
-          <button
-            v-if="chatStore.streaming"
-            type="button"
-            class="btn btn-danger-solid composer-btn"
-            @click="chatStore.stopStream()"
-          >
-            <Square :size="13" />
-            <span>停止</span>
-          </button>
-          <button
-            v-else
-            type="button"
-            class="btn btn-primary composer-btn"
-            :disabled="!draft.trim() || !isServerRunning"
-            @click="handleSend"
-          >
-            <Send :size="13" />
-            <span>发送</span>
-          </button>
+        <div class="chat-composer-wrap">
+          <div class="composer-kb-bar">
+            <label class="composer-kb-label">
+              <BookOpen :size="12" class="kb-bar-icon" />
+              <span>知识库</span>
+              <select v-model="selectedKbId" class="select select-sm kb-select">
+                <option value="">不使用知识库</option>
+                <option v-for="base in kbStore.bases" :key="base.id" :value="base.id">
+                  {{ base.name }}（{{ base.doc_count }} 篇）
+                </option>
+              </select>
+            </label>
+            <span v-if="selectedKb" class="badge badge-accent tabular-nums">Top-{{ kbTopK }}</span>
+            <span
+              v-if="selectedKb && selectedKb.chunk_count === 0"
+              class="badge badge-warn"
+            >
+              该知识库暂无切片
+            </span>
+            <span
+              v-else-if="selectedKb && selectedKb.vector_count === 0"
+              class="badge badge-neutral"
+            >
+              仅关键词
+            </span>
+          </div>
+          <div class="chat-composer">
+            <textarea
+              v-model="draft"
+              class="textarea composer-input"
+              rows="2"
+              placeholder="输入测试消息（Enter 发送，Shift+Enter 换行）"
+              @keydown="handleComposerKeydown"
+            />
+            <button
+              v-if="chatStore.streaming"
+              type="button"
+              class="btn btn-danger-solid composer-btn"
+              @click="chatStore.stopStream()"
+            >
+              <Square :size="13" />
+              <span>停止</span>
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn btn-primary composer-btn"
+              :disabled="!draft.trim() || !isServerRunning"
+              @click="handleSend"
+            >
+              <Send :size="13" />
+              <span>发送</span>
+            </button>
+          </div>
         </div>
       </section>
     </div>
@@ -1108,13 +1219,116 @@ async function submitCurate(): Promise<void> {
   }
 }
 
+.citations-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.citations-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid #c5dbf8;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.citations-toggle:hover {
+  background: #d3e4fa;
+}
+
+.citations-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.citation-card {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.citation-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.citation-doc {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.citation-score {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.citation-content {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat-composer-wrap {
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-topbar);
+}
+
+.composer-kb-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px 0;
+  flex-wrap: wrap;
+}
+
+.composer-kb-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.kb-bar-icon {
+  color: var(--accent);
+}
+
+.kb-select {
+  width: auto;
+  min-width: 170px;
+  max-width: 280px;
+  height: 26px;
+  font-size: 12px;
+}
+
 .chat-composer {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--border-default);
-  background: var(--bg-topbar);
+  padding: 8px 12px 10px;
 }
 
 .composer-input {

@@ -24,6 +24,7 @@ import AdaptersView from '@/views/AdaptersView.vue'
 import ApiChatView from '@/views/ApiChatView.vue'
 import DatasetsView from '@/views/DatasetsView.vue'
 import ExportView from '@/views/ExportView.vue'
+import KnowledgeView from '@/views/KnowledgeView.vue'
 import ModelsView from '@/views/ModelsView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import TrainView from '@/views/TrainView.vue'
@@ -174,6 +175,8 @@ const pageMeta = computed<{ title: string; subtitle: string }>(() => {
       return { title: '模型下载与库', subtitle: '本地模型扫描、推荐下载与 HF 转 MLX 量化' }
     case 'datasets':
       return { title: '训练数据', subtitle: 'JSONL 逐行校验、切分、Token 分布分析与样本合并' }
+    case 'kb':
+      return { title: '知识库', subtitle: '本地文档切片导入、BM25 与语义向量混合检索（RRF）' }
     case 'train':
       return { title: '微调训练', subtitle: '显存估算预警、超参数预设、实时 Loss 曲线与续训' }
     case 'adapters':
@@ -288,6 +291,7 @@ onUnmounted(() => {
 
         <ModelsView v-if="appStore.currentRoute === 'home' || appStore.currentRoute === 'models'" />
         <DatasetsView v-else-if="appStore.currentRoute === 'datasets'" />
+        <KnowledgeView v-else-if="appStore.currentRoute === 'kb'" />
         <TrainView v-else-if="appStore.currentRoute === 'train'" />
         <AdaptersView v-else-if="appStore.currentRoute === 'adapters'" />
         <ExportView v-else-if="appStore.currentRoute === 'export'" />
