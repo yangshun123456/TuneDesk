@@ -34,6 +34,9 @@ func TestOpenIdempotentAndAllTablesExist(t *testing.T) {
 		"export_jobs",
 		"chat_sessions",
 		"chat_messages",
+		"kb_bases",
+		"kb_documents",
+		"kb_chunks",
 	}
 
 	rows, err := d2.SQL().Query(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -180,5 +183,184 @@ func TestForeignKeysAndSelfReferences(t *testing.T) {
 	}
 	if msgCount != 0 {
 		t.Fatalf("expected cascade delete of chat_messages, got %d", msgCount)
+	}
+}
+
+func TestMigrateV1ToV2PreservesDataAndIdempotent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite failed: %v", err)
+	}
+	raw.SetMaxOpenConns(1)
+	if _, err := raw.Exec(`PRAGMA foreign_keys = ON;`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(initMigrationSQL); err != nil {
+		_ = raw.Close()
+		t.Fatalf("exec 001_init.sql failed: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1000);`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO settings (key, value) VALUES ('theme', 'fog-white');`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO chat_sessions (id, title, system_prompt, model_label, created_at, updated_at) VALUES ('cs-legacy', '历史会话', 'sys', 'qwen', 1000, 1001);`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES ('cm-legacy', 'cs-legacy', 'assistant', '旧回复', 1002);`); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d1, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrade v1->v2 failed: %v", err)
+	}
+	if err := d1.Close(); err != nil {
+		t.Fatalf("close after upgrade failed: %v", err)
+	}
+
+	// 重复打开应保持幂等
+	d2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen v2 failed: %v", err)
+	}
+	defer d2.Close()
+
+	s := d2.SQL()
+
+	var theme string
+	if err := s.QueryRow(`SELECT value FROM settings WHERE key = 'theme'`).Scan(&theme); err != nil {
+		t.Fatalf("legacy settings row lost: %v", err)
+	}
+	if theme != "fog-white" {
+		t.Fatalf("theme = %q, want fog-white", theme)
+	}
+
+	var content string
+	var citations sql.NullString
+	if err := s.QueryRow(`SELECT content, citations_json FROM chat_messages WHERE id = 'cm-legacy'`).Scan(&content, &citations); err != nil {
+		t.Fatalf("query legacy chat_message with citations_json failed: %v", err)
+	}
+	if content != "旧回复" || citations.Valid {
+		t.Fatalf("unexpected legacy row: content=%q citations=%+v", content, citations)
+	}
+
+	// citations_json 列可写入
+	if _, err := s.Exec(`UPDATE chat_messages SET citations_json = '[{"doc_id":"d1"}]' WHERE id = 'cm-legacy'`); err != nil {
+		t.Fatalf("update citations_json failed: %v", err)
+	}
+
+	// schema_migrations 应记录版本 1 与 2
+	var migCount int
+	if err := s.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version IN (1, 2)`).Scan(&migCount); err != nil {
+		t.Fatalf("count schema_migrations failed: %v", err)
+	}
+	if migCount != 2 {
+		t.Fatalf("schema_migrations count = %d, want 2", migCount)
+	}
+
+	// 验证索引 idx_kb_chunks_kb_doc 存在
+	var idxName string
+	if err := s.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_kb_chunks_kb_doc'`).Scan(&idxName); err != nil {
+		t.Fatalf("expected index idx_kb_chunks_kb_doc to exist: %v", err)
+	}
+}
+
+func TestKnowledgeBaseCascadeAndForeignKeys(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "kb.db")
+	d, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	s := d.SQL()
+
+	// 外键拒绝孤儿 kb_documents / kb_chunks
+	if _, err := s.Exec(`
+		INSERT INTO kb_documents (id, kb_id, file_name, source_path, file_type, status, created_at)
+		VALUES ('doc-orphan', 'kb-missing', 'a.txt', '/tmp/a.txt', 'txt', 'ready', 1000)
+	`); err == nil {
+		t.Fatalf("expected foreign key error for orphan kb_documents")
+	}
+
+	if _, err := s.Exec(`
+		INSERT INTO kb_bases (id, name, description, embed_model, chunk_size, chunk_overlap, created_at, updated_at)
+		VALUES ('kb-1', '产品手册', '内部文档', 'BAAI/bge-small-zh-v1.5', 500, 80, 1000, 1000)
+	`); err != nil {
+		t.Fatalf("insert kb_base failed: %v", err)
+	}
+	if _, err := s.Exec(`
+		INSERT INTO kb_documents (id, kb_id, file_name, source_path, file_type, size_bytes, chunk_count, indexed_with_vec, status, created_at)
+		VALUES ('doc-1', 'kb-1', 'guide.md', '/tmp/guide.md', 'md', 1024, 1, 1, 'ready', 1001)
+	`); err != nil {
+		t.Fatalf("insert kb_document failed: %v", err)
+	}
+	if _, err := s.Exec(`
+		INSERT INTO kb_chunks (id, kb_id, doc_id, chunk_index, content, embedding, embed_dim, created_at)
+		VALUES ('chk-1', 'kb-1', 'doc-1', 0, '你好世界', X'0000803F', 1, 1002)
+	`); err != nil {
+		t.Fatalf("insert kb_chunk failed: %v", err)
+	}
+
+	if _, err := s.Exec(`
+		INSERT INTO kb_chunks (id, kb_id, doc_id, chunk_index, content, embed_dim, created_at)
+		VALUES ('chk-orphan', 'kb-1', 'doc-missing', 1, '孤儿', 0, 1003)
+	`); err == nil {
+		t.Fatalf("expected foreign key error for orphan kb_chunks")
+	}
+
+	// 删除 kb_document 应级联删除 kb_chunks
+	if _, err := s.Exec(`DELETE FROM kb_documents WHERE id = 'doc-1'`); err != nil {
+		t.Fatalf("delete kb_document failed: %v", err)
+	}
+	var chunkCount int
+	if err := s.QueryRow(`SELECT COUNT(*) FROM kb_chunks WHERE doc_id = 'doc-1'`).Scan(&chunkCount); err != nil {
+		t.Fatalf("count chunks failed: %v", err)
+	}
+	if chunkCount != 0 {
+		t.Fatalf("expected cascade delete of kb_chunks on doc delete, got %d", chunkCount)
+	}
+
+	// 重新插入文档与切片，删除 kb_base 应同时级联删除文档与切片
+	if _, err := s.Exec(`
+		INSERT INTO kb_documents (id, kb_id, file_name, source_path, file_type, status, created_at)
+		VALUES ('doc-2', 'kb-1', 'faq.txt', '/tmp/faq.txt', 'txt', 'ready', 1004)
+	`); err != nil {
+		t.Fatalf("insert second kb_document failed: %v", err)
+	}
+	if _, err := s.Exec(`
+		INSERT INTO kb_chunks (id, kb_id, doc_id, chunk_index, content, embed_dim, created_at)
+		VALUES ('chk-2', 'kb-1', 'doc-2', 0, 'FAQ 内容', 0, 1005)
+	`); err != nil {
+		t.Fatalf("insert second kb_chunk failed: %v", err)
+	}
+	if _, err := s.Exec(`DELETE FROM kb_bases WHERE id = 'kb-1'`); err != nil {
+		t.Fatalf("delete kb_base failed: %v", err)
+	}
+	var docCount int
+	if err := s.QueryRow(`SELECT COUNT(*) FROM kb_documents WHERE kb_id = 'kb-1'`).Scan(&docCount); err != nil {
+		t.Fatalf("count docs failed: %v", err)
+	}
+	if err := s.QueryRow(`SELECT COUNT(*) FROM kb_chunks WHERE kb_id = 'kb-1'`).Scan(&chunkCount); err != nil {
+		t.Fatalf("count chunks after base delete failed: %v", err)
+	}
+	if docCount != 0 || chunkCount != 0 {
+		t.Fatalf("expected cascade delete on kb_base delete, got docs=%d chunks=%d", docCount, chunkCount)
 	}
 }

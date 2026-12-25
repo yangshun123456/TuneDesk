@@ -30,6 +30,12 @@ func TestResolvePathsAndEnsureDirs(t *testing.T) {
 	if p.GGUFVenvDir != filepath.Join(wantSupport, "runtime", "gguf-venv") {
 		t.Fatalf("GGUFVenvDir = %q, unexpected", p.GGUFVenvDir)
 	}
+	if p.KBVenvDir != filepath.Join(wantSupport, "runtime", "kb-venv") {
+		t.Fatalf("KBVenvDir = %q, unexpected", p.KBVenvDir)
+	}
+	if p.KBModelsDir != filepath.Join(wantSupport, "runtime", "kb-models") {
+		t.Fatalf("KBModelsDir = %q, unexpected", p.KBModelsDir)
+	}
 	if p.DefaultHFCacheDir != filepath.Join(home, ".cache", "huggingface", "hub") {
 		t.Fatalf("DefaultHFCacheDir = %q, unexpected", p.DefaultHFCacheDir)
 	}
@@ -70,7 +76,7 @@ func TestResolvePathsAndEnsureDirs(t *testing.T) {
 		}
 	}
 	// venv 目录不应被提前创建成空目录，以免干扰 uv venv 创建与环境检测
-	for _, venvDir := range []string{p.MLXVenvDir, p.GGUFVenvDir} {
+	for _, venvDir := range []string{p.MLXVenvDir, p.GGUFVenvDir, p.KBVenvDir} {
 		if _, err := os.Stat(venvDir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected venv dir %q not to be pre-created, err=%v", venvDir, err)
 		}

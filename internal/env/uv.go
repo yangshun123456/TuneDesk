@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,7 @@ const (
 var (
 	mlxCorePackages = []string{"mlx-lm[train]", "huggingface_hub", "transformers", "pyyaml"}
 	ggufFallbackPkg = []string{"gguf", "torch", "sentencepiece", "transformers", "protobuf", "numpy", "safetensors"}
+	kbCorePackages  = []string{"fastembed", "pypdf", "python-docx"}
 )
 
 // ResolveBundledUV 检查 <App>.app/Contents/MacOS/<exe> 同级 ../Resources/bin/uv 是否存在且可执行。
@@ -75,6 +77,26 @@ func BuildGGUFVenvCmds(uvPath, venvDir, convertScriptPath, pypiMirror, pythonIns
 	} else {
 		installArgs = append(installArgs, ggufFallbackPkg...)
 	}
+
+	return []task.ProcessSpec{
+		{Cmd: uvPath, Args: venvArgs, Env: env},
+		{Cmd: uvPath, Args: installArgs, Env: env},
+	}
+}
+
+// BuildKBVenvCmds 构造创建独立知识库轻量虚拟环境（无 PyTorch）并安装解析与向量依赖的 uv 命令序列。
+func BuildKBVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror string, baseEnv []string) []task.ProcessSpec {
+	env := upsertEnv(buildUVEnv(baseEnv, pythonInstallMirror), map[string]string{
+		"NO_COLOR": "1",
+	})
+	venvArgs := []string{"venv", "--python", defaultPythonVersion, venvDir}
+
+	pythonPath := filepath.Join(venvDir, "bin", "python")
+	installArgs := []string{"pip", "install", "--python", pythonPath}
+	if strings.TrimSpace(pypiMirror) == "tsinghua" {
+		installArgs = append(installArgs, "--index-url", TsinghuaPyPIIndexURL)
+	}
+	installArgs = append(installArgs, kbCorePackages...)
 
 	return []task.ProcessSpec{
 		{Cmd: uvPath, Args: venvArgs, Env: env},
@@ -140,7 +162,92 @@ func (s *Service) EnsureGGUFVenv(ctx context.Context, pypiMirror string, convert
 	return s.runProvisionTask(ctx, "安装 GGUF 转换环境", s.paths.GGUFVenvDir, cmds, onLog)
 }
 
+// EnsureKBVenv 使用优先探测到的 uv 创建独立知识库轻量虚拟环境，不会触碰 mlx-venv 或 gguf-venv。
+func (s *Service) EnsureKBVenv(ctx context.Context, pypiMirror string, onLog func(string)) error {
+	if !s.kbInstallMu.TryLock() {
+		return errorsx.New("env_install_busy", "知识库组件正在安装或下载中，请等待当前任务完成后重试。", "kb-venv install or model download already in progress")
+	}
+	defer s.kbInstallMu.Unlock()
+
+	cfg, err := s.loadSettings()
+	if err != nil {
+		return err
+	}
+	uvPath, uvSource := s.resolveUV(cfg.CustomUVPath)
+	if uvSource == UVSourceMissing || uvPath == "" {
+		return errors.New("未找到可用的 uv 工具：请确认应用内置 uv 未被移除，或在「环境设置」中指定自定义 uv 路径。")
+	}
+
+	mirror := strings.TrimSpace(pypiMirror)
+	if mirror == "" {
+		mirror = cfg.PyPIMirror
+	}
+	cmds := BuildKBVenvCmds(uvPath, s.paths.KBVenvDir, mirror, cfg.PythonInstallMirror, os.Environ())
+	if isExecutableFile(s.KBPythonPath()) && len(cmds) > 1 {
+		cmds = cmds[1:]
+	}
+	return s.runProvisionTask(ctx, "安装知识库组件（PDF/DOCX 与语义向量）", s.paths.KBVenvDir, cmds, onLog)
+}
+
+// DownloadKBModel 使用 kb-venv 下载并校验默认语义向量模型，尊重全局 HF_ENDPOINT 与 HF_TOKEN。
+func (s *Service) DownloadKBModel(ctx context.Context, onLog func(string)) error {
+	if !s.kbInstallMu.TryLock() {
+		return errorsx.New("env_install_busy", "知识库组件正在安装或下载中，请等待当前任务完成后重试。", "kb-venv install or model download already in progress")
+	}
+	defer s.kbInstallMu.Unlock()
+
+	kbPython := s.KBPythonPath()
+	if !isExecutableFile(kbPython) {
+		return errorsx.New(
+			errorsx.CodeMissingDependency,
+			"知识库组件尚未安装：请先点击「一键安装知识库组件」后再下载语义向量模型。",
+			"kb-venv python not found: "+kbPython,
+		)
+	}
+	helperScript := filepath.Join(s.paths.ScriptsDir, "kb_helper.py")
+	if !isRegularFile(helperScript) {
+		return errorsx.New(
+			errorsx.CodeMissingDependency,
+			"未找到知识库辅助脚本 kb_helper.py，请重启应用以同步内置脚本。",
+			"kb_helper.py not found: "+helperScript,
+		)
+	}
+	if err := os.MkdirAll(s.paths.KBModelsDir, 0o755); err != nil {
+		return fmt.Errorf("create kb models dir %q: %w", s.paths.KBModelsDir, err)
+	}
+
+	hfEnv, err := s.HFEnv()
+	if err != nil {
+		return err
+	}
+	cmdEnv := upsertEnv(hfEnv, map[string]string{
+		"FASTEMBED_CACHE_PATH":  s.paths.KBModelsDir,
+		"TOKENIZERS_PARALLELISM": "false",
+	})
+	spec := task.ProcessSpec{
+		Cmd: kbPython,
+		Args: []string{
+			helperScript,
+			"download-model",
+			"--model=" + DefaultKBEmbedModel,
+			"--cache-dir=" + s.paths.KBModelsDir,
+		},
+		Env: cmdEnv,
+	}
+	return s.runProvisionTaskWithTranslator(ctx, "下载知识库语义向量模型", s.paths.KBModelsDir, []task.ProcessSpec{spec}, onLog, translateKBHelperError)
+}
+
 func (s *Service) runProvisionTask(ctx context.Context, title, venvDir string, cmds []task.ProcessSpec, onLog func(string)) error {
+	return s.runProvisionTaskWithTranslator(ctx, title, venvDir, cmds, onLog, errorsx.Translate)
+}
+
+func (s *Service) runProvisionTaskWithTranslator(
+	ctx context.Context,
+	title, venvDir string,
+	cmds []task.ProcessSpec,
+	onLog func(string),
+	translateFn func(raw string) errorsx.AppError,
+) error {
 	if err := os.MkdirAll(filepath.Dir(venvDir), 0o755); err != nil {
 		return fmt.Errorf("create venv parent dir %q: %w", filepath.Dir(venvDir), err)
 	}
@@ -194,12 +301,43 @@ func (s *Service) runProvisionTask(ctx context.Context, title, venvDir string, c
 			} else {
 				raw = err.Error()
 			}
-			appErr := errorsx.Translate(raw)
+			appErr := translateFn(raw)
 			emitLine("stderr", appErr.UserMessage)
 			return appErr
 		}
 	}
 	return nil
+}
+
+func translateKBHelperError(raw string) errorsx.AppError {
+	appErr := errorsx.Translate(raw)
+	if appErr.Code != errorsx.CodeUnknown {
+		return appErr
+	}
+	if msg := extractKBHelperErrorMessage(raw); msg != "" {
+		return errorsx.New(errorsx.CodeUnknown, msg, raw)
+	}
+	return appErr
+}
+
+func extractKBHelperErrorMessage(raw string) string {
+	lines := strings.Split(raw, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var payload struct {
+			Event   string `json:"event"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(line), &payload); err == nil && payload.Event == "error" {
+			if msg := strings.TrimSpace(payload.Message); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
 }
 
 func findGGUFRequirementsFile(convertScriptPath string) string {

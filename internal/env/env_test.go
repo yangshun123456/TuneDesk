@@ -649,6 +649,272 @@ func TestDetectCanceledDoesNotOverwriteCachedStatus(t *testing.T) {
 	}
 }
 
+func TestBuildKBVenvCmds(t *testing.T) {
+	cmds := BuildKBVenvCmds("/app/uv", "/data/runtime/kb-venv", "tsinghua", "https://mirror.example/python", []string{"PATH=/usr/bin"})
+	if len(cmds) != 2 {
+		t.Fatalf("expected 2 commands, got %d", len(cmds))
+	}
+	wantVenvArgs := []string{"venv", "--python", "3.12", "/data/runtime/kb-venv"}
+	if !slices.Equal(cmds[0].Args, wantVenvArgs) {
+		t.Fatalf("cmd[0].Args = %v, want %v", cmds[0].Args, wantVenvArgs)
+	}
+	if !hasEnv(cmds[0].Env, "UV_PYTHON_INSTALL_MIRROR=https://mirror.example/python") {
+		t.Fatalf("cmd[0].Env missing UV_PYTHON_INSTALL_MIRROR: %v", cmds[0].Env)
+	}
+	if !hasEnv(cmds[0].Env, "NO_COLOR=1") {
+		t.Fatalf("cmd[0].Env missing NO_COLOR=1: %v", cmds[0].Env)
+	}
+
+	wantInstall := []string{
+		"pip", "install",
+		"--python", filepath.Join("/data/runtime/kb-venv", "bin", "python"),
+		"--index-url", TsinghuaPyPIIndexURL,
+		"fastembed", "pypdf", "python-docx",
+	}
+	if !slices.Equal(cmds[1].Args, wantInstall) {
+		t.Fatalf("cmd[1].Args = %v, want %v", cmds[1].Args, wantInstall)
+	}
+	joined := strings.ToLower(strings.Join(cmds[1].Args, " "))
+	if strings.Contains(joined, "torch") {
+		t.Fatalf("kb-venv must NOT install torch: %v", cmds[1].Args)
+	}
+	if strings.Contains(joined, "mlx-venv") || strings.Contains(joined, "gguf-venv") {
+		t.Fatalf("kb-venv commands must not touch mlx-venv/gguf-venv: %v", cmds[1].Args)
+	}
+
+	defaultCmds := BuildKBVenvCmds("/app/uv", "/data/runtime/kb-venv", "default", "", []string{"PATH=/usr/bin"})
+	if slices.Contains(defaultCmds[1].Args, "--index-url") {
+		t.Fatalf("unexpected --index-url for default mirror: %v", defaultCmds[1].Args)
+	}
+	if !hasEnv(defaultCmds[1].Env, "NO_COLOR=1") {
+		t.Fatalf("defaultCmds[1].Env missing NO_COLOR=1: %v", defaultCmds[1].Env)
+	}
+	if hasEnvPrefix(defaultCmds[0].Env, "UV_PYTHON_INSTALL_MIRROR=") {
+		t.Fatalf("unexpected UV_PYTHON_INSTALL_MIRROR: %v", defaultCmds[0].Env)
+	}
+}
+
+func TestEnsureKBVenvIsolationAndMutex(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(paths)
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+	fakeUV := writeFile(t, filepath.Join(t.TempDir(), "uv"), 0o755)
+	cfg := config.DefaultSettings(paths)
+	cfg.CustomUVPath = fakeUV
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(paths.ScriptsDir, "kb_helper.py"), 0o644)
+
+	svc := NewService(paths, store, tokens, task.NewManager(nil))
+	svc.exePathFn = func() (string, error) { return "", errors.New("no exe") }
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, _ func(string, string)) error {
+		if strings.Contains(strings.Join(spec.Args, " "), "kb-venv") {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return nil
+	}
+
+	kbDone := make(chan error, 1)
+	go func() {
+		kbDone <- svc.EnsureKBVenv(context.Background(), "tsinghua", nil)
+	}()
+
+	<-started
+
+	// 并发 EnsureKBVenv 应被 kbInstallMu 快速拒绝
+	err := svc.EnsureKBVenv(context.Background(), "tsinghua", nil)
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) || appErr.Code != "env_install_busy" {
+		t.Fatalf("expected env_install_busy on concurrent EnsureKBVenv, got %T: %v", err, err)
+	}
+
+	// 并发 DownloadKBModel 也应与 EnsureKBVenv 互斥，防止读写同一环境竞态
+	err = svc.DownloadKBModel(context.Background(), nil)
+	if !errors.As(err, &appErr) || appErr.Code != "env_install_busy" {
+		t.Fatalf("expected env_install_busy on DownloadKBModel during EnsureKBVenv, got %T: %v", err, err)
+	}
+
+	// MLX / GGUF 不应被 kbInstallMu 阻塞
+	if err := svc.EnsureMLXVenv(context.Background(), "tsinghua", false, nil); err != nil {
+		t.Fatalf("EnsureMLXVenv should not be blocked by EnsureKBVenv: %v", err)
+	}
+	if err := svc.EnsureGGUFVenv(context.Background(), "tsinghua", "", nil); err != nil {
+		t.Fatalf("EnsureGGUFVenv should not be blocked by EnsureKBVenv: %v", err)
+	}
+
+	close(release)
+	if err := <-kbDone; err != nil {
+		t.Fatalf("first EnsureKBVenv failed: %v", err)
+	}
+
+	if _, err := os.Stat(paths.MLXVenvDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mlx-venv should remain absent, err=%v", err)
+	}
+	if _, err := os.Stat(paths.GGUFVenvDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("gguf-venv should remain absent, err=%v", err)
+	}
+}
+
+func TestDownloadKBModelPassesHFEnvAndFlagEqualsArgs(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(paths)
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+	if err := tokens.SetHFToken("hf_kb_secret_token_999"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultSettings(paths)
+	cfg.HFEndpoint = "https://hf-mirror.com"
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(paths, store, tokens, task.NewManager(nil))
+
+	// 缺少 kb-venv python 时应报明确中文缺失依赖错误
+	err := svc.DownloadKBModel(context.Background(), nil)
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) || appErr.Code != errorsx.CodeMissingDependency {
+		t.Fatalf("expected missing_dependency when kb-venv absent, got %T: %v", err, err)
+	}
+
+	kbPy := writeFile(t, svc.KBPythonPath(), 0o755)
+	helperScript := writeFile(t, filepath.Join(paths.ScriptsDir, "kb_helper.py"), 0o644)
+
+	var gotSpec task.ProcessSpec
+	svc.runProcessFn = func(_ context.Context, spec task.ProcessSpec, _ func(string, string)) error {
+		gotSpec = spec
+		return nil
+	}
+	if err := svc.DownloadKBModel(context.Background(), nil); err != nil {
+		t.Fatalf("DownloadKBModel failed: %v", err)
+	}
+	if gotSpec.Cmd != kbPy {
+		t.Fatalf("Cmd = %q, want %q", gotSpec.Cmd, kbPy)
+	}
+	wantArgs := []string{
+		helperScript,
+		"download-model",
+		"--model=" + DefaultKBEmbedModel,
+		"--cache-dir=" + paths.KBModelsDir,
+	}
+	if !slices.Equal(gotSpec.Args, wantArgs) {
+		t.Fatalf("Args = %v, want %v", gotSpec.Args, wantArgs)
+	}
+	if !hasEnv(gotSpec.Env, "HF_ENDPOINT=https://hf-mirror.com") {
+		t.Fatalf("missing HF_ENDPOINT in %v", gotSpec.Env)
+	}
+	if !hasEnv(gotSpec.Env, "HF_HUB_DISABLE_TELEMETRY=1") {
+		t.Fatalf("missing HF_HUB_DISABLE_TELEMETRY in %v", gotSpec.Env)
+	}
+	if !hasEnv(gotSpec.Env, "NO_COLOR=1") {
+		t.Fatalf("missing NO_COLOR=1 in %v", gotSpec.Env)
+	}
+	if !hasEnv(gotSpec.Env, "HF_TOKEN=hf_kb_secret_token_999") {
+		t.Fatalf("missing HF_TOKEN in %v", gotSpec.Env)
+	}
+	if !hasEnv(gotSpec.Env, "FASTEMBED_CACHE_PATH="+paths.KBModelsDir) {
+		t.Fatalf("missing FASTEMBED_CACHE_PATH in %v", gotSpec.Env)
+	}
+	if info, statErr := os.Stat(paths.KBModelsDir); statErr != nil || !info.IsDir() {
+		t.Fatalf("expected KBModelsDir to be created on demand, err=%v", statErr)
+	}
+
+	// 验证保留 kb_helper.py 输出的中文 JSON 错误
+	svc.runProcessFn = func(_ context.Context, _ task.ProcessSpec, onLine func(string, string)) error {
+		onLine("stdout", `{"event":"error","message":"未安装 fastembed：请先安装知识库组件。"}`)
+		return errors.New("exit status 1")
+	}
+	err = svc.DownloadKBModel(context.Background(), nil)
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected AppError, got %T: %v", err, err)
+	}
+	if !strings.Contains(appErr.UserMessage, "未安装 fastembed") {
+		t.Fatalf("expected preserved Chinese helper error, got %q", appErr.UserMessage)
+	}
+}
+
+func TestDetectProbesKBVenvAndModelStatus(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	store := config.NewStore(paths)
+	tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+
+	writeFile(t, filepath.Join(paths.ScriptsDir, "kb_helper.py"), 0o644)
+	kbPy := filepath.Join(paths.KBVenvDir, "bin", "python")
+	if err := os.MkdirAll(filepath.Dir(kbPy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kbPy, []byte("#!/bin/sh\necho '{\"fastembed\":true,\"pypdf\":true,\"docx\":false,\"model_ready\":true}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const gib = uint64(1024 * 1024 * 1024)
+	svc := NewService(paths, store, tokens, task.NewManager(nil))
+	svc.exePathFn = func() (string, error) { return "", errors.New("no exe") }
+	svc.lookPathFn = func(string) (string, error) { return "", errors.New("not found") }
+	svc.brewPrefixes = []string{t.TempDir()}
+	svc.readSysmonFn = func(string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{
+			Arch:          "arm64",
+			ChipName:      "Apple M4",
+			TotalMemBytes: 16 * gib,
+			FreeDiskBytes: 50 * gib,
+		}, nil
+	}
+
+	// 部分安装：docx=false 时 KBVenvReady 应为 false，但 KBPackages 与 KBModelReady 应如实报告
+	st, err := svc.Detect(context.Background())
+	if err != nil {
+		t.Fatalf("Detect failed: %v", err)
+	}
+	if st.KBVenvReady {
+		t.Fatalf("expected KBVenvReady=false when docx missing: %+v", st)
+	}
+	if !st.KBModelReady {
+		t.Fatalf("expected KBModelReady=true: %+v", st)
+	}
+	if st.KBModelName != DefaultKBEmbedModel {
+		t.Fatalf("KBModelName = %q, want %q", st.KBModelName, DefaultKBEmbedModel)
+	}
+	if st.KBPackages != "fastembed, pypdf" {
+		t.Fatalf("KBPackages = %q, want %q", st.KBPackages, "fastembed, pypdf")
+	}
+
+	// 全部就绪
+	if err := os.WriteFile(kbPy, []byte("#!/bin/sh\necho '{\"fastembed\":true,\"pypdf\":true,\"docx\":true,\"model_ready\":true}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err = svc.Detect(context.Background())
+	if err != nil {
+		t.Fatalf("second Detect failed: %v", err)
+	}
+	if !st.KBVenvReady || !st.KBModelReady || st.KBPackages != "fastembed, pypdf, python-docx" {
+		t.Fatalf("unexpected ready KB status: %+v", st)
+	}
+	if svc.KBModelsDir() != paths.KBModelsDir {
+		t.Fatalf("KBModelsDir() = %q, want %q", svc.KBModelsDir(), paths.KBModelsDir)
+	}
+}
+
 func writeFile(t *testing.T, path string, mode os.FileMode) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

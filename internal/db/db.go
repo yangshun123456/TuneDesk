@@ -14,7 +14,19 @@ import (
 //go:embed migrations/001_init.sql
 var initMigrationSQL string
 
-const currentSchemaVersion = 1
+//go:embed migrations/002_knowledge.sql
+var knowledgeMigrationSQL string
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+var migrations = []migration{
+	{version: 1, name: "001_init.sql", sql: initMigrationSQL},
+	{version: 2, name: "002_knowledge.sql", sql: knowledgeMigrationSQL},
+}
 
 // DB 封装纯 Go SQLite 连接与迁移初始化。
 type DB struct {
@@ -80,28 +92,30 @@ func migrate(conn *sql.DB) error {
 		return fmt.Errorf("ensure schema_migrations: %w", err)
 	}
 
-	var count int
-	if err := conn.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, currentSchemaVersion).Scan(&count); err != nil {
-		return fmt.Errorf("check schema version %d: %w", currentSchemaVersion, err)
-	}
-	if count > 0 {
-		return nil
-	}
+	for _, m := range migrations {
+		var count int
+		if err := conn.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, m.version).Scan(&count); err != nil {
+			return fmt.Errorf("check schema version %d: %w", m.version, err)
+		}
+		if count > 0 {
+			continue
+		}
 
-	tx, err := conn.Begin()
-	if err != nil {
-		return fmt.Errorf("begin migration tx: %w", err)
-	}
-	if _, err := tx.Exec(initMigrationSQL); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("exec 001_init.sql: %w", err)
-	}
-	if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, currentSchemaVersion, time.Now().Unix()); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("record schema version %d: %w", currentSchemaVersion, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit migration tx: %w", err)
+		tx, err := conn.Begin()
+		if err != nil {
+			return fmt.Errorf("begin migration %s tx: %w", m.name, err)
+		}
+		if _, err := tx.Exec(m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("exec %s: %w", m.name, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, time.Now().Unix()); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record schema version %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s tx: %w", m.name, err)
+		}
 	}
 	return nil
 }

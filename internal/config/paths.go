@@ -10,7 +10,7 @@ import (
 const appFolderName = "MLXWorkbench"
 
 // Paths 描述应用固定元目录、运行环境路径及默认产物/缓存路径。
-// DBPath、SettingsPath、ScriptsDir、MLXVenvDir、GGUFVenvDir 始终固定在
+// DBPath、SettingsPath、ScriptsDir、MLXVenvDir、GGUFVenvDir、KBVenvDir、KBModelsDir 始终固定在
 // ~/Library/Application Support/MLXWorkbench/ 下，不随 ArtifactsRoot 变化。
 type Paths struct {
 	AppSupportDir       string `json:"app_support_dir"`
@@ -20,6 +20,8 @@ type Paths struct {
 	RuntimeDir          string `json:"runtime_dir"`
 	MLXVenvDir          string `json:"mlx_venv_dir"`
 	GGUFVenvDir         string `json:"gguf_venv_dir"`
+	KBVenvDir           string `json:"kb_venv_dir"`
+	KBModelsDir         string `json:"kb_models_dir"`
 	DefaultArtifactsDir string `json:"default_artifacts_dir"`
 	DefaultHFCacheDir   string `json:"default_hf_cache_dir"`
 }
@@ -45,6 +47,8 @@ func PathsForHome(home string) Paths {
 		RuntimeDir:          runtimeDir,
 		MLXVenvDir:          filepath.Join(runtimeDir, "mlx-venv"),
 		GGUFVenvDir:         filepath.Join(runtimeDir, "gguf-venv"),
+		KBVenvDir:           filepath.Join(runtimeDir, "kb-venv"),
+		KBModelsDir:         filepath.Join(runtimeDir, "kb-models"),
 		DefaultArtifactsDir: filepath.Join(appSupport, "artifacts"),
 		DefaultHFCacheDir:   filepath.Join(home, ".cache", "huggingface", "hub"),
 	}
@@ -144,7 +148,8 @@ func IsSameOrAncestor(candidate, target string) bool {
 }
 
 // EnsureDirs 创建应用运行所需的基础目录。
-// 不预先创建 mlx-venv 与 gguf-venv 空目录，避免干扰 uv venv 创建与就绪检测。
+// 不预先创建 mlx-venv、gguf-venv 与 kb-venv 空目录，避免干扰 uv venv 创建与就绪检测；
+// KBModelsDir 的父目录 runtime 由本函数确保存在，模型目录在下载时按需创建。
 func EnsureDirs(p Paths) error {
 	dirs := []string{
 		p.AppSupportDir,

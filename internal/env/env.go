@@ -36,6 +36,9 @@ const (
 	// UVSourceMissing 表示未找到可用的 uv。
 	UVSourceMissing = "missing"
 
+	// DefaultKBEmbedModel 为知识库默认本地 CPU 语义向量模型。
+	DefaultKBEmbedModel = "BAAI/bge-small-zh-v1.5"
+
 	gibBytes        = 1024.0 * 1024.0 * 1024.0
 	probeTimeout    = 15 * time.Second
 	maxTrackedTasks = 50
@@ -70,6 +73,10 @@ type Status struct {
 	LlamaQuantizePath string  `json:"llama_quantize_path"`
 	ConvertScriptPath string  `json:"convert_script_path"`
 	GGUFVenvReady     bool    `json:"gguf_venv_ready"`
+	KBVenvReady       bool    `json:"kb_venv_ready"`
+	KBModelReady      bool    `json:"kb_model_ready"`
+	KBModelName       string  `json:"kb_model_name"`
+	KBPackages        string  `json:"kb_packages"`
 	OllamaPath        string  `json:"ollama_path"`
 }
 
@@ -89,6 +96,7 @@ type Service struct {
 
 	mlxInstallMu  sync.Mutex
 	ggufInstallMu sync.Mutex
+	kbInstallMu   sync.Mutex
 
 	lastStatusMu sync.RWMutex
 	lastStatus   *Status
@@ -105,6 +113,13 @@ type runtimeProbePayload struct {
 	MLXLMVersion        string `json:"mlx_lm_version"`
 	HFHubVersion        string `json:"hf_hub_version"`
 	TransformersVersion string `json:"transformers_version"`
+}
+
+type kbProbePayload struct {
+	FastEmbed  bool `json:"fastembed"`
+	PyPDF      bool `json:"pypdf"`
+	Docx       bool `json:"docx"`
+	ModelReady bool `json:"model_ready"`
 }
 
 // NewService 创建环境检测与运行时管理服务实例。
@@ -144,6 +159,16 @@ func (s *Service) MLXPythonPath() string {
 // GGUFPythonPath 返回独立 GGUF 转换虚拟环境内的 Python 可执行文件路径。
 func (s *Service) GGUFPythonPath() string {
 	return filepath.Join(s.paths.GGUFVenvDir, "bin", "python")
+}
+
+// KBPythonPath 返回独立知识库轻量虚拟环境内的 Python 可执行文件路径。
+func (s *Service) KBPythonPath() string {
+	return filepath.Join(s.paths.KBVenvDir, "bin", "python")
+}
+
+// KBModelsDir 返回知识库本地向量模型缓存目录路径。
+func (s *Service) KBModelsDir() string {
+	return s.paths.KBModelsDir
 }
 
 // HFEnv 返回注入了 HF_ENDPOINT、HF_HUB_DISABLE_TELEMETRY=1 及可选 HF_TOKEN 的子进程环境变量列表。
@@ -224,6 +249,17 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	status.GGUFVenvReady = ggufReady
+
+	status.KBModelName = DefaultKBEmbedModel
+	kbPayload, kbOK, err := s.probeKBVenv(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if kbOK {
+		status.KBVenvReady = kbPayload.FastEmbed && kbPayload.PyPDF && kbPayload.Docx
+		status.KBModelReady = kbPayload.ModelReady
+		status.KBPackages = formatKBPackages(kbPayload)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return Status{}, err
@@ -322,6 +358,60 @@ func (s *Service) probeGGUFVenv(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+func (s *Service) probeKBVenv(ctx context.Context) (kbProbePayload, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return kbProbePayload{}, false, err
+	}
+	pythonPath := s.KBPythonPath()
+	helperScript := filepath.Join(s.paths.ScriptsDir, "kb_helper.py")
+	if !isExecutableFile(pythonPath) || !isRegularFile(helperScript) {
+		return kbProbePayload{}, false, nil
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		probeCtx,
+		pythonPath,
+		helperScript,
+		"probe",
+		"--model="+DefaultKBEmbedModel,
+		"--cache-dir="+s.paths.KBModelsDir,
+	)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return kbProbePayload{}, false, ctx.Err()
+		}
+		if probeCtx.Err() != nil {
+			return kbProbePayload{}, false, probeCtx.Err()
+		}
+		return kbProbePayload{}, false, nil
+	}
+
+	var payload kbProbePayload
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &payload); err != nil {
+		return kbProbePayload{}, false, nil
+	}
+	return payload, true, nil
+}
+
+func formatKBPackages(p kbProbePayload) string {
+	var pkgs []string
+	if p.FastEmbed {
+		pkgs = append(pkgs, "fastembed")
+	}
+	if p.PyPDF {
+		pkgs = append(pkgs, "pypdf")
+	}
+	if p.Docx {
+		pkgs = append(pkgs, "python-docx")
+	}
+	return strings.Join(pkgs, ", ")
 }
 
 func (s *Service) cachedStatus() *Status {
