@@ -175,3 +175,144 @@ json.decoder.JSONDecodeError: Expecting value: line 27 column 1 (char 512)`
 		t.Fatalf("should not pick traceback source line 183, got %q", got.UserMessage)
 	}
 }
+
+func TestTranslateForOSWindowsAllowsX86_64(t *testing.T) {
+	winErr := TranslateForOS("windows", "detected x86_64")
+	if winErr.Code == CodeUnsupportedArch {
+		t.Fatalf("expected Windows to allow x86_64, got %+v", winErr)
+	}
+
+	darwinErr := TranslateForOS("darwin", "detected x86_64 Intel Mac")
+	if darwinErr.Code != CodeUnsupportedArch {
+		t.Fatalf("expected darwin to reject x86_64 Intel Mac with %q, got %+v", CodeUnsupportedArch, darwinErr)
+	}
+}
+
+func TestTranslateForOSWindowsMessages(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantCode    string
+		wantHints   []string
+		forbidHints []string
+	}{
+		{
+			name:        "windows missing llama.cpp",
+			raw:         `exec: "llama-quantize.exe": executable file not found in %PATH% (convert_hf_to_gguf.py missing)`,
+			wantCode:    CodeMissingLlamaCPP,
+			wantHints:   []string{"llama.cpp", "Windows", "设置", "指定"},
+			forbidHints: []string{"brew install"},
+		},
+		{
+			name:      "windows port in use WSAEADDRINUSE",
+			raw:       "bind failed: WSAEADDRINUSE on 127.0.0.1:8080",
+			wantCode:  CodePortInUse,
+			wantHints: []string{"端口"},
+		},
+		{
+			name:      "windows port in use WinError 10048",
+			raw:       "OSError: [WinError 10048] Only one usage of each socket address (protocol/network address/port) is normally permitted",
+			wantCode:  CodePortInUse,
+			wantHints: []string{"端口"},
+		},
+		{
+			name:      "windows cuda oom",
+			raw:       "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB",
+			wantCode:  CodeMetalOOM,
+			wantHints: []string{"显存", "VRAM"},
+		},
+		{
+			name:      "windows torch OutOfMemoryError",
+			raw:       "torch.OutOfMemoryError: Allocation on device 0 would exceed allowed memory",
+			wantCode:  CodeMetalOOM,
+			wantHints: []string{"显存", "VRAM"},
+		},
+		{
+			name:      "windows directml allocation failure",
+			raw:       "RuntimeError: DirectML allocation failed while allocating tensor buffer",
+			wantCode:  CodeMetalOOM,
+			wantHints: []string{"显存", "VRAM"},
+		},
+		{
+			name:      "windows dll missing WinError 126",
+			raw:       "OSError: [WinError 126] The specified module could not be found.",
+			wantCode:  CodeDLLMissing,
+			wantHints: []string{"DLL", "Visual C++"},
+		},
+		{
+			name:      "windows dll load failed",
+			raw:       "ImportError: DLL load failed while importing _C: The specified module could not be found.",
+			wantCode:  CodeDLLMissing,
+			wantHints: []string{"DLL"},
+		},
+		{
+			name:      "windows missing c10.dll",
+			raw:       `OSError: Error loading "C:\env\Lib\site-packages\torch\lib\c10.dll" or one of its dependencies.`,
+			wantCode:  CodeDLLMissing,
+			wantHints: []string{"DLL"},
+		},
+		{
+			name:      "windows directml privateuseone unsupported",
+			raw:       "NotImplementedError: The operator 'aten::foo' is not currently implemented for the privateuseone backend",
+			wantCode:  CodeDirectMLUnsupported,
+			wantHints: []string{"DirectML"},
+		},
+		{
+			name:      "windows not implemented on dml",
+			raw:       "NotImplementedError: fused attention is not supported on DML",
+			wantCode:  CodeDirectMLUnsupported,
+			wantHints: []string{"DirectML"},
+		},
+		{
+			name:      "windows hsa status error",
+			raw:       "RuntimeError: HSA status error: GPU fault detected",
+			wantCode:  CodeDirectMLUnsupported,
+			wantHints: []string{"DirectML"},
+		},
+		{
+			name:      "windows cuda driver insufficient",
+			raw:       "RuntimeError: CUDA driver version is insufficient for CUDA runtime version",
+			wantCode:  CodeCUDAOrDriverError,
+			wantHints: []string{"CUDA", "驱动"},
+		},
+		{
+			name:      "windows cuda no kernel image",
+			raw:       "RuntimeError: CUDA error: no kernel image is available for execution on the device",
+			wantCode:  CodeCUDAOrDriverError,
+			wantHints: []string{"CUDA", "驱动"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := TranslateForOS("windows", tc.raw)
+			if got.Code != tc.wantCode {
+				t.Fatalf("Code = %q, want %q (raw=%q)", got.Code, tc.wantCode, tc.raw)
+			}
+			if got.RawDetail != tc.raw {
+				t.Fatalf("RawDetail = %q, want %q", got.RawDetail, tc.raw)
+			}
+			for _, hint := range tc.wantHints {
+				if !strings.Contains(got.UserMessage, hint) {
+					t.Fatalf("UserMessage %q missing hint %q", got.UserMessage, hint)
+				}
+			}
+			for _, forbid := range tc.forbidHints {
+				if strings.Contains(got.UserMessage, forbid) {
+					t.Fatalf("UserMessage %q must not contain %q", got.UserMessage, forbid)
+				}
+			}
+		})
+	}
+}
+
+func TestTranslateForOSDarwinPreservesMessages(t *testing.T) {
+	llamaErr := TranslateForOS("darwin", `exec: "llama-quantize": executable file not found in $PATH`)
+	if llamaErr.Code != CodeMissingLlamaCPP || !strings.Contains(llamaErr.UserMessage, "brew install llama.cpp") {
+		t.Fatalf("unexpected darwin llama.cpp error: %+v", llamaErr)
+	}
+	oomErr := TranslateForOS("darwin", "[METAL] Insufficient Memory")
+	if oomErr.Code != CodeMetalOOM || !strings.Contains(oomErr.UserMessage, "统一内存 / Metal 显存不足") {
+		t.Fatalf("unexpected darwin OOM error: %+v", oomErr)
+	}
+}

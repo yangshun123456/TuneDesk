@@ -3,6 +3,7 @@ package errorsx
 import (
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -16,6 +17,9 @@ const (
 	CodeMissingLlamaCPP     = "missing_llamacpp"
 	CodeMissingDependency   = "missing_dependency"
 	CodePortInUse           = "port_in_use"
+	CodeCUDAOrDriverError   = "cuda_driver_error"
+	CodeDirectMLUnsupported = "directml_unsupported"
+	CodeDLLMissing          = "dll_missing"
 	CodeUnknown             = "unknown"
 )
 
@@ -43,23 +47,32 @@ func New(code, userMsg, raw string) AppError {
 }
 
 var (
-	reLineNumber   = regexp.MustCompile(`(?i)(?:line|lineno|第)\s*(\d+)`)
-	reMetalOOM     = regexp.MustCompile(`(?i)(out of memory|kiorreturnoutofmemory|kiogpucommandbuffercallbackerroroutofmemory|insufficient memory|cannot allocate memory|memoryerror|working_set_size|\[metal\].*(?:memory|alloc|buffer|oom)|gpu.*out of memory|\boom\b)`)
-	reGGUFArch     = regexp.MustCompile(`(?i)(export[-_]gguf|gguf).*(not support|unsupported|does not support|only supports|not implemented)|(not support|unsupported|does not support).*(export[-_]gguf|gguf)`)
+	reLineNumber          = regexp.MustCompile(`(?i)(?:line|lineno|第)\s*(\d+)`)
+	reMetalOOM            = regexp.MustCompile(`(?i)(out of memory|torch\.outofmemoryerror|kiorreturnoutofmemory|kiogpucommandbuffercallbackerroroutofmemory|insufficient memory|cannot allocate memory|memoryerror|working_set_size|\[metal\].*(?:memory|alloc|buffer|oom)|gpu.*out of memory|directml.*(?:alloc(?:at(?:e|ion))?\s*fail|failed\s+to\s+alloc|could\s+not\s+alloc|insufficient\s+memory|out\s+of\s+memory|not\s+enough\s+memory)|dml.*(?:alloc(?:at(?:e|ion))?\s*fail|failed\s+to\s+alloc|out\s+of\s+memory|insufficient\s+memory)|cudaerror.*memory|cublas_status_alloc_failed|hip\s*out\s*of\s*memory|e_outofmemory|\boom\b)`)
+	reGGUFArch            = regexp.MustCompile(`(?i)(export[-_]gguf|gguf).*(not support|unsupported|does not support|only supports|not implemented)|(not support|unsupported|does not support).*(export[-_]gguf|gguf)`)
 	reLlamaMissing        = regexp.MustCompile(`(?i)(llama-quantize|convert_hf_to_gguf(?:\.py)?).*(not found|no such file|missing|cannot find|找不到|不存在)|(not found|no such file|missing|cannot find|找不到|不存在).*(llama-quantize|convert_hf_to_gguf(?:\.py)?)`)
 	reMissingTransformers = regexp.MustCompile(`(?i)(?:no module named ['"]?transformers['"]?|未安装\s*transformers)`)
-	reHFGated      = regexp.MustCompile(`(?i)(gatedrepoerror|gated repo|cannot access gated|access to model.*restricted|\b401\b.*(?:unauthorized|client error|huggingface|hf|repo|model)|\b403\b.*(?:forbidden|client error|restricted|huggingface|hf|repo|model)|unauthorized.*huggingface|forbidden.*model)`)
-	reArchBad      = regexp.MustCompile(`(?i)(only supports apple silicon|not apple silicon|apple silicon required|arm64 required|incompatible architecture|intel mac|unsupported arch|非\s*apple\s*silicon|(?:detected|running on|unsupported|incompatible).*x86_64|x86_64.*(?:not support|unsupported|incompatible))`)
-	reJSONLBad     = regexp.MustCompile(`(?i)(jsondecodeerror|unicodedecodeerror|invalid json|expecting value|expecting property name|unterminated string|missing required field|missing field|field missing|invalid messages|缺少必填|字段缺失|jsonl.*(?:invalid|error|decode|missing|format|格式|错误|解析))`)
-	reNetTimeout   = regexp.MustCompile(`(?i)(timed out|readtimeout|connecttimeout|connectionerror|connection reset|max retries exceeded|failed to establish a new connection|could not resolve host|name or service not known|network is unreachable|unexpected eof|sslerror|failed to download|uv.*(?:timeout|failed to fetch))`)
-	rePortInUse    = regexp.MustCompile(`(?i)(address already in use|errno 48|eaddrinuse|port is already in use|端口已被占用)`)
+	reDLLMissing          = regexp.MustCompile(`(?i)(winerror\s*126|dll\s+load\s+failed|c10\.dll|vcruntime140(?:_1)?\.dll|msvcp140(?:_1)?\.dll|torch_python\.dll|cublas(?:lt)?64_\d*\.dll|cudart64_\d*\.dll)`)
+	reDirectMLUnsupported = regexp.MustCompile(`(?i)(privateuseone|privateuse1|notimplementederror.*(?:dml|directml)|(?:dml|directml).*notimplementederror|hsa[_\s]+status[_\s]+error|directml.*(?:not support|unsupported|not implemented))`)
+	reCUDAOrDriverError   = regexp.MustCompile(`(?i)(cuda driver version is insufficient|cudaerrorinsufficientdriver|no kernel image|torch not compiled with cuda enabled|cudaerrorinvaliddevice|nvidia-smi.*failed|nvidia driver.*(?:too old|insufficient|not found)|cuda runtime.*version.*mismatch)`)
+	reHFGated             = regexp.MustCompile(`(?i)(gatedrepoerror|gated repo|cannot access gated|access to model.*restricted|\b401\b.*(?:unauthorized|client error|huggingface|hf|repo|model)|\b403\b.*(?:forbidden|client error|restricted|huggingface|hf|repo|model)|unauthorized.*huggingface|forbidden.*model)`)
+	reArchBad             = regexp.MustCompile(`(?i)(only supports apple silicon|not apple silicon|apple silicon required|arm64 required|incompatible architecture|intel mac|unsupported arch|非\s*apple\s*silicon|(?:detected|running on|unsupported|incompatible).*x86_64|x86_64.*(?:not support|unsupported|incompatible))`)
+	reJSONLBad            = regexp.MustCompile(`(?i)(jsondecodeerror|unicodedecodeerror|invalid json|expecting value|expecting property name|unterminated string|missing required field|missing field|field missing|invalid messages|缺少必填|字段缺失|jsonl.*(?:invalid|error|decode|missing|format|格式|错误|解析))`)
+	reNetTimeout          = regexp.MustCompile(`(?i)(timed out|readtimeout|connecttimeout|connectionerror|connection reset|max retries exceeded|failed to establish a new connection|could not resolve host|name or service not known|network is unreachable|unexpected eof|sslerror|failed to download|uv.*(?:timeout|failed to fetch))`)
+	rePortInUse           = regexp.MustCompile(`(?i)(address already in use|errno 48|eaddrinuse|wsaeaddrinuse|(?:winerror|errno|error|socket|wsa)\s*[:=#]?\s*10048|only one usage of each socket address|port is already in use|端口已被占用)`)
 )
 
-// Translate 将底层 stderr/traceback 或错误文本翻译为中文用户提示并保留原始详情。
+// Translate 将底层 stderr/traceback 或错误文本按当前操作系统翻译为中文用户提示并保留原始详情。
 func Translate(raw string) AppError {
+	return TranslateForOS(runtime.GOOS, raw)
+}
+
+// TranslateForOS 按目标操作系统（如 "darwin"、"windows"）将错误文本翻译为中文用户提示并保留原始详情。
+func TranslateForOS(goos, raw string) AppError {
 	if strings.TrimSpace(raw) == "" {
 		return New(CodeUnknown, "操作执行失败：未收到具体错误输出，请重试或导出诊断包排查。", raw)
 	}
+	isWindows := strings.EqualFold(goos, "windows")
 
 	switch {
 	case rePortInUse.MatchString(raw):
@@ -69,17 +82,23 @@ func Translate(raw string) AppError {
 			raw,
 		)
 	case reLlamaMissing.MatchString(raw):
+		msg := "未找到 llama.cpp 转换工具：通用 GGUF 导出依赖 llama-quantize 与 convert_hf_to_gguf.py，请先运行 brew install llama.cpp 或在设置中指定本地 llama.cpp 目录。"
+		if isWindows {
+			msg = "未找到 llama.cpp 转换工具：通用 GGUF 导出依赖 Windows 版 llama.cpp（llama-quantize.exe 与 convert_hf_to_gguf.py），请下载官方 llama.cpp Windows 发行包并在设置中指定本地 llama.cpp 目录。"
+		}
+		return New(CodeMissingLlamaCPP, msg, raw)
+	case reDLLMissing.MatchString(raw):
 		return New(
-			CodeMissingLlamaCPP,
-			"未找到 llama.cpp 转换工具：通用 GGUF 导出依赖 llama-quantize 与 convert_hf_to_gguf.py，请先运行 brew install llama.cpp 或在设置中指定本地 llama.cpp 目录。",
+			CodeDLLMissing,
+			"Windows 运行库 / DLL 缺失（如 WinError 126 / c10.dll）：请安装或修复 Microsoft Visual C++ 2015-2022 Redistributable (x64)，若使用 NVIDIA GPU 请同时检查 CUDA 运行库，或在「环境设置」中重新修复 Python 训练环境。",
 			raw,
 		)
 	case reMissingTransformers.MatchString(raw):
-		return New(
-			CodeMissingDependency,
-			"依赖缺失：MLX 运行环境缺少 transformers，请先在「环境设置」中安装或修复 MLX 运行环境。",
-			raw,
-		)
+		msg := "依赖缺失：MLX 运行环境缺少 transformers，请先在「环境设置」中安装或修复 MLX 运行环境。"
+		if isWindows {
+			msg = "依赖缺失：Python 运行环境缺少 transformers，请先在「环境设置」中安装或修复运行环境。"
+		}
+		return New(CodeMissingDependency, msg, raw)
 	case reGGUFArch.MatchString(raw):
 		return New(
 			CodeGGUFUnsupportedArch,
@@ -93,12 +112,24 @@ func Translate(raw string) AppError {
 			raw,
 		)
 	case reMetalOOM.MatchString(raw):
+		msg := "统一内存 / Metal 显存不足（OOM）：请降低 batch_size 或 max_seq_length，开启 grad_checkpoint，或先关闭其他占用大量内存的任务与应用后重试。"
+		if isWindows {
+			msg = "显存（VRAM）/ 内存不足（OOM）：请降低 batch_size 或 max_seq_length，开启 grad_checkpoint，改用更小模型或 QLoRA 4-bit，或先关闭其他占用显存/内存的应用后重试。"
+		}
+		return New(CodeMetalOOM, msg, raw)
+	case reDirectMLUnsupported.MatchString(raw):
 		return New(
-			CodeMetalOOM,
-			"统一内存 / Metal 显存不足（OOM）：请降低 batch_size 或 max_seq_length，开启 grad_checkpoint，或先关闭其他占用大量内存的任务与应用后重试。",
+			CodeDirectMLUnsupported,
+			"当前 DirectML / AMD 后端不支持该算子或操作：请切换到 CPU 模式或关闭不兼容特性（如 4-bit 量化、Flash Attention 等），或更新显卡驱动与 PyTorch/DirectML 组件后重试。",
 			raw,
 		)
-	case reArchBad.MatchString(raw):
+	case reCUDAOrDriverError.MatchString(raw):
+		return New(
+			CodeCUDAOrDriverError,
+			"CUDA 驱动或架构不兼容：请更新 NVIDIA 显卡驱动至支持当前 PyTorch CUDA 版本的最新版，或在「环境设置」中切换至匹配的 CUDA/CPU 训练后端后重试。",
+			raw,
+		)
+	case !isWindows && reArchBad.MatchString(raw):
 		return New(
 			CodeUnsupportedArch,
 			"当前设备不是 Apple Silicon（arm64）：MLX 仅支持搭载 M 系列芯片的 Mac，无法在 Intel Mac 或 x86_64 环境下运行训练与推理。",
