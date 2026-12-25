@@ -7,6 +7,8 @@ export const useEnvStore = defineStore('env', () => {
   const detecting = ref(false)
   const installingMLX = ref(false)
   const installingGGUF = ref(false)
+  const installingKB = ref(false)
+  const downloadingKBModel = ref(false)
   const exportingDiagnostics = ref(false)
   const error = ref<FrontendError | null>(null)
 
@@ -14,6 +16,8 @@ export const useEnvStore = defineStore('env', () => {
   const uvReady = computed(() => Boolean(status.value?.uv_path))
   const mlxReady = computed(() => Boolean(status.value?.mlx_venv_ready))
   const ggufReady = computed(() => Boolean(status.value?.gguf_venv_ready))
+  const kbReady = computed(() => Boolean(status.value?.kb_venv_ready))
+  const kbModelReady = computed(() => Boolean(status.value?.kb_model_ready))
   const llamaReady = computed(
     () => Boolean(status.value?.llama_quantize_path && status.value?.convert_script_path),
   )
@@ -68,6 +72,36 @@ export const useEnvStore = defineStore('env', () => {
     }
   }
 
+  async function installKB(pypiMirror = ''): Promise<boolean> {
+    installingKB.value = true
+    clearError()
+    try {
+      await wailsApi.env.installKB(pypiMirror)
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      installingKB.value = false
+    }
+  }
+
+  async function downloadKBModel(): Promise<boolean> {
+    downloadingKBModel.value = true
+    clearError()
+    try {
+      await wailsApi.env.downloadKBModel()
+      await detect()
+      return true
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return false
+    } finally {
+      downloadingKBModel.value = false
+    }
+  }
+
   async function exportDiagnostics(destPath: string): Promise<boolean> {
     exportingDiagnostics.value = true
     clearError()
@@ -87,16 +121,22 @@ export const useEnvStore = defineStore('env', () => {
     detecting,
     installingMLX,
     installingGGUF,
+    installingKB,
+    downloadingKBModel,
     exportingDiagnostics,
     error,
     archSupported,
     uvReady,
     mlxReady,
     ggufReady,
+    kbReady,
+    kbModelReady,
     llamaReady,
     detect,
     installMLX,
     installGGUF,
+    installKB,
+    downloadKBModel,
     exportDiagnostics,
     clearError,
   }

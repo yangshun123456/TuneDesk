@@ -156,6 +156,8 @@ export namespace config {
 	    runtime_dir: string;
 	    mlx_venv_dir: string;
 	    gguf_venv_dir: string;
+	    kb_venv_dir: string;
+	    kb_models_dir: string;
 	    default_artifacts_dir: string;
 	    default_hf_cache_dir: string;
 	
@@ -172,6 +174,8 @@ export namespace config {
 	        this.runtime_dir = source["runtime_dir"];
 	        this.mlx_venv_dir = source["mlx_venv_dir"];
 	        this.gguf_venv_dir = source["gguf_venv_dir"];
+	        this.kb_venv_dir = source["kb_venv_dir"];
+	        this.kb_models_dir = source["kb_models_dir"];
 	        this.default_artifacts_dir = source["default_artifacts_dir"];
 	        this.default_hf_cache_dir = source["default_hf_cache_dir"];
 	    }
@@ -388,6 +392,10 @@ export namespace env {
 	    llama_quantize_path: string;
 	    convert_script_path: string;
 	    gguf_venv_ready: boolean;
+	    kb_venv_ready: boolean;
+	    kb_model_ready: boolean;
+	    kb_model_name: string;
+	    kb_packages: string;
 	    ollama_path: string;
 	
 	    static createFrom(source: any = {}) {
@@ -411,8 +419,188 @@ export namespace env {
 	        this.llama_quantize_path = source["llama_quantize_path"];
 	        this.convert_script_path = source["convert_script_path"];
 	        this.gguf_venv_ready = source["gguf_venv_ready"];
+	        this.kb_venv_ready = source["kb_venv_ready"];
+	        this.kb_model_ready = source["kb_model_ready"];
+	        this.kb_model_name = source["kb_model_name"];
+	        this.kb_packages = source["kb_packages"];
 	        this.ollama_path = source["ollama_path"];
 	    }
+	}
+
+}
+
+export namespace kb {
+	
+	export class BackfillResult {
+	    updated: number;
+	    failed: number;
+	    warning?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new BackfillResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.updated = source["updated"];
+	        this.failed = source["failed"];
+	        this.warning = source["warning"];
+	    }
+	}
+	export class Citation {
+	    doc_id: string;
+	    doc_name: string;
+	    chunk_id: string;
+	    chunk_index: number;
+	    content: string;
+	    score: number;
+	    mode: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Citation(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.doc_id = source["doc_id"];
+	        this.doc_name = source["doc_name"];
+	        this.chunk_id = source["chunk_id"];
+	        this.chunk_index = source["chunk_index"];
+	        this.content = source["content"];
+	        this.score = source["score"];
+	        this.mode = source["mode"];
+	    }
+	}
+	export class KBDocument {
+	    id: string;
+	    kb_id: string;
+	    file_name: string;
+	    source_path: string;
+	    file_type: string;
+	    size_bytes: number;
+	    chunk_count: number;
+	    indexed_with_vec: boolean;
+	    status: string;
+	    error_summary: string;
+	    created_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new KBDocument(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.kb_id = source["kb_id"];
+	        this.file_name = source["file_name"];
+	        this.source_path = source["source_path"];
+	        this.file_type = source["file_type"];
+	        this.size_bytes = source["size_bytes"];
+	        this.chunk_count = source["chunk_count"];
+	        this.indexed_with_vec = source["indexed_with_vec"];
+	        this.status = source["status"];
+	        this.error_summary = source["error_summary"];
+	        this.created_at = source["created_at"];
+	    }
+	}
+	export class ImportDocResult {
+	    documents: KBDocument[];
+	    warnings: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new ImportDocResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.documents = this.convertValues(source["documents"], KBDocument);
+	        this.warnings = source["warnings"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class KBBase {
+	    id: string;
+	    name: string;
+	    description: string;
+	    embed_model: string;
+	    chunk_size: number;
+	    chunk_overlap: number;
+	    doc_count: number;
+	    chunk_count: number;
+	    vector_count: number;
+	    created_at: number;
+	    updated_at: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new KBBase(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.description = source["description"];
+	        this.embed_model = source["embed_model"];
+	        this.chunk_size = source["chunk_size"];
+	        this.chunk_overlap = source["chunk_overlap"];
+	        this.doc_count = source["doc_count"];
+	        this.chunk_count = source["chunk_count"];
+	        this.vector_count = source["vector_count"];
+	        this.created_at = source["created_at"];
+	        this.updated_at = source["updated_at"];
+	    }
+	}
+	
+	export class SearchResult {
+	    mode: string;
+	    citations: Citation[];
+	    warning?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new SearchResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.citations = this.convertValues(source["citations"], Citation);
+	        this.warning = source["warning"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 
 }
@@ -639,6 +827,30 @@ export namespace model {
 
 export namespace server {
 	
+	export class Citation {
+	    doc_id: string;
+	    doc_name: string;
+	    chunk_id: string;
+	    chunk_index: number;
+	    content: string;
+	    score: number;
+	    mode: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Citation(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.doc_id = source["doc_id"];
+	        this.doc_name = source["doc_name"];
+	        this.chunk_id = source["chunk_id"];
+	        this.chunk_index = source["chunk_index"];
+	        this.content = source["content"];
+	        this.score = source["score"];
+	        this.mode = source["mode"];
+	    }
+	}
 	export class ChatMessage {
 	    id: string;
 	    session_id: string;
@@ -648,6 +860,7 @@ export namespace server {
 	    ttft_ms: number;
 	    tok_per_sec: number;
 	    model_label: string;
+	    citations?: Citation[];
 	    created_at: number;
 	
 	    static createFrom(source: any = {}) {
@@ -664,8 +877,27 @@ export namespace server {
 	        this.ttft_ms = source["ttft_ms"];
 	        this.tok_per_sec = source["tok_per_sec"];
 	        this.model_label = source["model_label"];
+	        this.citations = this.convertValues(source["citations"], Citation);
 	        this.created_at = source["created_at"];
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class ChatRequest {
 	    session_id: string;
@@ -674,6 +906,8 @@ export namespace server {
 	    temperature?: number;
 	    top_p: number;
 	    max_tokens: number;
+	    kb_id?: string;
+	    kb_top_k?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new ChatRequest(source);
@@ -687,6 +921,8 @@ export namespace server {
 	        this.temperature = source["temperature"];
 	        this.top_p = source["top_p"];
 	        this.max_tokens = source["max_tokens"];
+	        this.kb_id = source["kb_id"];
+	        this.kb_top_k = source["kb_top_k"];
 	    }
 	}
 	export class ChatSession {
@@ -711,6 +947,7 @@ export namespace server {
 	        this.updated_at = source["updated_at"];
 	    }
 	}
+	
 	export class CodeSnippets {
 	    base_url: string;
 	    model: string;

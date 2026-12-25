@@ -6,6 +6,7 @@ import {dataset} from '../models';
 import {main} from '../models';
 import {env} from '../models';
 import {config} from '../models';
+import {kb} from '../models';
 import {model} from '../models';
 import {sysmon} from '../models';
 import {task} from '../models';
@@ -69,9 +70,13 @@ export function DatasetValidateFile(arg1:string):Promise<dataset.ValidationRepor
 
 export function EnvDetect():Promise<env.Status>;
 
+export function EnvDownloadKBModel():Promise<void>;
+
 export function EnvExportDiagnostics(arg1:string):Promise<void>;
 
 export function EnvInstallGGUF(arg1:string,arg2:string):Promise<void>;
+
+export function EnvInstallKB(arg1:string):Promise<void>;
 
 export function EnvInstallMLX(arg1:string,arg2:boolean):Promise<void>;
 
@@ -88,6 +93,24 @@ export function ExportWriteModelfile(arg1:string,arg2:string,arg3:string):Promis
 export function InitError():Promise<string>;
 
 export function InitWithPaths(arg1:config.Paths):Promise<void>;
+
+export function KBBackfillEmbeddings(arg1:string):Promise<kb.BackfillResult>;
+
+export function KBCreateBase(arg1:string,arg2:string,arg3:number,arg4:number):Promise<kb.KBBase>;
+
+export function KBDeleteBase(arg1:string):Promise<void>;
+
+export function KBDeleteDocument(arg1:string):Promise<void>;
+
+export function KBImportDocuments(arg1:string,arg2:Array<string>):Promise<kb.ImportDocResult>;
+
+export function KBListBases():Promise<Array<kb.KBBase>>;
+
+export function KBListDocuments(arg1:string):Promise<Array<kb.KBDocument>>;
+
+export function KBRenameBase(arg1:string,arg2:string,arg3:string):Promise<kb.KBBase>;
+
+export function KBSearch(arg1:string,arg2:string,arg3:number):Promise<kb.SearchResult>;
 
 export function ModelCancelDownload(arg1:string):Promise<void>;
 
@@ -112,6 +135,8 @@ export function SaveFile(arg1:string,arg2:string,arg3:Array<string>):Promise<str
 export function SelectDirectory(arg1:string):Promise<string>;
 
 export function SelectFile(arg1:string,arg2:Array<string>):Promise<string>;
+
+export function SelectFiles(arg1:string,arg2:Array<string>):Promise<Array<string>>;
 
 export function ServerSnippets():Promise<server.CodeSnippets>;
 

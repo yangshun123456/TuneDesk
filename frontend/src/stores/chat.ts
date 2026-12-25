@@ -236,21 +236,32 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---------- 流式对话 ----------
 
-  async function sendMessage(req: ChatRequest): Promise<ChatMessage | null> {
+  async function sendMessage(
+    req: ChatRequest,
+    kbId?: string,
+    kbTopK?: number,
+  ): Promise<ChatMessage | null> {
     clearError()
+    const effectiveKbId = (kbId ?? req.kb_id ?? '').trim()
+    const effectiveTopK = kbTopK ?? req.kb_top_k
+    const payload: ChatRequest = {
+      ...req,
+      ...(effectiveKbId ? { kb_id: effectiveKbId } : {}),
+      ...(effectiveKbId && effectiveTopK && effectiveTopK > 0 ? { kb_top_k: effectiveTopK } : {}),
+    }
     const myToken = ++streamToken
     activeStreamToken = myToken
-    currentSessionId.value = req.session_id
+    currentSessionId.value = payload.session_id
     streaming.value = true
-    streamingSessionId.value = req.session_id
+    streamingSessionId.value = payload.session_id
     streamingReasoning.value = ''
     streamingContent.value = ''
 
     const optimisticUser: ChatMessage = {
       id: `local-user-${Date.now()}-${myToken}`,
-      session_id: req.session_id,
+      session_id: payload.session_id,
       role: 'user',
-      content: req.prompt,
+      content: payload.prompt,
       reasoning: '',
       ttft_ms: 0,
       tok_per_sec: 0,
@@ -260,12 +271,12 @@ export const useChatStore = defineStore('chat', () => {
     messages.value = [...messages.value, optimisticUser]
 
     try {
-      const doneMsg = await wailsApi.chat.sendStream(req)
+      const doneMsg = await wailsApi.chat.sendStream(payload)
       if (activeStreamToken !== myToken) {
         return null
       }
       resetStreaming(myToken)
-      await loadMessages(req.session_id)
+      await loadMessages(payload.session_id)
       await loadSessions()
       return doneMsg
     } catch (err) {
@@ -277,7 +288,7 @@ export const useChatStore = defineStore('chat', () => {
       if (parsed.code !== 'canceled') {
         error.value = new FrontendError(parsed)
       }
-      await loadMessages(req.session_id)
+      await loadMessages(payload.session_id)
       return null
     }
   }
@@ -310,9 +321,17 @@ export const useChatStore = defineStore('chat', () => {
             resetStreaming()
           }
           if (currentSessionId.value === doneMsg.session_id) {
-            const exists = messages.value.some((m) => m.id === doneMsg.id)
-            if (!exists) {
+            const idx = messages.value.findIndex((m) => m.id === doneMsg.id)
+            if (idx === -1) {
               messages.value = [...messages.value, doneMsg]
+            } else {
+              const next = [...messages.value]
+              next[idx] = {
+                ...next[idx],
+                ...doneMsg,
+                citations: doneMsg.citations ?? next[idx].citations,
+              }
+              messages.value = next
             }
           }
         }),

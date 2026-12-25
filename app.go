@@ -22,6 +22,7 @@ import (
 	"mlx-workbench/internal/env"
 	"mlx-workbench/internal/errorsx"
 	"mlx-workbench/internal/export"
+	"mlx-workbench/internal/kb"
 	"mlx-workbench/internal/model"
 	"mlx-workbench/internal/server"
 	"mlx-workbench/internal/sysmon"
@@ -223,6 +224,7 @@ type App struct {
 	train    *train.Service
 	adapters *adapter.Service
 	exports  *export.Service
+	kb       *kb.Service
 	server   *server.Service
 
 	wg sync.WaitGroup
@@ -276,7 +278,35 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	trainSvc := train.NewService(paths, settingsStore, database, taskMgr, envSvc)
 	adapterSvc := adapter.NewService(paths, settingsStore, database, taskMgr, envSvc, modelSvc)
 	exportSvc := export.NewService(paths, settingsStore, database, taskMgr, envSvc)
+	kbSvc := kb.NewService(paths, settingsStore, database, envSvc)
 	serverSvc := server.NewService(settingsStore, database, taskMgr, envSvc)
+
+	if serverSvc != nil && kbSvc != nil {
+		serverSvc.SetKBRetriever(func(ctx context.Context, kbID, query string, topK int) ([]server.Citation, error) {
+			res, err := kbSvc.Search(ctx, kbID, query, topK)
+			if err != nil {
+				return nil, err
+			}
+			if res.Warning != "" && taskMgr != nil {
+				if active := taskMgr.Active(); active != nil && active.Kind == task.KindServe {
+					taskMgr.AppendLog(active.ID, "stderr", "[知识库降级] "+res.Warning)
+				}
+			}
+			citations := make([]server.Citation, 0, len(res.Citations))
+			for _, c := range res.Citations {
+				citations = append(citations, server.Citation{
+					DocID:      c.DocID,
+					DocName:    c.DocName,
+					ChunkID:    c.ChunkID,
+					ChunkIndex: c.ChunkIndex,
+					Content:    c.Content,
+					Score:      c.Score,
+					Mode:       c.Mode,
+				})
+			}
+			return citations, nil
+		})
+	}
 
 	trainSvc.SetOnMetric(func(runID string, pt train.MetricPoint) {
 		a.emit(eventTrainMetric, TrainMetricEvent{
@@ -299,6 +329,7 @@ func (a *App) InitWithPaths(paths config.Paths) error {
 	a.train = trainSvc
 	a.adapters = adapterSvc
 	a.exports = exportSvc
+	a.kb = kbSvc
 	a.server = serverSvc
 	a.baseCtx = baseCtx
 	a.baseCancel = baseCancel
@@ -623,6 +654,26 @@ func (a *App) EnvInstallGGUF(pypiMirror string, convertScriptPath string) error 
 	return rpcError(a.env.EnsureGGUFVenv(a.opContext(), pypiMirror, convertScriptPath, nil))
 }
 
+// EnvInstallKB 创建独立知识库轻量虚拟环境（不影响 mlx-venv 与 gguf-venv）。
+func (a *App) EnvInstallKB(pypiMirror string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.EnsureKBVenv(a.opContext(), pypiMirror, nil))
+}
+
+// EnvDownloadKBModel 下载并校验知识库默认本地语义向量模型。
+func (a *App) EnvDownloadKBModel() error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.env.DownloadKBModel(a.opContext(), nil))
+}
+
 // EnvExportDiagnostics 将脱敏后的诊断信息导出为 ZIP 文件。
 func (a *App) EnvExportDiagnostics(destPath string) error {
 	database, release, err := a.acquireDB()
@@ -717,6 +768,28 @@ func (a *App) SelectFile(title string, patterns []string) (string, error) {
 		Filters: buildFileFilters(patterns),
 	}
 	return runtime.OpenFileDialog(ctx, opts)
+}
+
+// SelectFiles 打开原生多文件选择框并返回所选路径列表。
+func (a *App) SelectFiles(title string, patterns []string) ([]string, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	ctx, err := a.requireRuntimeCtx()
+	if err != nil {
+		return nil, err
+	}
+	opts := runtime.OpenDialogOptions{
+		Title:   title,
+		Filters: buildFileFilters(patterns),
+	}
+	paths, err := runtime.OpenMultipleFilesDialog(ctx, opts)
+	if paths == nil {
+		paths = []string{}
+	}
+	return paths, rpcError(err)
 }
 
 // SaveFile 打开原生保存文件对话框并返回目标路径。
@@ -1360,6 +1433,120 @@ func (a *App) ExportListJobs() ([]ExportJobRecordDTO, error) {
 		})
 	}
 	return out, nil
+}
+
+// ---------- 知识库（RAG） ----------
+
+// KBCreateBase 创建新的本地知识库。
+func (a *App) KBCreateBase(name, description string, chunkSize, chunkOverlap int) (kb.KBBase, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return kb.KBBase{}, err
+	}
+	defer done()
+	base, err := a.kb.CreateBase(name, description, chunkSize, chunkOverlap)
+	return base, rpcError(err)
+}
+
+// KBListBases 返回全部知识库及其统计信息。
+func (a *App) KBListBases() ([]kb.KBBase, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	list, err := a.kb.ListBases()
+	if list == nil {
+		list = []kb.KBBase{}
+	}
+	return list, rpcError(err)
+}
+
+// KBRenameBase 更新知识库名称与描述。
+func (a *App) KBRenameBase(id, name, description string) (kb.KBBase, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return kb.KBBase{}, err
+	}
+	defer done()
+	base, err := a.kb.RenameBase(id, name, description)
+	return base, rpcError(err)
+}
+
+// KBDeleteBase 删除指定知识库及其关联文档与切片。
+func (a *App) KBDeleteBase(id string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.kb.DeleteBase(id))
+}
+
+// KBImportDocuments 批量导入文档到指定知识库，向量不可用时自动降级为关键词索引（BM25）。
+func (a *App) KBImportDocuments(kbID string, filePaths []string) (kb.ImportDocResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return kb.ImportDocResult{}, err
+	}
+	defer done()
+	res, err := a.kb.ImportDocuments(a.opContext(), kbID, filePaths)
+	if res.Documents == nil {
+		res.Documents = []kb.KBDocument{}
+	}
+	if res.Warnings == nil {
+		res.Warnings = []string{}
+	}
+	return res, rpcError(err)
+}
+
+// KBListDocuments 返回指定知识库下的全部文档。
+func (a *App) KBListDocuments(kbID string) ([]kb.KBDocument, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	list, err := a.kb.ListDocuments(kbID)
+	if list == nil {
+		list = []kb.KBDocument{}
+	}
+	return list, rpcError(err)
+}
+
+// KBDeleteDocument 删除指定文档及其切片。
+func (a *App) KBDeleteDocument(docID string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.kb.DeleteDocument(docID))
+}
+
+// KBBackfillEmbeddings 为指定知识库中缺少向量的切片补建向量索引。
+func (a *App) KBBackfillEmbeddings(kbID string) (kb.BackfillResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return kb.BackfillResult{}, err
+	}
+	defer done()
+	res, err := a.kb.BackfillEmbeddings(a.opContext(), kbID, nil)
+	return res, rpcError(err)
+}
+
+// KBSearch 在指定知识库中执行 BM25 或混合检索并返回命中引用。
+func (a *App) KBSearch(kbID, query string, topK int) (kb.SearchResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return kb.SearchResult{}, err
+	}
+	defer done()
+	res, err := a.kb.Search(a.opContext(), kbID, query, topK)
+	if res.Citations == nil {
+		res.Citations = []kb.Citation{}
+	}
+	return res, rpcError(err)
 }
 
 // ---------- 本地 OpenAI 兼容 API 服务 ----------

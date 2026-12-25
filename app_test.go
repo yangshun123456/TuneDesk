@@ -257,6 +257,190 @@ func TestDBAccessAfterShutdown(t *testing.T) {
 	if _, err := app.ChatListSessions(); err == nil {
 		t.Fatalf("expected ChatListSessions() after shutdown to return error")
 	}
+	if err := app.EnvInstallKB(""); err == nil {
+		t.Fatalf("expected EnvInstallKB() after shutdown to return error")
+	}
+	if err := app.EnvDownloadKBModel(); err == nil {
+		t.Fatalf("expected EnvDownloadKBModel() after shutdown to return error")
+	}
+	if _, err := app.SelectFiles("选择文档", []string{"*.txt"}); err == nil {
+		t.Fatalf("expected SelectFiles() after shutdown to return error")
+	}
+	if _, err := app.KBCreateBase("name", "desc", 0, 0); err == nil {
+		t.Fatalf("expected KBCreateBase() after shutdown to return error")
+	}
+	if _, err := app.KBListBases(); err == nil {
+		t.Fatalf("expected KBListBases() after shutdown to return error")
+	}
+	if _, err := app.KBRenameBase("kb-1", "name", "desc"); err == nil {
+		t.Fatalf("expected KBRenameBase() after shutdown to return error")
+	}
+	if err := app.KBDeleteBase("kb-1"); err == nil {
+		t.Fatalf("expected KBDeleteBase() after shutdown to return error")
+	}
+	if _, err := app.KBImportDocuments("kb-1", []string{filepath.Join(home, "a.txt")}); err == nil {
+		t.Fatalf("expected KBImportDocuments() after shutdown to return error")
+	}
+	if _, err := app.KBListDocuments("kb-1"); err == nil {
+		t.Fatalf("expected KBListDocuments() after shutdown to return error")
+	}
+	if err := app.KBDeleteDocument("doc-1"); err == nil {
+		t.Fatalf("expected KBDeleteDocument() after shutdown to return error")
+	}
+	if _, err := app.KBBackfillEmbeddings("kb-1"); err == nil {
+		t.Fatalf("expected KBBackfillEmbeddings() after shutdown to return error")
+	}
+	if _, err := app.KBSearch("kb-1", "query", 4); err == nil {
+		t.Fatalf("expected KBSearch() after shutdown to return error")
+	}
+}
+
+func TestAppKBCRUDAndSearch(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+
+	app := NewApp()
+	app.tokenBackend = newFakeKeychain()
+	if err := app.InitWithPaths(paths); err != nil {
+		t.Fatalf("InitWithPaths() error = %v", err)
+	}
+	defer app.shutdown(context.Background())
+
+	var kbTableCount int
+	if err := app.db.SQL().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('kb_bases','kb_documents','kb_chunks')`).Scan(&kbTableCount); err != nil {
+		t.Fatalf("query kb tables failed: %v", err)
+	}
+	if kbTableCount != 3 {
+		t.Fatalf("kb table count = %d, want 3", kbTableCount)
+	}
+
+	// 无 Wails GUI 上下文时 SelectFiles 应安全返回错误，不 panic。
+	if _, err := app.SelectFiles("选择文档", []string{"*.txt", "*.md"}); err == nil {
+		t.Fatalf("expected SelectFiles() without runtime ctx to return error")
+	}
+
+	// buildFileFilters 正确过滤空白项。
+	if got := buildFileFilters(nil); got != nil {
+		t.Fatalf("buildFileFilters(nil) = %+v, want nil", got)
+	}
+	if got := buildFileFilters([]string{"  ", ""}); got != nil {
+		t.Fatalf("buildFileFilters(blank) = %+v, want nil", got)
+	}
+	filters := buildFileFilters([]string{" *.txt ", "", "*.md"})
+	if len(filters) != 1 || filters[0].Pattern != "*.txt;*.md" {
+		t.Fatalf("unexpected buildFileFilters result: %+v", filters)
+	}
+
+	// 创建与查询知识库。
+	base, err := app.KBCreateBase("产品手册", "内部文档库", 200, 40)
+	if err != nil {
+		t.Fatalf("KBCreateBase() error = %v", err)
+	}
+	if base.ID == "" || base.Name != "产品手册" || base.Description != "内部文档库" {
+		t.Fatalf("unexpected created base: %+v", base)
+	}
+
+	bases, err := app.KBListBases()
+	if err != nil {
+		t.Fatalf("KBListBases() error = %v", err)
+	}
+	if len(bases) != 1 || bases[0].ID != base.ID {
+		t.Fatalf("unexpected KBListBases(): %+v", bases)
+	}
+
+	// 重命名知识库。
+	renamed, err := app.KBRenameBase(base.ID, "运维手册", "更新后的描述")
+	if err != nil {
+		t.Fatalf("KBRenameBase() error = %v", err)
+	}
+	if renamed.Name != "运维手册" || renamed.Description != "更新后的描述" {
+		t.Fatalf("unexpected renamed base: %+v", renamed)
+	}
+
+	// 导入临时文本文件（未安装 kb-venv 时自动降级为 BM25）。
+	docPath := filepath.Join(home, "deploy.txt")
+	docContent := "MLX 工作台支持 Apple Silicon 统一内存本地微调，并可通过知识库关键词索引快速检索运维部署步骤。"
+	if err := os.WriteFile(docPath, []byte(docContent), 0o600); err != nil {
+		t.Fatalf("write temp doc failed: %v", err)
+	}
+	importRes, err := app.KBImportDocuments(base.ID, []string{docPath})
+	if err != nil {
+		t.Fatalf("KBImportDocuments() error = %v", err)
+	}
+	if len(importRes.Documents) != 1 {
+		t.Fatalf("expected 1 imported document, got %+v", importRes)
+	}
+	doc := importRes.Documents[0]
+	if doc.FileName != "deploy.txt" || doc.ChunkCount == 0 || doc.Status != "partial" {
+		t.Fatalf("unexpected imported doc: %+v", doc)
+	}
+	if len(importRes.Warnings) == 0 {
+		t.Fatalf("expected BM25 fallback warning when kb-venv is absent")
+	}
+
+	docs, err := app.KBListDocuments(base.ID)
+	if err != nil {
+		t.Fatalf("KBListDocuments() error = %v", err)
+	}
+	if len(docs) != 1 || docs[0].ID != doc.ID {
+		t.Fatalf("unexpected KBListDocuments(): %+v", docs)
+	}
+
+	// 检索应回退 BM25 并命中导入内容。
+	searchRes, err := app.KBSearch(base.ID, "运维部署步骤", 4)
+	if err != nil {
+		t.Fatalf("KBSearch() error = %v", err)
+	}
+	if searchRes.Mode != "bm25" || len(searchRes.Citations) == 0 {
+		t.Fatalf("expected bm25 citations, got %+v", searchRes)
+	}
+	if searchRes.Citations[0].DocID != doc.ID || searchRes.Citations[0].DocName != "deploy.txt" {
+		t.Fatalf("unexpected top citation: %+v", searchRes.Citations[0])
+	}
+
+	// 删除单条文档应清理对应切片。
+	if err := app.KBDeleteDocument(doc.ID); err != nil {
+		t.Fatalf("KBDeleteDocument() error = %v", err)
+	}
+	docsAfterDelete, err := app.KBListDocuments(base.ID)
+	if err != nil {
+		t.Fatalf("KBListDocuments() after delete error = %v", err)
+	}
+	if len(docsAfterDelete) != 0 {
+		t.Fatalf("expected 0 docs after delete, got %+v", docsAfterDelete)
+	}
+	var chunkCount int
+	if err := app.db.SQL().QueryRow(`SELECT COUNT(*) FROM kb_chunks WHERE kb_id = ?`, base.ID).Scan(&chunkCount); err != nil {
+		t.Fatalf("count chunks failed: %v", err)
+	}
+	if chunkCount != 0 {
+		t.Fatalf("expected 0 chunks after doc delete, got %d", chunkCount)
+	}
+
+	// 重新导入后删除知识库，验证外键级联清理。
+	if _, err := app.KBImportDocuments(base.ID, []string{docPath}); err != nil {
+		t.Fatalf("re-import KBImportDocuments() error = %v", err)
+	}
+	if err := app.KBDeleteBase(base.ID); err != nil {
+		t.Fatalf("KBDeleteBase() error = %v", err)
+	}
+	basesAfterDelete, err := app.KBListBases()
+	if err != nil {
+		t.Fatalf("KBListBases() after delete error = %v", err)
+	}
+	if basesAfterDelete == nil || len(basesAfterDelete) != 0 {
+		t.Fatalf("expected empty non-nil bases after delete, got %#v", basesAfterDelete)
+	}
+	var cascadeDocs, cascadeChunks int
+	if err := app.db.SQL().QueryRow(`SELECT COUNT(*) FROM kb_documents WHERE kb_id = ?`, base.ID).Scan(&cascadeDocs); err != nil {
+		t.Fatalf("count cascade docs failed: %v", err)
+	}
+	if err := app.db.SQL().QueryRow(`SELECT COUNT(*) FROM kb_chunks WHERE kb_id = ?`, base.ID).Scan(&cascadeChunks); err != nil {
+		t.Fatalf("count cascade chunks failed: %v", err)
+	}
+	if cascadeDocs != 0 || cascadeChunks != 0 {
+		t.Fatalf("expected cascade delete to remove docs & chunks, got docs=%d chunks=%d", cascadeDocs, cascadeChunks)
+	}
 }
 
 func TestInitWithPathsRecoversStaleRunningRows(t *testing.T) {

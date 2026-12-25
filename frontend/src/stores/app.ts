@@ -19,6 +19,7 @@ export type WorkbenchRoute =
   | 'train'
   | 'adapters'
   | 'export'
+  | 'kb'
   | 'server'
   | 'chat'
   | 'settings'

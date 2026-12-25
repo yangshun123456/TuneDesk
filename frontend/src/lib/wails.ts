@@ -5,6 +5,7 @@ import type {
   config,
   dataset,
   env,
+  kb,
   main,
   model,
   server,
@@ -240,8 +241,14 @@ export type ServerConfig = server.ServerConfig
 export type ServerStatus = server.Status
 export type CodeSnippets = server.CodeSnippets
 export type ChatSession = server.ChatSession
-export type ChatMessage = server.ChatMessage
+export type ChatMessage = Omit<server.ChatMessage, 'convertValues'>
 export type ChatRequest = server.ChatRequest
+export type KBBase = kb.KBBase
+export type KBDocument = kb.KBDocument
+export type Citation = kb.Citation
+export type SearchResult = Omit<kb.SearchResult, 'convertValues'>
+export type BackfillResult = kb.BackfillResult
+export type ImportDocResult = Omit<kb.ImportDocResult, 'convertValues'>
 
 // 事件负载类型定义。
 export interface TaskProgressPayload {
@@ -309,6 +316,9 @@ export const wailsApi = {
       call(() => WailsApp.EnvInstallMLX(pypiMirror, upgrade)),
     installGGUF: (pypiMirror: string, convertScriptPath: string): Promise<void> =>
       call(() => WailsApp.EnvInstallGGUF(pypiMirror, convertScriptPath)),
+    installKB: (pypiMirror: string): Promise<void> =>
+      call(() => WailsApp.EnvInstallKB(pypiMirror)),
+    downloadKBModel: (): Promise<void> => call(() => WailsApp.EnvDownloadKBModel()),
     exportDiagnostics: (destPath: string): Promise<void> =>
       call(() => WailsApp.EnvExportDiagnostics(destPath)),
   },
@@ -325,6 +335,8 @@ export const wailsApi = {
     selectDirectory: (title: string): Promise<string> => call(() => WailsApp.SelectDirectory(title)),
     selectFile: (title: string, patterns: string[] = []): Promise<string> =>
       call(() => WailsApp.SelectFile(title, patterns)),
+    selectFiles: (title: string, patterns: string[] = []): Promise<string[]> =>
+      call(() => WailsApp.SelectFiles(title, patterns)),
     saveFile: (title: string, defaultFilename: string, patterns: string[] = []): Promise<string> =>
       call(() => WailsApp.SaveFile(title, defaultFilename, patterns)),
   },
@@ -454,6 +466,29 @@ export const wailsApi = {
     importToOllama: (modelName: string, modelfilePath: string): Promise<void> =>
       call(() => WailsApp.ExportImportToOllama(modelName, modelfilePath)),
     listJobs: (): Promise<ExportJobRecord[]> => call(() => WailsApp.ExportListJobs()),
+  },
+
+  kb: {
+    createBase: (
+      name: string,
+      description: string,
+      chunkSize = 0,
+      chunkOverlap = 0,
+    ): Promise<KBBase> =>
+      call(() => WailsApp.KBCreateBase(name, description, chunkSize, chunkOverlap)),
+    listBases: (): Promise<KBBase[]> => call(() => WailsApp.KBListBases()),
+    renameBase: (id: string, name: string, description: string): Promise<KBBase> =>
+      call(() => WailsApp.KBRenameBase(id, name, description)),
+    deleteBase: (id: string): Promise<void> => call(() => WailsApp.KBDeleteBase(id)),
+    importDocuments: (kbId: string, filePaths: string[]): Promise<ImportDocResult> =>
+      call(() => WailsApp.KBImportDocuments(kbId, filePaths)),
+    listDocuments: (kbId: string): Promise<KBDocument[]> =>
+      call(() => WailsApp.KBListDocuments(kbId)),
+    deleteDocument: (docId: string): Promise<void> => call(() => WailsApp.KBDeleteDocument(docId)),
+    backfillEmbeddings: (kbId: string): Promise<BackfillResult> =>
+      call(() => WailsApp.KBBackfillEmbeddings(kbId)),
+    search: (kbId: string, query: string, topK = 4): Promise<SearchResult> =>
+      call(() => WailsApp.KBSearch(kbId, query, topK)),
   },
 
   server: {

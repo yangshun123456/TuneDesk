@@ -118,12 +118,20 @@ export function EnvDetect() {
   return window['go']['main']['App']['EnvDetect']();
 }
 
+export function EnvDownloadKBModel() {
+  return window['go']['main']['App']['EnvDownloadKBModel']();
+}
+
 export function EnvExportDiagnostics(arg1) {
   return window['go']['main']['App']['EnvExportDiagnostics'](arg1);
 }
 
 export function EnvInstallGGUF(arg1, arg2) {
   return window['go']['main']['App']['EnvInstallGGUF'](arg1, arg2);
+}
+
+export function EnvInstallKB(arg1) {
+  return window['go']['main']['App']['EnvInstallKB'](arg1);
 }
 
 export function EnvInstallMLX(arg1, arg2) {
@@ -156,6 +164,42 @@ export function InitError() {
 
 export function InitWithPaths(arg1) {
   return window['go']['main']['App']['InitWithPaths'](arg1);
+}
+
+export function KBBackfillEmbeddings(arg1) {
+  return window['go']['main']['App']['KBBackfillEmbeddings'](arg1);
+}
+
+export function KBCreateBase(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['KBCreateBase'](arg1, arg2, arg3, arg4);
+}
+
+export function KBDeleteBase(arg1) {
+  return window['go']['main']['App']['KBDeleteBase'](arg1);
+}
+
+export function KBDeleteDocument(arg1) {
+  return window['go']['main']['App']['KBDeleteDocument'](arg1);
+}
+
+export function KBImportDocuments(arg1, arg2) {
+  return window['go']['main']['App']['KBImportDocuments'](arg1, arg2);
+}
+
+export function KBListBases() {
+  return window['go']['main']['App']['KBListBases']();
+}
+
+export function KBListDocuments(arg1) {
+  return window['go']['main']['App']['KBListDocuments'](arg1);
+}
+
+export function KBRenameBase(arg1, arg2, arg3) {
+  return window['go']['main']['App']['KBRenameBase'](arg1, arg2, arg3);
+}
+
+export function KBSearch(arg1, arg2, arg3) {
+  return window['go']['main']['App']['KBSearch'](arg1, arg2, arg3);
 }
 
 export function ModelCancelDownload(arg1) {
@@ -204,6 +248,10 @@ export function SelectDirectory(arg1) {
 
 export function SelectFile(arg1, arg2) {
   return window['go']['main']['App']['SelectFile'](arg1, arg2);
+}
+
+export function SelectFiles(arg1, arg2) {
+  return window['go']['main']['App']['SelectFiles'](arg1, arg2);
 }
 
 export function ServerSnippets() {
