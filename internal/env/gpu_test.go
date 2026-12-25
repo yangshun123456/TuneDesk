@@ -247,6 +247,44 @@ func TestSelectGPUAndProvider_HybridLaptop(t *testing.T) {
 			t.Fatalf("got (%+v, %q), want index 0 / directml", sel, provider)
 		}
 	})
+
+	t.Run("manual rocm override prefers whitelisted AMD GPU when available", func(t *testing.T) {
+		gpus := []GPUInfo{
+			{Index: 0, Name: "AMD Radeon RX 6750 GRE 12GB", Vendor: "amd", ArchTag: "gfx1031", VRAMBytes: 12 * gib, IsDiscrete: true, RecommendedProvider: "directml"},
+			{Index: 1, Name: "AMD Radeon RX 7900 XTX", Vendor: "amd", ArchTag: "gfx1100", VRAMBytes: 24 * gib, IsDiscrete: true, RecommendedProvider: "rocm"},
+		}
+		sel, provider := SelectGPUAndProvider(gpus, "rocm", -1)
+		if sel == nil || sel.Name != "AMD Radeon RX 7900 XTX" || provider != "rocm" {
+			t.Fatalf("got (%+v, %q), want RX 7900 XTX / rocm", sel, provider)
+		}
+		caps := BuildCapabilities("windows", provider, false, sel)
+		joined := strings.Join(caps.Warnings, "\n")
+		if strings.Contains(joined, "不在 AMD 官方 Windows ROCm 支持白名单内") {
+			t.Fatalf("unexpected non-whitelisted warning for RX 7900 XTX: %v", caps.Warnings)
+		}
+	})
+
+	t.Run("manual rocm override on Win10 RX 6750 GRE warns outside whitelist", func(t *testing.T) {
+		gpus := ParseWin32VideoJSON(`{
+  "Name": "AMD Radeon RX 6750 GRE 12GB",
+  "AdapterRAM": 4293918720,
+  "RegistryVRAMBytes": 12884901888,
+  "PNPDeviceID": "PCI\\VEN_1002&DEV_73DF"
+}`, "Windows 10.0.19045")
+		for _, prefIdx := range []int{-1, 0} {
+			sel, provider := SelectGPUAndProvider(gpus, "rocm", prefIdx)
+			if sel == nil || sel.Name != "AMD Radeon RX 6750 GRE 12GB" || provider != "rocm" {
+				t.Fatalf("prefIdx=%d: got (%+v, %q), want RX 6750 GRE / rocm", prefIdx, sel, provider)
+			}
+			caps := BuildCapabilities("windows", provider, false, sel)
+			joined := strings.Join(caps.Warnings, "\n")
+			for _, kw := range []string{"不在 AMD 官方 Windows ROCm 支持白名单内", "DirectML", "Ubuntu 原生 ROCm"} {
+				if !strings.Contains(joined, kw) {
+					t.Fatalf("prefIdx=%d: warnings %v missing %q", prefIdx, caps.Warnings, kw)
+				}
+			}
+		}
+	})
 }
 
 func TestBuildCapabilitiesMatrix(t *testing.T) {
@@ -382,6 +420,14 @@ func TestBuildCapabilitiesMatrix(t *testing.T) {
 		joined := strings.Join(got.Warnings, "\n")
 		if !strings.Contains(joined, "显存") {
 			t.Fatalf("expected VRAM uncertainty warning, got %v", got.Warnings)
+		}
+	})
+
+	t.Run("windows rocm with nil selected warns outside whitelist", func(t *testing.T) {
+		got := BuildCapabilities("windows", "rocm", false, nil)
+		joined := strings.Join(got.Warnings, "\n")
+		if !strings.Contains(joined, "不在 AMD 官方 Windows ROCm 支持白名单内") {
+			t.Fatalf("expected non-whitelisted ROCm warning for nil selected GPU, got %v", got.Warnings)
 		}
 	})
 }

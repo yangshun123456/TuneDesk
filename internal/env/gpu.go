@@ -415,6 +415,21 @@ func SelectGPUAndProvider(gpus []GPUInfo, preferredProvider string, preferredInd
 			cp := gpus[bestIdx]
 			return &cp, pref
 		}
+		if pref == "rocm" {
+			// 无官方白名单 ROCm 显卡时，保留非白名单 AMD 显卡供显式覆盖，由 BuildCapabilities 输出风险告警。
+			for i := range gpus {
+				if gpus[i].Vendor != "amd" {
+					continue
+				}
+				if bestIdx < 0 || isBetterGPU(gpus[i], gpus[bestIdx], pref) {
+					bestIdx = i
+				}
+			}
+			if bestIdx >= 0 {
+				cp := gpus[bestIdx]
+				return &cp, pref
+			}
+		}
 		return nil, pref
 	}
 
@@ -508,6 +523,11 @@ func BuildCapabilities(goos, provider string, experimentalQLoRA bool, selected *
 			caps.Warnings = append(caps.Warnings, "已开启 AMD ROCm 实验性 QLoRA，如遇兼容性问题请改用 BF16/FP16 LoRA。")
 		} else {
 			caps.Warnings = append(caps.Warnings, "AMD Windows ROCm 默认关闭 QLoRA 与 DoRA；如安装受上游版本影响，可在设置中覆盖 PyTorch 索引源。")
+		}
+		if goos == "windows" && (selected == nil || selected.Vendor != "amd" || selected.RecommendedProvider != "rocm") {
+			caps.Warnings = append([]string{
+				"当前显卡或操作系统不在 AMD 官方 Windows ROCm 支持白名单内，强行使用 ROCm 可能无法安装或运行失败；建议改用 DirectML 轻量兜底或 Ubuntu 原生 ROCm。",
+			}, caps.Warnings...)
 		}
 	case "directml":
 		caps = BackendCapabilities{
@@ -810,6 +830,9 @@ func gpuPriorityScore(g GPUInfo) int {
 }
 
 func matchesPreferredProvider(g GPUInfo, pref string) bool {
+	if pref == "rocm" {
+		return g.Vendor == "amd" && g.RecommendedProvider == "rocm"
+	}
 	if g.RecommendedProvider == pref {
 		return true
 	}
@@ -818,8 +841,6 @@ func matchesPreferredProvider(g GPUInfo, pref string) bool {
 		return g.Vendor == "nvidia"
 	case "xpu":
 		return g.Vendor == "intel"
-	case "rocm":
-		return g.Vendor == "amd"
 	case "directml":
 		return g.Vendor == "amd" || g.Vendor == "nvidia" || g.Vendor == "intel"
 	default:
