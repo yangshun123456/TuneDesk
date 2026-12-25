@@ -78,8 +78,15 @@ func (t TargetFormat) QuantizeLevel() string {
 	}
 }
 
-// BuildPlan 根据模型架构、量化位数、磁盘体积、目标格式及依赖就绪状态生成 GGUF 导出计划。
+// BuildPlan 使用默认 MLX 后端根据模型架构、量化位数、磁盘体积、目标格式及依赖就绪状态生成 GGUF 导出计划。
 func BuildPlan(modelType string, quantBits int, modelSizeBytes int64, target TargetFormat, llamaReady, ggufVenvReady bool) Plan {
+	return BuildPlanForBackend("mlx", modelType, quantBits, modelSizeBytes, target, llamaReady, ggufVenvReady)
+}
+
+// BuildPlanForBackend 根据运行后端（"mlx"|"torch"）、模型架构、量化位数、磁盘体积、目标格式及依赖就绪状态生成 GGUF 导出计划。
+// 在 "torch"（Windows）后端下始终选择 RouteLlamaCPP，绝不使用 mlx_lm 原生 RouteNativeF16。
+func BuildPlanForBackend(backend, modelType string, quantBits int, modelSizeBytes int64, target TargetFormat, llamaReady, ggufVenvReady bool) Plan {
+	isTorch := strings.EqualFold(strings.TrimSpace(backend), "torch")
 	normalizedTarget := NormalizeTargetFormat(target)
 	if normalizedTarget == "" {
 		normalizedTarget = TargetF16
@@ -88,7 +95,7 @@ func BuildPlan(modelType string, quantBits int, modelSizeBytes int64, target Tar
 		modelSizeBytes = 0
 	}
 
-	isNativeArch := model.IsNativeGGUFModelType(modelType)
+	isNativeArch := !isTorch && model.IsNativeGGUFModelType(modelType)
 	route := RouteLlamaCPP
 	if isNativeArch && normalizedTarget == TargetF16 {
 		route = RouteNativeF16
@@ -124,7 +131,9 @@ func BuildPlan(modelType string, quantBits int, modelSizeBytes int64, target Tar
 	warnings := make([]string, 0)
 
 	if route == RouteLlamaCPP {
-		if !isNativeArch {
+		if isTorch {
+			warnings = append(warnings, "当前后端（PyTorch/Windows）统一使用 llama.cpp 通用路径导出 GGUF。")
+		} else if !isNativeArch {
 			warnings = append(warnings, fmt.Sprintf("模型架构 %q 不支持 mlx_lm 原生 --export-gguf，已自动切换至 llama.cpp 通用转换路径。", strings.TrimSpace(modelType)))
 		} else if normalizedTarget != TargetF16 {
 			warnings = append(warnings, fmt.Sprintf("目标格式 %s 需经由 llama.cpp（llama-quantize）量化生成，已自动切换至通用转换路径。", strings.ToUpper(string(normalizedTarget))))
@@ -136,10 +145,18 @@ func BuildPlan(modelType string, quantBits int, modelSizeBytes int64, target Tar
 	}
 
 	if needsLlama && !llamaReady {
-		warnings = append(warnings, "未检测到完整的 llama.cpp 转换工具（convert_hf_to_gguf.py / llama-quantize），请先执行 brew install llama.cpp 或在设置中指定本地目录。")
+		if isTorch {
+			warnings = append(warnings, "未检测到完整的 llama.cpp 转换工具（convert_hf_to_gguf.py / llama-quantize.exe），请前往「环境设置」点击「补齐 GGUF 依赖」或在设置中指定本地 llama.cpp 目录。")
+		} else {
+			warnings = append(warnings, "未检测到完整的 llama.cpp 转换工具（convert_hf_to_gguf.py / llama-quantize），请先执行 brew install llama.cpp 或在设置中指定本地目录。")
+		}
 	}
 	if needsGGUF && !ggufVenvReady {
-		warnings = append(warnings, "独立 GGUF 转换环境（gguf-venv）尚未就绪，请先前往「环境设置」安装 GGUF 转换依赖。")
+		if isTorch {
+			warnings = append(warnings, "torch-venv 尚未补齐 GGUF 转换依赖，请先前往「环境设置」点击「补齐 GGUF 依赖」。")
+		} else {
+			warnings = append(warnings, "独立 GGUF 转换环境（gguf-venv）尚未就绪，请先前往「环境设置」安装 GGUF 转换依赖。")
+		}
 	}
 
 	return Plan{

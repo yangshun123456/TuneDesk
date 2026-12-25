@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,7 @@ import (
 	"mlx-workbench/internal/errorsx"
 	"mlx-workbench/internal/sysmon"
 	"mlx-workbench/internal/task"
+	"mlx-workbench/python"
 )
 
 const (
@@ -88,10 +91,18 @@ type Service struct {
 	envSvc   *env.Service
 
 	// 测试注入钩子，默认使用真实系统实现。
-	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
-	freeDiskFn   func(path string) (int64, error)
-	detectEnvFn  func(ctx context.Context) (env.Status, error)
-	lookPathFn   func(file string) (string, error)
+	runProcessFn    func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	freeDiskFn      func(path string) (int64, error)
+	detectEnvFn     func(ctx context.Context) (env.Status, error)
+	lookPathFn      func(file string) (string, error)
+	backendFn       func() string
+	runtimePythonFn func() string
+}
+
+type fuseHelperEvent struct {
+	Event    string  `json:"event"`
+	Progress float64 `json:"progress"`
+	Message  string  `json:"message"`
 }
 
 // NewService 创建 GGUF 导出服务实例。
@@ -129,7 +140,8 @@ func (s *Service) PreviewPlan(req ExportRequest) (Plan, error) {
 		return Plan{}, err
 	}
 	llamaReady := isLlamaReadyForTarget(st, target)
-	plan := BuildPlan(base.ModelType, base.QuantBits, base.SizeBytes, target, llamaReady, st.GGUFVenvReady)
+	backend := s.backendFromStatus(st)
+	plan := BuildPlanForBackend(backend, base.ModelType, base.QuantBits, base.SizeBytes, target, llamaReady, st.GGUFVenvReady)
 
 	outDir, err := s.resolveOutDir(req.OutputDir)
 	if err == nil {
@@ -192,7 +204,9 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 		return "", err
 	}
 	llamaReady := isLlamaReadyForTarget(st, target)
-	plan := BuildPlan(base.ModelType, base.QuantBits, base.SizeBytes, target, llamaReady, st.GGUFVenvReady)
+	backend := s.backendFromStatus(st)
+	isTorch := backend == "torch"
+	plan := BuildPlanForBackend(backend, base.ModelType, base.QuantBits, base.SizeBytes, target, llamaReady, st.GGUFVenvReady)
 
 	outDir, err := s.resolveOutDir(req.OutputDir)
 	if err != nil {
@@ -207,29 +221,55 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 	}
 
 	needsFuse := (plan.Route == RouteNativeF16) || hasAdapter || base.QuantBits > 0
-	var mlxPython, ggufPython string
+	var (
+		fusePython string
+		ggufPython string
+		fuseScript string
+	)
 	if needsFuse {
-		mlxPython, err = s.requireMLXPython()
+		if isTorch {
+			fusePython, err = s.requireTorchPython()
+		} else {
+			fusePython, err = s.requireMLXPython()
+		}
 		if err != nil {
 			return "", err
 		}
 	}
 	if plan.Route == RouteLlamaCPP {
 		if !isRegularFile(st.ConvertScriptPath) {
+			msg := "未找到 llama.cpp 转换脚本（convert_hf_to_gguf.py）：请先运行 brew install llama.cpp 或在设置中指定本地 llama.cpp 目录。"
+			if isTorch {
+				msg = "未找到 llama.cpp 转换脚本（convert_hf_to_gguf.py）：请前往「环境设置」点击「补齐 GGUF 依赖」自动下载，或在设置中指定本地 llama.cpp 目录。"
+			}
 			return "", errorsx.New(
 				errorsx.CodeMissingLlamaCPP,
-				"未找到 llama.cpp 转换脚本（convert_hf_to_gguf.py）：请先运行 brew install llama.cpp 或在设置中指定本地 llama.cpp 目录。",
+				msg,
 				"convert_hf_to_gguf.py not found: "+st.ConvertScriptPath,
 			)
 		}
 		if target != TargetF16 && !isExecutableFile(st.LlamaQuantizePath) {
+			msg := "未找到 llama-quantize 可执行文件：量化 GGUF 导出依赖 llama.cpp，请先运行 brew install llama.cpp 或在设置中指定本地目录。"
+			if isTorch {
+				msg = "未找到 llama-quantize.exe 可执行文件：量化 GGUF 导出依赖 Windows 版 llama.cpp，请前往「环境设置」点击「补齐 GGUF 依赖」或下载官方 Windows 发行包并在设置中指定本地目录。"
+			}
 			return "", errorsx.New(
 				errorsx.CodeMissingLlamaCPP,
-				"未找到 llama-quantize 可执行文件：量化 GGUF 导出依赖 llama.cpp，请先运行 brew install llama.cpp 或在设置中指定本地目录。",
+				msg,
 				"llama-quantize not found or not executable: "+st.LlamaQuantizePath,
 			)
 		}
-		ggufPython, err = s.requireGGUFPython(st.GGUFVenvReady)
+		if isTorch {
+			ggufPython, err = s.requireTorchGGUFPython(st.GGUFVenvReady)
+		} else {
+			ggufPython, err = s.requireGGUFPython(st.GGUFVenvReady)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if isTorch && needsFuse {
+		fuseScript, err = s.ensureTorchFuseHelperScript()
 		if err != nil {
 			return "", err
 		}
@@ -358,9 +398,9 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 			)
 
 			tracker.update(0.05, "正在通过 mlx_lm.fuse 原生导出 F16 GGUF...")
-			s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s", mlxPython, strings.Join(args, " ")))
+			s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s", fusePython, strings.Join(args, " ")))
 			captured, runErr := s.runStageCommand(exportCtx, runFn, task.ProcessSpec{
-				Cmd:  mlxPython,
+				Cmd:  fusePython,
 				Args: args,
 				Env:  hfEnv,
 			}, taskID, tracker, 0.05, 0.95, "原生导出 F16 GGUF")
@@ -397,22 +437,34 @@ func (s *Service) StartExport(ctx context.Context, req ExportRequest) (string, e
 				failOrStop(fmt.Errorf("创建临时 FP16 目录失败: %w", mkErr), nil, "准备临时目录")
 				return
 			}
-			fuseArgs := []string{
-				"-m", "mlx_lm.fuse",
-				"--model", base.LocalPath,
+			var fuseArgs []string
+			if isTorch {
+				fuseArgs = []string{
+					fuseScript,
+					"--model", base.LocalPath,
+				}
+				if hasAdapter {
+					fuseArgs = append(fuseArgs, "--adapter-path", stagedDir)
+				}
+				fuseArgs = append(fuseArgs, "--save-path", tempHFDir)
+			} else {
+				fuseArgs = []string{
+					"-m", "mlx_lm.fuse",
+					"--model", base.LocalPath,
+				}
+				if hasAdapter {
+					fuseArgs = append(fuseArgs, "--adapter-path", stagedDir)
+				}
+				if plan.NeedsDequantize {
+					fuseArgs = append(fuseArgs, "--dequantize")
+				}
+				fuseArgs = append(fuseArgs, "--save-path", tempHFDir)
 			}
-			if hasAdapter {
-				fuseArgs = append(fuseArgs, "--adapter-path", stagedDir)
-			}
-			if plan.NeedsDequantize {
-				fuseArgs = append(fuseArgs, "--dequantize")
-			}
-			fuseArgs = append(fuseArgs, "--save-path", tempHFDir)
 
 			tracker.update(0.05, "正在融合/准备 FP16 中间权重（0–35%）...")
-			s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s", mlxPython, strings.Join(fuseArgs, " ")))
+			s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s", fusePython, strings.Join(fuseArgs, " ")))
 			captured, runErr := s.runStageCommand(exportCtx, runFn, task.ProcessSpec{
-				Cmd:  mlxPython,
+				Cmd:  fusePython,
 				Args: fuseArgs,
 				Env:  hfEnv,
 			}, taskID, tracker, 0.05, 0.35, "融合/反量化权重")
@@ -660,11 +712,37 @@ func (s *Service) runStageCommand(
 	var (
 		mu       sync.Mutex
 		captured []string
+		jsonErr  string
 	)
 	err := runFn(ctx, spec, func(stream, line string) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			return
+		}
+		if stream == "stdout" && strings.HasPrefix(trimmed, "{") {
+			var ev fuseHelperEvent
+			if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.Event != "" {
+				switch ev.Event {
+				case "progress":
+					if ev.Progress >= 0 && ev.Progress <= 1 {
+						val := startProgress + (endProgress-startProgress)*ev.Progress
+						msg := ev.Message
+						if msg == "" {
+							msg = stageLabel
+						}
+						tracker.update(val, msg)
+					}
+					if ev.Message != "" {
+						s.logLine(taskID, stream, ev.Message)
+					}
+				case "error":
+					mu.Lock()
+					jsonErr = ev.Message
+					captured = appendTail(captured, ev.Message, maxCapturedErrLines)
+					mu.Unlock()
+				}
+				return
+			}
 		}
 		mu.Lock()
 		captured = appendTail(captured, trimmed, maxCapturedErrLines)
@@ -677,7 +755,11 @@ func (s *Service) runStageCommand(
 	})
 	mu.Lock()
 	tail := append([]string(nil), captured...)
+	jErr := jsonErr
 	mu.Unlock()
+	if err == nil && jErr != "" {
+		err = errors.New(jErr)
+	}
 	return tail, err
 }
 
@@ -736,6 +818,64 @@ func (s *Service) detectEnv(ctx context.Context) (env.Status, error) {
 		return s.envSvc.Detect(ctx)
 	}
 	return env.Status{}, nil
+}
+
+func (s *Service) backendFromStatus(st env.Status) string {
+	if s.backendFn != nil {
+		return strings.ToLower(strings.TrimSpace(s.backendFn()))
+	}
+	if b := strings.ToLower(strings.TrimSpace(st.Backend)); b != "" {
+		return b
+	}
+	if s.envSvc != nil {
+		return strings.ToLower(strings.TrimSpace(s.envSvc.Backend()))
+	}
+	return "mlx"
+}
+
+func (s *Service) requireTorchPython() (string, error) {
+	var pyPath string
+	if s.runtimePythonFn != nil {
+		pyPath = s.runtimePythonFn()
+	} else if s.envSvc != nil {
+		pyPath = s.envSvc.TorchPythonPath()
+	} else {
+		pyPath = env.VenvPythonPathForOS(runtime.GOOS, s.paths.TorchVenvDir)
+	}
+	if !isExecutableFile(pyPath) {
+		return "", errorsx.New(
+			"torch_env_missing",
+			"PyTorch 运行环境（torch-venv）尚未就绪：请先前往「环境设置」完成运行时虚拟环境安装后重试。",
+			"python not found or not executable: "+pyPath,
+		)
+	}
+	return pyPath, nil
+}
+
+func (s *Service) requireTorchGGUFPython(ggufVenvReady bool) (string, error) {
+	pyPath, err := s.requireTorchPython()
+	if err != nil {
+		return "", err
+	}
+	if !ggufVenvReady {
+		return "", errorsx.New(
+			"gguf_env_missing",
+			"torch-venv 尚未补齐 GGUF 转换依赖：请先前往「环境设置」点击「补齐 GGUF 依赖」后重试。",
+			fmt.Sprintf("ggufVenvReady=%v python=%s", ggufVenvReady, pyPath),
+		)
+	}
+	return pyPath, nil
+}
+
+func (s *Service) ensureTorchFuseHelperScript() (string, error) {
+	scriptPath := filepath.Join(s.paths.ScriptsDir, "torch_fuse_helper.py")
+	if info, err := os.Stat(scriptPath); err == nil && info.Mode().IsRegular() {
+		return scriptPath, nil
+	}
+	if err := python.SyncScripts(s.paths.ScriptsDir); err != nil {
+		return "", fmt.Errorf("同步 torch_fuse_helper.py 失败: %w", err)
+	}
+	return scriptPath, nil
 }
 
 func (s *Service) requireMLXPython() (string, error) {
@@ -963,11 +1103,7 @@ func isRegularFile(path string) bool {
 }
 
 func isExecutableFile(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
-	fi, err := os.Stat(path)
-	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+	return env.IsExecutableFileForOS(runtime.GOOS, path)
 }
 
 func isCanceledErr(ctx context.Context, err error) bool {

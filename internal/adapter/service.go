@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,13 +35,19 @@ const (
 	// StageAdapter 表示基座模型进程已退出释放后，正在执行基座 + LoRA Adapter 推理（第 2 阶段）。
 	StageAdapter = "adapter"
 
-	finalAdapterFilename = "adapters.safetensors"
-	adapterConfigName    = "adapter_config.json"
-	defaultMaxTokens     = 512
-	maxCapturedErrLines  = 80
+	finalAdapterFilename    = "adapters.safetensors"
+	peftSafetensorsFilename = "adapter_model.safetensors"
+	peftBinFilename         = "adapter_model.bin"
+	peftCheckpointsDirName  = "checkpoints"
+	adapterConfigName       = "adapter_config.json"
+	defaultMaxTokens        = 512
+	maxCapturedErrLines     = 80
 )
 
-var reStepCheckpoint = regexp.MustCompile(`^(\d+)_adapters\.safetensors$`)
+var (
+	reStepCheckpoint     = regexp.MustCompile(`^(\d+)_adapters\.safetensors$`)
+	rePEFTStepCheckpoint = regexp.MustCompile(`^step-(\d+)$`)
+)
 
 // CheckpointInfo 描述单个 LoRA 检查点权重文件信息。
 type CheckpointInfo struct {
@@ -58,6 +67,7 @@ type AdapterRecord struct {
 	BaseModelName  string           `json:"base_model_name"`
 	AdapterPath    string           `json:"adapter_path"`
 	BestCheckpoint string           `json:"best_checkpoint"`
+	Format         string           `json:"format"`
 	Notes          string           `json:"notes"`
 	SizeBytes      int64            `json:"size_bytes"`
 	Checkpoints    []CheckpointInfo `json:"checkpoints"`
@@ -106,6 +116,20 @@ type compareHelperEvent struct {
 	Message    string  `json:"message"`
 }
 
+type fuseHelperEvent struct {
+	Event    string  `json:"event"`
+	Progress float64 `json:"progress"`
+	Message  string  `json:"message"`
+}
+
+type checkpointRef struct {
+	format      string // "mlx" | "peft"
+	normName    string
+	stepDirName string
+	isFinal     bool
+	isStepDir   bool
+}
+
 type rawModelConfig struct {
 	ModelType          string `json:"model_type"`
 	Quantization       *quantBlock
@@ -125,8 +149,11 @@ type Service struct {
 	envSvc   *env.Service
 	modelSvc *model.Service
 
-	// 测试注入钩子，默认使用 task.RunProcess。
-	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	// 测试注入钩子，默认使用真实系统实现。
+	runProcessFn    func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	backendFn       func() string
+	detectEnvFn     func(ctx context.Context) (env.Status, error)
+	runtimePythonFn func() string
 }
 
 // NewService 创建 LoRA Adapter 管理与融合服务实例。
@@ -142,10 +169,11 @@ func NewService(paths config.Paths, settings *config.Store, database *db.DB, tas
 	}
 }
 
-// StageCheckpointDir 为 MLX 命令行工具准备 --adapter-path 目录。
-// 若目标为 adapters.safetensors 则直接返回原目录与空清理函数；
-// 若目标为非 final 检查点（如 0000200_adapters.safetensors），则创建仅含 adapter_config.json
-// 与指向目标权重的 adapters.safetensors 软链接的临时目录，调用方负责在结束后执行 cleanup。
+// StageCheckpointDir 为 MLX / PyTorch(PEFT) 工具准备 --adapter-path 目录。
+// MLX：若目标为 adapters.safetensors 则直接返回原目录与空清理函数；若目标为非 final 检查点，
+// 则创建仅含软链接的临时目录（保持 macOS 现有行为）。
+// PEFT：若目标为 checkpoints/step-<N> 目录（或在同时存在 .safetensors 时显式选择 .bin），
+// 则创建临时目录并直接复制 adapter_config.json 与权重文件（避免 Windows POSIX 软链权限问题）。
 func StageCheckpointDir(adapterDir, checkpoint string) (stagedDir string, cleanup func(), err error) {
 	noop := func() {}
 	trimmedDir := strings.TrimSpace(adapterDir)
@@ -163,39 +191,72 @@ func StageCheckpointDir(adapterDir, checkpoint string) (stagedDir string, cleanu
 		return "", noop, errors.New("Adapter 目录不存在或不可访问")
 	}
 
+	targetName := strings.TrimSpace(checkpoint)
+	if targetName == "" {
+		ckpts, _ := scanCheckpoints(absDir)
+		targetName = pickBestCheckpoint(ckpts)
+		if targetName == "" {
+			return "", noop, errors.New("Adapter 目录中缺少有效的权重文件（adapters.safetensors、*_adapters.safetensors、adapter_model.safetensors 或 checkpoints/step-*）")
+		}
+	}
+
+	ref, err := parseCheckpointRef(targetName)
+	if err != nil {
+		return "", noop, err
+	}
+
+	if ref.format == "peft" {
+		if ref.isStepDir {
+			ckptsRoot := filepath.Join(absDir, peftCheckpointsDirName)
+			srcDir := filepath.Join(ckptsRoot, ref.stepDirName)
+			if !isDirectChildOf(srcDir, ckptsRoot) {
+				return "", noop, errorsx.New("invalid_path", "非法的检查点路径：目录不在 Adapter checkpoints 目录内。", targetName)
+			}
+			srcInfo, statErr := os.Stat(srcDir)
+			if statErr != nil || !srcInfo.IsDir() {
+				return "", noop, fmt.Errorf("PEFT 检查点目录不存在或不可访问: %s", ref.normName)
+			}
+			return stagePEFTDirByCopy(srcDir, "")
+		}
+
+		cfgPath := filepath.Join(absDir, adapterConfigName)
+		if !isNonEmptyRegularFile(cfgPath) {
+			return "", noop, errors.New("Adapter 目录缺少有效的 adapter_config.json 文件")
+		}
+		targetPath := filepath.Join(absDir, ref.normName)
+		if !isDirectChildOf(targetPath, absDir) {
+			return "", noop, errorsx.New("invalid_path", "非法的检查点路径：文件不在 Adapter 目录内。", targetName)
+		}
+		if !isNonEmptyRegularFile(targetPath) {
+			return "", noop, fmt.Errorf("检查点文件不存在或为空（0 字节）: %s", ref.normName)
+		}
+		// 若显式要求 .bin 且根目录同时存在 .safetensors，则复制到独立目录避免 PeftModel 优先加载 .safetensors。
+		if ref.normName == peftBinFilename && isNonEmptyRegularFile(filepath.Join(absDir, peftSafetensorsFilename)) {
+			return stagePEFTDirByCopy(absDir, peftBinFilename)
+		}
+		return absDir, noop, nil
+	}
+
 	cfgPath := filepath.Join(absDir, adapterConfigName)
 	cfgInfo, err := os.Stat(cfgPath)
 	if err != nil || !cfgInfo.Mode().IsRegular() || cfgInfo.Size() <= 0 {
 		return "", noop, errors.New("Adapter 目录缺少有效的 adapter_config.json 文件")
 	}
 
-	targetName := strings.TrimSpace(checkpoint)
-	if targetName == "" {
-		ckpts, _ := scanCheckpoints(absDir)
-		targetName = pickBestCheckpoint(ckpts)
-		if targetName == "" {
-			return "", noop, errors.New("Adapter 目录中缺少有效的权重文件（adapters.safetensors 或 *_adapters.safetensors）")
-		}
-	}
-
-	if err := validateCheckpointFilename(targetName); err != nil {
-		return "", noop, err
-	}
-
-	targetPath := filepath.Join(absDir, targetName)
+	targetPath := filepath.Join(absDir, ref.normName)
 	if !isDirectChildOf(targetPath, absDir) {
 		return "", noop, errorsx.New("invalid_path", "非法的检查点路径：文件不在 Adapter 目录内。", targetName)
 	}
 
 	targetInfo, err := os.Stat(targetPath)
 	if err != nil {
-		return "", noop, fmt.Errorf("检查点文件不存在或不可访问: %s", targetName)
+		return "", noop, fmt.Errorf("检查点文件不存在或不可访问: %s", ref.normName)
 	}
 	if !targetInfo.Mode().IsRegular() || targetInfo.Size() <= 0 {
-		return "", noop, fmt.Errorf("检查点文件无效或为空（0 字节）: %s", targetName)
+		return "", noop, fmt.Errorf("检查点文件无效或为空（0 字节）: %s", ref.normName)
 	}
 
-	if targetName == finalAdapterFilename {
+	if ref.normName == finalAdapterFilename {
 		return absDir, noop, nil
 	}
 
@@ -256,6 +317,7 @@ func (s *Service) List() ([]AdapterRecord, error) {
 		ckpts, totalSize := scanCheckpoints(rec.AdapterPath)
 		rec.Checkpoints = ckpts
 		rec.SizeBytes = totalSize
+		rec.Format = detectAdapterFormat(ckpts)
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
@@ -281,14 +343,26 @@ func (s *Service) ImportExternal(name, baseModelID, dirPath, notes string) (Adap
 		return AdapterRecord{}, errors.New("Adapter 目录不存在或不可访问")
 	}
 
-	if err := validateAdapterConfigFile(filepath.Join(absDir, adapterConfigName)); err != nil {
-		return AdapterRecord{}, err
-	}
-
 	ckpts, _ := scanCheckpoints(absDir)
 	bestCkpt := pickBestCheckpoint(ckpts)
+	rootCfgPath := filepath.Join(absDir, adapterConfigName)
+	if _, statErr := os.Stat(rootCfgPath); statErr == nil {
+		if err := validateAdapterConfigFile(rootCfgPath); err != nil {
+			return AdapterRecord{}, err
+		}
+	} else {
+		// 兼容仅包含 checkpoints/step-<N>/ 子目录的 PEFT Adapter。
+		ref, refErr := parseCheckpointRef(bestCkpt)
+		if refErr != nil || ref.format != "peft" || !ref.isStepDir {
+			return AdapterRecord{}, errors.New("外部 Adapter 目录缺少有效的 adapter_config.json 文件")
+		}
+		stepCfg := filepath.Join(absDir, peftCheckpointsDirName, ref.stepDirName, adapterConfigName)
+		if err := validateAdapterConfigFile(stepCfg); err != nil {
+			return AdapterRecord{}, err
+		}
+	}
 	if bestCkpt == "" {
-		return AdapterRecord{}, errors.New("外部 Adapter 目录缺少有效的权重文件（adapters.safetensors 或 *_adapters.safetensors）")
+		return AdapterRecord{}, errors.New("外部 Adapter 目录缺少有效的权重文件（adapters.safetensors、*_adapters.safetensors、adapter_model.safetensors 或 checkpoints/step-*）")
 	}
 
 	trimmedBaseID := strings.TrimSpace(baseModelID)
@@ -358,14 +432,15 @@ func (s *Service) UpdateMeta(id, name, notes string) error {
 	return nil
 }
 
-// DeleteCheckpoint 安全删除指定 Adapter 目录中的单个检查点文件，并在需要时更新 best_checkpoint。
+// DeleteCheckpoint 安全删除指定 Adapter 目录中的单个检查点文件或 PEFT step 目录，并在需要时更新 best_checkpoint。
 func (s *Service) DeleteCheckpoint(id, filename string) error {
 	trimmedID := strings.TrimSpace(id)
 	if trimmedID == "" {
 		return errors.New("Adapter ID 不能为空")
 	}
 	trimmedFile := strings.TrimSpace(filename)
-	if err := validateCheckpointFilename(trimmedFile); err != nil {
+	ref, err := parseCheckpointRef(trimmedFile)
+	if err != nil {
 		return err
 	}
 
@@ -375,27 +450,48 @@ func (s *Service) DeleteCheckpoint(id, filename string) error {
 	}
 
 	cleanDir := filepath.Clean(rec.AdapterPath)
-	target := filepath.Join(cleanDir, trimmedFile)
-	if !isDirectChildOf(target, cleanDir) {
-		return errorsx.New("invalid_path", "拒绝删除 Adapter 目录之外的文件。", trimmedFile)
-	}
-
-	linfo, err := os.Lstat(target)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("检查点文件不存在: %s", trimmedFile)
+	if ref.format == "peft" && ref.isStepDir {
+		ckptsRoot := filepath.Join(cleanDir, peftCheckpointsDirName)
+		target := filepath.Join(ckptsRoot, ref.stepDirName)
+		if !isDirectChildOf(target, ckptsRoot) {
+			return errorsx.New("invalid_path", "拒绝删除 Adapter checkpoints 目录之外的文件。", trimmedFile)
 		}
-		return fmt.Errorf("读取检查点文件信息失败: %w", err)
-	}
-	if linfo.IsDir() {
-		return errorsx.New("invalid_path", "目标路径是目录而非检查点文件。", trimmedFile)
+		linfo, err := os.Lstat(target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("检查点目录不存在: %s", ref.normName)
+			}
+			return fmt.Errorf("读取检查点目录信息失败: %w", err)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+			return errorsx.New("invalid_path", "目标路径不是合法的检查点目录。", trimmedFile)
+		}
+		if err := os.RemoveAll(target); err != nil {
+			return fmt.Errorf("删除检查点目录失败: %w", err)
+		}
+	} else {
+		target := filepath.Join(cleanDir, ref.normName)
+		if !isDirectChildOf(target, cleanDir) {
+			return errorsx.New("invalid_path", "拒绝删除 Adapter 目录之外的文件。", trimmedFile)
+		}
+
+		linfo, err := os.Lstat(target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("检查点文件不存在: %s", ref.normName)
+			}
+			return fmt.Errorf("读取检查点文件信息失败: %w", err)
+		}
+		if linfo.IsDir() {
+			return errorsx.New("invalid_path", "目标路径是目录而非检查点文件。", trimmedFile)
+		}
+
+		if err := os.Remove(target); err != nil {
+			return fmt.Errorf("删除检查点文件失败: %w", err)
+		}
 	}
 
-	if err := os.Remove(target); err != nil {
-		return fmt.Errorf("删除检查点文件失败: %w", err)
-	}
-
-	if rec.BestCheckpoint == trimmedFile {
+	if rec.BestCheckpoint == trimmedFile || rec.BestCheckpoint == ref.normName {
 		ckpts, _ := scanCheckpoints(cleanDir)
 		newBest := pickBestCheckpoint(ckpts)
 		if _, err := s.db.SQL().Exec(
@@ -481,9 +577,24 @@ func (s *Service) CompareBaseVsLoRA(ctx context.Context, req CompareRequest, onS
 	}
 	defer cleanupStage()
 
-	pythonPath, err := s.requireMLXPython()
+	backend := s.backend()
+	pythonPath, err := s.requireRuntimePython(backend)
 	if err != nil {
 		return CompareResult{}, err
+	}
+	var backendFlags []string
+	if backend == "torch" {
+		envStatus, err := s.detectEnv(ctx)
+		if err != nil {
+			return CompareResult{}, err
+		}
+		backendFlags = append(backendFlags, "--backend=torch")
+		if prov := strings.TrimSpace(envStatus.Provider); prov != "" {
+			backendFlags = append(backendFlags, "--provider="+prov)
+		}
+		if envStatus.SelectedGPU != nil && envStatus.SelectedGPU.Index >= 0 {
+			backendFlags = append(backendFlags, "--gpu-index="+strconv.Itoa(envStatus.SelectedGPU.Index))
+		}
 	}
 	helperScript, err := s.ensureCompareHelperScript()
 	if err != nil {
@@ -532,6 +643,7 @@ func (s *Service) CompareBaseVsLoRA(ctx context.Context, req CompareRequest, onS
 		"--temp=" + strconv.FormatFloat(temp, 'f', -1, 64),
 		"--max-tokens=" + strconv.Itoa(maxTokens),
 	}
+	baseArgs = append(baseArgs, backendFlags...)
 	baseEv, err := s.runCompareOnce(cmpCtx, taskID, pythonPath, baseArgs, hfEnv, runFn)
 	if err != nil {
 		s.updateProgress(taskID, 0, "对比评测失败（基座阶段）")
@@ -552,6 +664,7 @@ func (s *Service) CompareBaseVsLoRA(ctx context.Context, req CompareRequest, onS
 		"--temp=" + strconv.FormatFloat(temp, 'f', -1, 64),
 		"--max-tokens=" + strconv.Itoa(maxTokens),
 	}
+	adapterArgs = append(adapterArgs, backendFlags...)
 	adapterEv, err := s.runCompareOnce(cmpCtx, taskID, pythonPath, adapterArgs, hfEnv, runFn)
 	if err != nil {
 		s.updateProgress(taskID, 0, "对比评测失败（Adapter 阶段）")
@@ -615,9 +728,18 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 		}
 	}()
 
-	pythonPath, err := s.requireMLXPython()
+	backend := s.backend()
+	isTorch := backend == "torch"
+	pythonPath, err := s.requireRuntimePython(backend)
 	if err != nil {
 		return "", err
+	}
+	var fuseScript string
+	if isTorch {
+		fuseScript, err = s.ensureTorchFuseHelperScript()
+		if err != nil {
+			return "", err
+		}
 	}
 	hfEnv, err := s.buildHFEnv()
 	if err != nil {
@@ -665,14 +787,19 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 		taskID = "fuse-" + jobID
 	}
 
+	targetFormat := "mlx"
+	if isTorch {
+		targetFormat = "hf"
+	}
 	now := time.Now().Unix()
 	if _, err := s.db.SQL().Exec(
 		`INSERT INTO export_jobs (id, kind, source_model_id, adapter_id, checkpoint, target_format, output_path, status, created_at)
-		 VALUES (?, 'fuse', ?, ?, ?, 'mlx', ?, 'running', ?)`,
+		 VALUES (?, 'fuse', ?, ?, ?, ?, ?, 'running', ?)`,
 		jobID,
 		baseModelID,
 		adapterID,
 		nullIfEmpty(checkpoint),
+		targetFormat,
 		absOut,
 		now,
 	); err != nil {
@@ -686,14 +813,29 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 	cleanupOnErr = false
 	runFn := s.processRunner()
 
-	args := []string{
-		"-m", "mlx_lm.fuse",
-		"--model", baseModelPath,
-		"--adapter-path", stagedDir,
-		"--save-path", absOut,
-	}
-	if req.Dequantize {
-		args = append(args, "--dequantize")
+	var (
+		args      []string
+		startHint string
+	)
+	if isTorch {
+		args = []string{
+			fuseScript,
+			"--model", baseModelPath,
+			"--adapter-path", stagedDir,
+			"--save-path", absOut,
+		}
+		startHint = "正在启动 torch_fuse_helper.py 合并权重..."
+	} else {
+		args = []string{
+			"-m", "mlx_lm.fuse",
+			"--model", baseModelPath,
+			"--adapter-path", stagedDir,
+			"--save-path", absOut,
+		}
+		if req.Dequantize {
+			args = append(args, "--dequantize")
+		}
+		startHint = "正在启动 mlx_lm.fuse 合并权重..."
 	}
 
 	go func() {
@@ -705,12 +847,13 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 			}
 		}()
 
-		s.updateProgress(taskID, 0.05, "正在启动 mlx_lm.fuse 合并权重...")
+		s.updateProgress(taskID, 0.05, startHint)
 		s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s", pythonPath, strings.Join(args, " ")))
 
 		var (
 			mu       sync.Mutex
 			captured []string
+			jsonErr  string
 		)
 		spec := task.ProcessSpec{
 			Cmd:  pythonPath,
@@ -721,6 +864,27 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" {
 				return
+			}
+			if isTorch && stream == "stdout" {
+				var ev fuseHelperEvent
+				if json.Unmarshal([]byte(trimmed), &ev) == nil && ev.Event != "" {
+					switch ev.Event {
+					case "progress":
+						if ev.Progress >= 0 && ev.Progress <= 1 {
+							s.updateProgress(taskID, ev.Progress, ev.Message)
+						}
+						if ev.Message != "" {
+							s.logLine(taskID, "stdout", ev.Message)
+						}
+					case "error":
+						mu.Lock()
+						jsonErr = ev.Message
+						mu.Unlock()
+					case "done":
+						s.logLine(taskID, "stdout", "PyTorch 权重融合完成。")
+					}
+					return
+				}
 			}
 			mu.Lock()
 			captured = appendTail(captured, trimmed, maxCapturedErrLines)
@@ -734,14 +898,19 @@ func (s *Service) StartFuse(ctx context.Context, req FuseRequest) (string, error
 			s.updateProgress(taskID, 0, "模型融合已取消")
 			return
 		}
-		if runErr != nil {
+		if runErr != nil || jsonErr != "" {
 			mu.Lock()
 			raw := strings.Join(captured, "\n")
+			jErr := jsonErr
 			mu.Unlock()
-			if raw != "" {
-				raw = raw + "\n" + runErr.Error()
-			} else {
-				raw = runErr.Error()
+			if jErr != "" {
+				raw = jErr
+			} else if runErr != nil {
+				if raw != "" {
+					raw = raw + "\n" + runErr.Error()
+				} else {
+					raw = runErr.Error()
+				}
 			}
 			appErr := errorsx.Translate(raw)
 			s.finalizeExportJob(jobID, "failed", appErr.UserMessage)
@@ -876,6 +1045,7 @@ func (s *Service) getAdapter(id string) (AdapterRecord, error) {
 	ckpts, totalSize := scanCheckpoints(rec.AdapterPath)
 	rec.Checkpoints = ckpts
 	rec.SizeBytes = totalSize
+	rec.Format = detectAdapterFormat(ckpts)
 	return rec, nil
 }
 
@@ -934,6 +1104,59 @@ func (s *Service) finalizeExportJob(jobID, status, errSummary string) {
 	)
 }
 
+func (s *Service) backend() string {
+	if s.backendFn != nil {
+		return strings.ToLower(strings.TrimSpace(s.backendFn()))
+	}
+	if s.envSvc != nil {
+		return strings.ToLower(strings.TrimSpace(s.envSvc.Backend()))
+	}
+	return "mlx"
+}
+
+func (s *Service) detectEnv(ctx context.Context) (env.Status, error) {
+	if s.detectEnvFn != nil {
+		return s.detectEnvFn(ctx)
+	}
+	if s.envSvc != nil {
+		return s.envSvc.Detect(ctx)
+	}
+	return env.Status{}, nil
+}
+
+func (s *Service) requireRuntimePython(backend string) (string, error) {
+	if backend != "torch" {
+		if s.runtimePythonFn != nil {
+			pyPath := s.runtimePythonFn()
+			if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+				return "", errorsx.New(
+					"mlx_env_missing",
+					"MLX 运行环境尚未就绪：请先前往「环境设置」完成 MLX 虚拟环境安装后重试。",
+					"python not found or not executable: "+pyPath,
+				)
+			}
+			return pyPath, nil
+		}
+		return s.requireMLXPython()
+	}
+	var pyPath string
+	if s.runtimePythonFn != nil {
+		pyPath = s.runtimePythonFn()
+	} else if s.envSvc != nil {
+		pyPath = s.envSvc.TorchPythonPath()
+	} else {
+		pyPath = env.VenvPythonPathForOS(runtime.GOOS, s.paths.TorchVenvDir)
+	}
+	if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+		return "", errorsx.New(
+			"torch_env_missing",
+			"PyTorch 运行环境尚未就绪：请先前往「环境设置」完成运行时虚拟环境安装后重试。",
+			"python not found or not executable: "+pyPath,
+		)
+	}
+	return pyPath, nil
+}
+
 func (s *Service) requireMLXPython() (string, error) {
 	var pyPath string
 	if s.envSvc != nil {
@@ -941,8 +1164,7 @@ func (s *Service) requireMLXPython() (string, error) {
 	} else {
 		pyPath = filepath.Join(s.paths.MLXVenvDir, "bin", "python")
 	}
-	info, err := os.Stat(pyPath)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
 		return "", errorsx.New(
 			"mlx_env_missing",
 			"MLX 运行环境尚未就绪：请先前往「环境设置」完成 MLX 虚拟环境安装后重试。",
@@ -959,6 +1181,17 @@ func (s *Service) ensureCompareHelperScript() (string, error) {
 	}
 	if err := python.SyncScripts(s.paths.ScriptsDir); err != nil {
 		return "", fmt.Errorf("同步 compare_helper.py 失败: %w", err)
+	}
+	return scriptPath, nil
+}
+
+func (s *Service) ensureTorchFuseHelperScript() (string, error) {
+	scriptPath := filepath.Join(s.paths.ScriptsDir, "torch_fuse_helper.py")
+	if info, err := os.Stat(scriptPath); err == nil && info.Mode().IsRegular() {
+		return scriptPath, nil
+	}
+	if err := python.SyncScripts(s.paths.ScriptsDir); err != nil {
+		return "", fmt.Errorf("同步 torch_fuse_helper.py 失败: %w", err)
 	}
 	return scriptPath, nil
 }
@@ -1073,17 +1306,46 @@ func parseCheckpointName(name string) (step int, isFinal bool, ok bool) {
 	return 0, false, false
 }
 
-func validateCheckpointFilename(name string) error {
+func parseCheckpointRef(raw string) (checkpointRef, error) {
+	name := strings.TrimSpace(raw)
 	if name == "" {
-		return errors.New("检查点文件名不能为空")
+		return checkpointRef{}, errors.New("检查点标识不能为空")
 	}
-	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') || name == "." || name == ".." || filepath.IsAbs(name) || filepath.Base(name) != name {
-		return errorsx.New("invalid_path", "非法的检查点文件名：禁止包含路径分隔符或目录跳转。", name)
+	if strings.ContainsRune(name, '\x00') || filepath.IsAbs(name) || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
+		return checkpointRef{}, errorsx.New("invalid_path", "非法的检查点路径：禁止使用绝对路径或空字符。", raw)
 	}
-	if _, _, ok := parseCheckpointName(name); !ok {
-		return errorsx.New("invalid_path", "不支持的检查点文件名：仅允许操作 adapters.safetensors 或 *_adapters.safetensors。", name)
+
+	norm := strings.TrimSuffix(strings.ReplaceAll(name, `\`, "/"), "/")
+	if norm == "" || norm == "." || norm == ".." {
+		return checkpointRef{}, errorsx.New("invalid_path", "非法的检查点路径：禁止使用目录跳转。", raw)
 	}
-	return nil
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return checkpointRef{}, errorsx.New("invalid_path", "非法的检查点路径：禁止包含路径跳转或空段。", raw)
+		}
+	}
+
+	if !strings.Contains(norm, "/") {
+		if step, isFinal, ok := parseCheckpointName(norm); ok {
+			_ = step
+			return checkpointRef{format: "mlx", normName: norm, isFinal: isFinal}, nil
+		}
+		if norm == peftSafetensorsFilename || norm == peftBinFilename {
+			return checkpointRef{format: "peft", normName: norm, isFinal: true}, nil
+		}
+		return checkpointRef{}, errorsx.New("invalid_path", "不支持的检查点文件名：仅允许 MLX（adapters.safetensors、*_adapters.safetensors）或 PEFT（adapter_model.*、checkpoints/step-*）。", raw)
+	}
+
+	parts := strings.Split(norm, "/")
+	if len(parts) == 2 && parts[0] == peftCheckpointsDirName && rePEFTStepCheckpoint.MatchString(parts[1]) {
+		return checkpointRef{
+			format:      "peft",
+			normName:    path.Join(peftCheckpointsDirName, parts[1]),
+			stepDirName: parts[1],
+			isStepDir:   true,
+		}, nil
+	}
+	return checkpointRef{}, errorsx.New("invalid_path", "不支持的检查点路径：仅允许 MLX 权重文件或 PEFT 的 checkpoints/step-<N> 目录。", raw)
 }
 
 func scanCheckpoints(adapterDir string) ([]CheckpointInfo, int64) {
@@ -1103,17 +1365,53 @@ func scanCheckpoints(adapterDir string) ([]CheckpointInfo, int64) {
 		}
 		totalSize += info.Size()
 
-		step, isFinal, ok := parseCheckpointName(entry.Name())
-		if !ok {
+		if step, isFinal, ok := parseCheckpointName(entry.Name()); ok {
+			ckpts = append(ckpts, CheckpointInfo{
+				Filename:  entry.Name(),
+				FullPath:  fullPath,
+				Step:      step,
+				SizeBytes: info.Size(),
+				IsFinal:   isFinal,
+			})
 			continue
 		}
-		ckpts = append(ckpts, CheckpointInfo{
-			Filename:  entry.Name(),
-			FullPath:  fullPath,
-			Step:      step,
-			SizeBytes: info.Size(),
-			IsFinal:   isFinal,
-		})
+		if entry.Name() == peftSafetensorsFilename || entry.Name() == peftBinFilename {
+			ckpts = append(ckpts, CheckpointInfo{
+				Filename:  entry.Name(),
+				FullPath:  fullPath,
+				Step:      0,
+				SizeBytes: info.Size(),
+				IsFinal:   true,
+			})
+		}
+	}
+
+	// 兼容 PyTorch/PEFT 步数检查点目录：checkpoints/step-<N>/
+	ckptsRoot := filepath.Join(cleanDir, peftCheckpointsDirName)
+	if subEntries, err := os.ReadDir(ckptsRoot); err == nil {
+		for _, entry := range subEntries {
+			m := rePEFTStepCheckpoint.FindStringSubmatch(entry.Name())
+			if len(m) != 2 {
+				continue
+			}
+			step, convErr := strconv.Atoi(m[1])
+			if convErr != nil {
+				continue
+			}
+			ckptDir := filepath.Join(ckptsRoot, entry.Name())
+			ckptSize, ok := peftCheckpointDirSize(ckptDir)
+			if !ok {
+				continue
+			}
+			totalSize += ckptSize
+			ckpts = append(ckpts, CheckpointInfo{
+				Filename:  path.Join(peftCheckpointsDirName, entry.Name()),
+				FullPath:  ckptDir,
+				Step:      step,
+				SizeBytes: ckptSize,
+				IsFinal:   false,
+			})
+		}
 	}
 
 	sort.Slice(ckpts, func(i, j int) bool {
@@ -1128,27 +1426,159 @@ func scanCheckpoints(adapterDir string) ([]CheckpointInfo, int64) {
 	return ckpts, totalSize
 }
 
+func peftCheckpointDirSize(dir string) (int64, bool) {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return 0, false
+	}
+	if !isNonEmptyRegularFile(filepath.Join(dir, adapterConfigName)) {
+		return 0, false
+	}
+	hasWeights := isNonEmptyRegularFile(filepath.Join(dir, peftSafetensorsFilename)) ||
+		isNonEmptyRegularFile(filepath.Join(dir, peftBinFilename))
+	if !hasWeights {
+		return 0, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, false
+	}
+	var size int64
+	for _, entry := range entries {
+		fi, statErr := os.Stat(filepath.Join(dir, entry.Name()))
+		if statErr != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		size += fi.Size()
+	}
+	return size, true
+}
+
+func detectAdapterFormat(ckpts []CheckpointInfo) string {
+	hasPEFT := false
+	for _, c := range ckpts {
+		ref, err := parseCheckpointRef(c.Filename)
+		if err != nil {
+			continue
+		}
+		if ref.format == "mlx" {
+			return "mlx"
+		}
+		if ref.format == "peft" {
+			hasPEFT = true
+		}
+	}
+	if hasPEFT {
+		return "peft"
+	}
+	return ""
+}
+
 func pickBestCheckpoint(ckpts []CheckpointInfo) string {
-	hasFinal := false
-	bestStep := -1
-	bestName := ""
+	var (
+		hasMLXFinal  bool
+		hasPEFTSafe  bool
+		hasPEFTBin   bool
+		bestStep     = -1
+		bestStepName = ""
+	)
 	for _, c := range ckpts {
 		if c.SizeBytes <= 0 {
 			continue
 		}
 		if c.IsFinal {
-			hasFinal = true
+			switch c.Filename {
+			case finalAdapterFilename:
+				hasMLXFinal = true
+			case peftSafetensorsFilename:
+				hasPEFTSafe = true
+			case peftBinFilename:
+				hasPEFTBin = true
+			}
 			continue
 		}
 		if c.Step > bestStep {
 			bestStep = c.Step
-			bestName = c.Filename
+			bestStepName = c.Filename
 		}
 	}
-	if hasFinal {
+	switch {
+	case hasMLXFinal:
 		return finalAdapterFilename
+	case hasPEFTSafe:
+		return peftSafetensorsFilename
+	case hasPEFTBin:
+		return peftBinFilename
+	default:
+		return bestStepName
 	}
-	return bestName
+}
+
+func stagePEFTDirByCopy(srcDir, onlyWeightFile string) (string, func(), error) {
+	cfgSrc := filepath.Join(srcDir, adapterConfigName)
+	if !isNonEmptyRegularFile(cfgSrc) {
+		return "", func() {}, errors.New("PEFT 检查点目录缺少有效的 adapter_config.json 文件")
+	}
+	weightFiles := make([]string, 0, 2)
+	if onlyWeightFile != "" {
+		if !isNonEmptyRegularFile(filepath.Join(srcDir, onlyWeightFile)) {
+			return "", func() {}, fmt.Errorf("PEFT 检查点缺少权重文件: %s", onlyWeightFile)
+		}
+		weightFiles = append(weightFiles, onlyWeightFile)
+	} else {
+		for _, wf := range []string{peftSafetensorsFilename, peftBinFilename} {
+			if isNonEmptyRegularFile(filepath.Join(srcDir, wf)) {
+				weightFiles = append(weightFiles, wf)
+			}
+		}
+		if len(weightFiles) == 0 {
+			return "", func() {}, errors.New("PEFT 检查点目录缺少有效的权重文件（adapter_model.safetensors 或 adapter_model.bin）")
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "peft-adapter-stage-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("创建临时 PEFT 检查点目录失败: %w", err)
+	}
+	if err := copyRegularFile(cfgSrc, filepath.Join(tmpDir, adapterConfigName)); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", func() {}, fmt.Errorf("复制 adapter_config.json 失败: %w", err)
+	}
+	for _, wf := range weightFiles {
+		if err := copyRegularFile(filepath.Join(srcDir, wf), filepath.Join(tmpDir, wf)); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", func() {}, fmt.Errorf("复制检查点权重 %s 失败: %w", wf, err)
+		}
+	}
+	var once sync.Once
+	cleanFn := func() {
+		once.Do(func() {
+			_ = os.RemoveAll(tmpDir)
+		})
+	}
+	return tmpDir, cleanFn, nil
+}
+
+func copyRegularFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func isNonEmptyRegularFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 func inspectFusedModelDir(dirPath string) (modelType string, quantBits int, totalSize int64, err error) {
