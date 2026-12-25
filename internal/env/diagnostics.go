@@ -42,6 +42,10 @@ type redactedSettingsPayload struct {
 	DefaultPort         int      `json:"default_port"`
 	OnboardingDone      bool     `json:"onboarding_done"`
 	HFTokenConfigured   bool     `json:"hf_token_configured"`
+	PreferredProvider   string   `json:"preferred_provider"`
+	PreferredGPUIndex   int      `json:"preferred_gpu_index"`
+	ExperimentalQLoRA   bool     `json:"experimental_qlora"`
+	PyTorchIndexURL     string   `json:"pytorch_index_url"`
 }
 
 type diagnosticErrorRecord struct {
@@ -135,6 +139,10 @@ func (s *Service) buildRedactedSettingsJSON(tokenConfigured bool, secrets []stri
 		DefaultPort:         cfg.DefaultPort,
 		OnboardingDone:      cfg.OnboardingDone,
 		HFTokenConfigured:   tokenConfigured,
+		PreferredProvider:   redactText(cfg.PreferredProvider, secrets...),
+		PreferredGPUIndex:   cfg.PreferredGPUIndex,
+		ExperimentalQLoRA:   cfg.ExperimentalQLoRA,
+		PyTorchIndexURL:     redactText(cfg.PyTorchIndexURL, secrets...),
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -153,9 +161,48 @@ func redactStatus(st Status, secrets ...string) Status {
 	st.MLXVersion = redactText(st.MLXVersion, secrets...)
 	st.PythonVersion = redactText(st.PythonVersion, secrets...)
 	st.LlamaQuantizePath = redactText(st.LlamaQuantizePath, secrets...)
+	st.LlamaServerPath = redactText(st.LlamaServerPath, secrets...)
 	st.ConvertScriptPath = redactText(st.ConvertScriptPath, secrets...)
 	st.OllamaPath = redactText(st.OllamaPath, secrets...)
+	st.Platform = redactText(st.Platform, secrets...)
+	st.Backend = redactText(st.Backend, secrets...)
+	st.Provider = redactText(st.Provider, secrets...)
+	st.InstalledProvider = redactText(st.InstalledProvider, secrets...)
+	st.OSVersion = redactText(st.OSVersion, secrets...)
+	st.TorchVersion = redactText(st.TorchVersion, secrets...)
+	if len(st.GPUCandidates) > 0 {
+		gpus := make([]GPUInfo, len(st.GPUCandidates))
+		for i, gpu := range st.GPUCandidates {
+			gpus[i] = redactGPUInfo(gpu, secrets...)
+		}
+		st.GPUCandidates = gpus
+	}
+	if st.SelectedGPU != nil {
+		cp := redactGPUInfo(*st.SelectedGPU, secrets...)
+		st.SelectedGPU = &cp
+	}
+	st.Capabilities.Backend = redactText(st.Capabilities.Backend, secrets...)
+	st.Capabilities.Provider = redactText(st.Capabilities.Provider, secrets...)
+	st.Capabilities.InstallSizeHintGB = redactText(st.Capabilities.InstallSizeHintGB, secrets...)
+	if len(st.Capabilities.Warnings) > 0 {
+		warns := make([]string, len(st.Capabilities.Warnings))
+		for i, w := range st.Capabilities.Warnings {
+			warns[i] = redactText(w, secrets...)
+		}
+		st.Capabilities.Warnings = warns
+	}
 	return st
+}
+
+func redactGPUInfo(g GPUInfo, secrets ...string) GPUInfo {
+	g.Name = redactText(g.Name, secrets...)
+	g.Vendor = redactText(g.Vendor, secrets...)
+	g.DriverVersion = redactText(g.DriverVersion, secrets...)
+	g.ArchTag = redactText(g.ArchTag, secrets...)
+	g.CUDAVersion = redactText(g.CUDAVersion, secrets...)
+	g.RecommendedProvider = redactText(g.RecommendedProvider, secrets...)
+	g.ProviderNote = redactText(g.ProviderNote, secrets...)
+	return g
 }
 
 func buildRecentErrorsJSON(database *db.DB, secrets []string) ([]byte, error) {

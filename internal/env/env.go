@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,31 +57,44 @@ sys.exit(1 if missing else 0)
 `
 )
 
-// Status 描述硬件架构、统一内存、磁盘空间、uv 来源及双虚拟环境/导出工具就绪状态。
+// Status 描述硬件架构、内存/显存、磁盘空间、uv 来源、GPU Provider 及运行时虚拟环境就绪状态。
 type Status struct {
-	ArchSupported     bool    `json:"arch_supported"`
-	Arch              string  `json:"arch"`
-	ChipName          string  `json:"chip_name"`
-	TotalMemGB        float64 `json:"total_mem_gb"`
-	FreeDiskGB        float64 `json:"free_disk_gb"`
-	MemoryTier        string  `json:"memory_tier"`
-	UVPath            string  `json:"uv_path"`
-	UVSource          string  `json:"uv_source"`
-	MLXVenvReady      bool    `json:"mlx_venv_ready"`
-	MLXLMVersion      string  `json:"mlx_lm_version"`
-	MLXVersion        string  `json:"mlx_version"`
-	PythonVersion     string  `json:"python_version"`
-	LlamaQuantizePath string  `json:"llama_quantize_path"`
-	ConvertScriptPath string  `json:"convert_script_path"`
-	GGUFVenvReady     bool    `json:"gguf_venv_ready"`
-	KBVenvReady       bool    `json:"kb_venv_ready"`
-	KBModelReady      bool    `json:"kb_model_ready"`
-	KBModelName       string  `json:"kb_model_name"`
-	KBPackages        string  `json:"kb_packages"`
-	OllamaPath        string  `json:"ollama_path"`
+	ArchSupported     bool                `json:"arch_supported"`
+	Arch              string              `json:"arch"`
+	ChipName          string              `json:"chip_name"`
+	TotalMemGB        float64             `json:"total_mem_gb"`
+	FreeDiskGB        float64             `json:"free_disk_gb"`
+	MemoryTier        string              `json:"memory_tier"`
+	UVPath            string              `json:"uv_path"`
+	UVSource          string              `json:"uv_source"`
+	MLXVenvReady      bool                `json:"mlx_venv_ready"`
+	MLXLMVersion      string              `json:"mlx_lm_version"`
+	MLXVersion        string              `json:"mlx_version"`
+	PythonVersion     string              `json:"python_version"`
+	LlamaQuantizePath string              `json:"llama_quantize_path"`
+	ConvertScriptPath string              `json:"convert_script_path"`
+	GGUFVenvReady     bool                `json:"gguf_venv_ready"`
+	KBVenvReady       bool                `json:"kb_venv_ready"`
+	KBModelReady      bool                `json:"kb_model_ready"`
+	KBModelName       string              `json:"kb_model_name"`
+	KBPackages        string              `json:"kb_packages"`
+	OllamaPath        string              `json:"ollama_path"`
+	Platform          string              `json:"platform"`
+	Backend           string              `json:"backend"`
+	Provider          string              `json:"provider"`
+	InstalledProvider string              `json:"installed_provider"`
+	ProviderMismatch  bool                `json:"provider_mismatch"`
+	OSVersion         string              `json:"os_version"`
+	GPUCandidates     []GPUInfo           `json:"gpu_candidates"`
+	SelectedGPU       *GPUInfo            `json:"selected_gpu,omitempty"`
+	VRAMGB            float64             `json:"vram_gb"`
+	RuntimeVenvReady  bool                `json:"runtime_venv_ready"`
+	TorchVersion      string              `json:"torch_version"`
+	LlamaServerPath   string              `json:"llama_server_path"`
+	Capabilities      BackendCapabilities `json:"capabilities"`
 }
 
-// Service 提供环境自检、独立双 venv 安装、HF 环境变量构建及诊断包导出能力。
+// Service 提供环境自检、独立虚拟环境安装、HF 环境变量构建及诊断包导出能力。
 type Service struct {
 	paths    config.Paths
 	settings *config.Store
@@ -88,11 +102,14 @@ type Service struct {
 	tasks    *task.Manager
 
 	// 测试注入钩子，默认使用真实系统实现。
-	exePathFn    func() (string, error)
-	readSysmonFn func(diskPath string) (sysmon.Snapshot, error)
-	lookPathFn   func(file string) (string, error)
-	brewPrefixes []string
-	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	goos             string
+	exePathFn        func() (string, error)
+	readSysmonFn     func(diskPath string) (sysmon.Snapshot, error)
+	lookPathFn       func(file string) (string, error)
+	detectGPUsFn     func(ctx context.Context) []GPUInfo
+	probeTorchVenvFn func(ctx context.Context) (runtimeProbePayload, bool, error)
+	brewPrefixes     []string
+	runProcessFn     func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
 
 	mlxInstallMu  sync.Mutex
 	ggufInstallMu sync.Mutex
@@ -113,6 +130,23 @@ type runtimeProbePayload struct {
 	MLXLMVersion        string `json:"mlx_lm_version"`
 	HFHubVersion        string `json:"hf_hub_version"`
 	TransformersVersion string `json:"transformers_version"`
+	TorchVersion        string `json:"torch_version"`
+	CUDAAvailable       bool   `json:"cuda_available"`
+	XPUAvailable        bool   `json:"xpu_available"`
+	DMLAvailable        bool   `json:"dml_available"`
+	ROCmVersion         string `json:"rocm_version"`
+	BitsAndBytesVersion string `json:"bitsandbytes_version"`
+	PEFTVersion         string `json:"peft_version"`
+	TRLVersion          string `json:"trl_version"`
+	GGUFVersion         string `json:"gguf_version"`
+	DeviceName          string `json:"device_name"`
+	BackendError        string `json:"backend_error"`
+}
+
+type providerState struct {
+	Provider     string          `json:"provider"`
+	TorchVersion string          `json:"torch_version"`
+	InstalledAt  json.RawMessage `json:"installed_at,omitempty"`
 }
 
 type kbProbePayload struct {
@@ -129,12 +163,28 @@ func NewService(paths config.Paths, settings *config.Store, tokens config.TokenS
 		settings:     settings,
 		tokens:       tokens,
 		tasks:        tasks,
+		goos:         runtime.GOOS,
 		exePathFn:    os.Executable,
 		readSysmonFn: sysmon.Read,
 		lookPathFn:   exec.LookPath,
-		brewPrefixes: append([]string(nil), defaultBrewPrefixes...),
+		detectGPUsFn: DetectWindowsGPUs,
 		runProcessFn: task.RunProcess,
 	}
+}
+
+func (s *Service) effectiveGOOS() string {
+	if s.goos != "" {
+		return s.goos
+	}
+	return runtime.GOOS
+}
+
+// Backend 返回当前平台对应的训练/推理运行时后端（darwin 为 "mlx"，windows 为 "torch"）。
+func (s *Service) Backend() string {
+	if s.effectiveGOOS() == "windows" {
+		return "torch"
+	}
+	return "mlx"
 }
 
 // ClassifyMemoryTier 根据统一内存大小（GiB）划分推荐档位。
@@ -153,17 +203,35 @@ func ClassifyMemoryTier(totalMemGB float64) string {
 
 // MLXPythonPath 返回独立 MLX 虚拟环境内的 Python 可执行文件路径。
 func (s *Service) MLXPythonPath() string {
-	return filepath.Join(s.paths.MLXVenvDir, "bin", "python")
+	return VenvPythonPathForOS(s.effectiveGOOS(), s.paths.MLXVenvDir)
+}
+
+// TorchPythonPath 返回独立 PyTorch 虚拟环境内的 Python 可执行文件路径。
+func (s *Service) TorchPythonPath() string {
+	return VenvPythonPathForOS(s.effectiveGOOS(), s.paths.TorchVenvDir)
+}
+
+// RuntimePythonPath 返回当前平台主力运行时虚拟环境内的 Python 可执行文件路径。
+func (s *Service) RuntimePythonPath() string {
+	if s.effectiveGOOS() == "windows" {
+		return s.TorchPythonPath()
+	}
+	return s.MLXPythonPath()
 }
 
 // GGUFPythonPath 返回独立 GGUF 转换虚拟环境内的 Python 可执行文件路径。
 func (s *Service) GGUFPythonPath() string {
-	return filepath.Join(s.paths.GGUFVenvDir, "bin", "python")
+	return VenvPythonPathForOS(s.effectiveGOOS(), s.paths.GGUFVenvDir)
 }
 
 // KBPythonPath 返回独立知识库轻量虚拟环境内的 Python 可执行文件路径。
 func (s *Service) KBPythonPath() string {
-	return filepath.Join(s.paths.KBVenvDir, "bin", "python")
+	return VenvPythonPathForOS(s.effectiveGOOS(), s.paths.KBVenvDir)
+}
+
+// HasGGUFDepsInTorchVenv 检测 torch-venv 中是否已安装 GGUF 转换所需的全部核心依赖包。
+func (s *Service) HasGGUFDepsInTorchVenv(ctx context.Context) (bool, error) {
+	return s.probeGGUFDepsAt(ctx, s.TorchPythonPath())
 }
 
 // KBModelsDir 返回知识库本地向量模型缓存目录路径。
@@ -213,11 +281,11 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 	totalMemGB := float64(snap.TotalMemBytes) / gibBytes
 	freeDiskGB := float64(snap.FreeDiskBytes) / gibBytes
 
+	goos := s.effectiveGOOS()
 	uvPath, uvSource := s.resolveUV(cfg.CustomUVPath)
-	quantizePath, convertScript := FindLlamaCPP(cfg.CustomLlamaCPPDir, os.Getenv("PATH"), s.brewPrefixes)
+	llamaPaths := FindLlamaCPPForOS(goos, cfg.CustomLlamaCPPDir, s.paths.GGUFToolsDir, os.Getenv("PATH"), s.brewPrefixes)
 
 	status := Status{
-		ArchSupported:     runtime.GOOS == "darwin" && snap.Arch == "arm64",
 		Arch:              snap.Arch,
 		ChipName:          snap.ChipName,
 		TotalMemGB:        totalMemGB,
@@ -225,30 +293,88 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 		MemoryTier:        ClassifyMemoryTier(totalMemGB),
 		UVPath:            uvPath,
 		UVSource:          uvSource,
-		LlamaQuantizePath: quantizePath,
-		ConvertScriptPath: convertScript,
+		LlamaQuantizePath: llamaPaths.QuantizePath,
+		LlamaServerPath:   llamaPaths.ServerPath,
+		ConvertScriptPath: llamaPaths.ConvertScriptPath,
+		Platform:          goos,
+		Backend:           s.Backend(),
+		OSVersion:         snap.OSVersion,
 	}
 
 	if ollamaPath, err := s.lookPathFn("ollama"); err == nil {
 		status.OllamaPath = ollamaPath
 	}
 
-	payload, ok, err := s.probeMLXVenv(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	if ok {
-		status.PythonVersion = payload.PythonVersion
-		status.MLXVersion = payload.MLXVersion
-		status.MLXLMVersion = payload.MLXLMVersion
-		status.MLXVenvReady = payload.MLXLMVersion != ""
-	}
+	if goos == "windows" {
+		status.ArchSupported = snap.Arch == "amd64"
+		var gpus []GPUInfo
+		if s.detectGPUsFn != nil {
+			gpus = s.detectGPUsFn(ctx)
+		}
+		status.GPUCandidates = gpus
+		selected, provider := SelectGPUAndProvider(gpus, cfg.PreferredProvider, cfg.PreferredGPUIndex)
+		status.SelectedGPU = selected
+		status.Provider = provider
+		if selected != nil {
+			status.VRAMGB = selected.VRAMGB
+		}
+		status.Capabilities = BuildCapabilities("windows", provider, cfg.ExperimentalQLoRA, selected)
 
-	ggufReady, err := s.probeGGUFVenv(ctx)
-	if err != nil {
-		return Status{}, err
+		state, hasState := readProviderState(s.paths.TorchVenvDir)
+		if hasState {
+			status.InstalledProvider = state.Provider
+		}
+
+		payload, ok, err := s.probeTorchVenv(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		if ok {
+			status.PythonVersion = payload.PythonVersion
+			status.TorchVersion = payload.TorchVersion
+		}
+
+		if state.Provider != "" && status.Provider != "" && state.Provider != status.Provider {
+			status.ProviderMismatch = true
+			status.Capabilities.Warnings = append(
+				status.Capabilities.Warnings,
+				fmt.Sprintf("已安装的运行时后端为 %s，与当前目标后端 %s 不一致，请重新安装运行时环境。", status.InstalledProvider, status.Provider),
+			)
+		}
+		status.RuntimeVenvReady = ok && payload.TorchVersion != "" && !status.ProviderMismatch && isTorchProviderReady(status.Provider, payload)
+
+		if s.probeTorchVenvFn != nil {
+			status.GGUFVenvReady = ok && payload.GGUFVersion != ""
+		} else {
+			ggufReady, err := s.HasGGUFDepsInTorchVenv(ctx)
+			if err != nil {
+				return Status{}, err
+			}
+			status.GGUFVenvReady = ggufReady
+		}
+	} else {
+		status.ArchSupported = goos == "darwin" && snap.Arch == "arm64"
+		status.Provider = "mlx"
+
+		payload, ok, err := s.probeMLXVenv(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		if ok {
+			status.PythonVersion = payload.PythonVersion
+			status.MLXVersion = payload.MLXVersion
+			status.MLXLMVersion = payload.MLXLMVersion
+			status.MLXVenvReady = payload.MLXLMVersion != ""
+		}
+		status.RuntimeVenvReady = status.MLXVenvReady
+		status.Capabilities = BuildCapabilities(goos, "mlx", false, nil)
+
+		ggufReady, err := s.probeGGUFVenv(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		status.GGUFVenvReady = ggufReady
 	}
-	status.GGUFVenvReady = ggufReady
 
 	status.KBModelName = DefaultKBEmbedModel
 	kbPayload, kbOK, err := s.probeKBVenv(ctx)
@@ -281,15 +407,16 @@ func (s *Service) loadSettings() (config.Settings, error) {
 }
 
 func (s *Service) resolveUV(customUVPath string) (string, string) {
+	goos := s.effectiveGOOS()
 	if s.exePathFn != nil {
 		if exePath, err := s.exePathFn(); err == nil {
-			if bundled := ResolveBundledUV(exePath); bundled != "" {
+			if bundled := ResolveBundledUVForOS(goos, exePath); bundled != "" {
 				return bundled, UVSourceBundled
 			}
 		}
 	}
 
-	if custom := strings.TrimSpace(customUVPath); isExecutableFile(custom) {
+	if custom := strings.TrimSpace(customUVPath); IsExecutableFileForOS(goos, custom) {
 		return filepath.Clean(custom), UVSourceCustom
 	}
 
@@ -303,12 +430,25 @@ func (s *Service) resolveUV(customUVPath string) (string, string) {
 }
 
 func (s *Service) probeMLXVenv(ctx context.Context) (runtimeProbePayload, bool, error) {
+	return s.probeRuntimeVenvAt(ctx, s.MLXPythonPath())
+}
+
+func (s *Service) probeTorchVenv(ctx context.Context) (runtimeProbePayload, bool, error) {
+	if s.probeTorchVenvFn != nil {
+		if err := ctx.Err(); err != nil {
+			return runtimeProbePayload{}, false, err
+		}
+		return s.probeTorchVenvFn(ctx)
+	}
+	return s.probeRuntimeVenvAt(ctx, s.TorchPythonPath())
+}
+
+func (s *Service) probeRuntimeVenvAt(ctx context.Context, pythonPath string) (runtimeProbePayload, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return runtimeProbePayload{}, false, err
 	}
-	pythonPath := s.MLXPythonPath()
 	probeScript := filepath.Join(s.paths.ScriptsDir, "runtime_probe.py")
-	if !isExecutableFile(pythonPath) || !isRegularFile(probeScript) {
+	if !IsExecutableFileForOS(s.effectiveGOOS(), pythonPath) || !isRegularFile(probeScript) {
 		return runtimeProbePayload{}, false, nil
 	}
 
@@ -336,11 +476,14 @@ func (s *Service) probeMLXVenv(ctx context.Context) (runtimeProbePayload, bool, 
 }
 
 func (s *Service) probeGGUFVenv(ctx context.Context) (bool, error) {
+	return s.probeGGUFDepsAt(ctx, s.GGUFPythonPath())
+}
+
+func (s *Service) probeGGUFDepsAt(ctx context.Context, pythonPath string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	pythonPath := s.GGUFPythonPath()
-	if !isExecutableFile(pythonPath) {
+	if !IsExecutableFileForOS(s.effectiveGOOS(), pythonPath) {
 		return false, nil
 	}
 
@@ -358,6 +501,40 @@ func (s *Service) probeGGUFVenv(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+func readProviderState(torchVenvDir string) (providerState, bool) {
+	if strings.TrimSpace(torchVenvDir) == "" {
+		return providerState{}, false
+	}
+	data, err := os.ReadFile(filepath.Join(torchVenvDir, "provider_state.json"))
+	if err != nil {
+		return providerState{}, false
+	}
+	var st providerState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return providerState{}, false
+	}
+	st.Provider = strings.ToLower(strings.TrimSpace(st.Provider))
+	st.TorchVersion = strings.TrimSpace(st.TorchVersion)
+	return st, true
+}
+
+func isTorchProviderReady(provider string, payload runtimeProbePayload) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "cuda":
+		return payload.CUDAAvailable
+	case "xpu":
+		return payload.XPUAvailable
+	case "rocm":
+		return payload.CUDAAvailable || payload.ROCmVersion != ""
+	case "directml":
+		return payload.DMLAvailable
+	case "cpu":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) probeKBVenv(ctx context.Context) (kbProbePayload, bool, error) {
@@ -464,7 +641,7 @@ func (s *Service) snapshotTaskIDs() []string {
 func existingAncestor(path string) string {
 	cleaned := strings.TrimSpace(path)
 	if cleaned == "" {
-		return "/"
+		return volumeRoot("")
 	}
 	cur := filepath.Clean(cleaned)
 	for {
@@ -473,7 +650,7 @@ func existingAncestor(path string) string {
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return "/"
+			return volumeRoot(cur)
 		}
 		cur = parent
 	}

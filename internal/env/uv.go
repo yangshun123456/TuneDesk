@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -28,13 +30,71 @@ var (
 	kbCorePackages  = []string{"fastembed", "pypdf", "python-docx"}
 )
 
-// ResolveBundledUV 检查 <App>.app/Contents/MacOS/<exe> 同级 ../Resources/bin/uv 是否存在且可执行。
+// VenvPythonPathForOS 按目标操作系统返回虚拟环境内的 Python 解释器路径（Unix: bin/python，Windows: Scripts\python.exe）。
+func VenvPythonPathForOS(goos, venvDir string) string {
+	if goos == "windows" {
+		if runtime.GOOS == "windows" {
+			return filepath.Join(venvDir, "Scripts", "python.exe")
+		}
+		trimmed := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(venvDir), "/", `\`), `\`)
+		if trimmed == "" {
+			return `Scripts\python.exe`
+		}
+		return trimmed + `\Scripts\python.exe`
+	}
+	if goos == runtime.GOOS {
+		return filepath.Join(venvDir, "bin", "python")
+	}
+	return path.Join(strings.ReplaceAll(venvDir, `\`, "/"), "bin", "python")
+}
+
+// IsExecutableFileForOS 按目标操作系统判断路径是否为可执行普通文件。
+// Windows 忽略 POSIX +x 位，仅校验普通文件且扩展名为 .exe/.cmd/.bat/.com（不区分大小写）。
+func IsExecutableFileForOS(goos, filePath string) bool {
+	if strings.TrimSpace(filePath) == "" {
+		return false
+	}
+	info, err := os.Stat(filePath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if goos == "windows" {
+		switch strings.ToLower(filepath.Ext(filePath)) {
+		case ".exe", ".cmd", ".bat", ".com":
+			return true
+		default:
+			return false
+		}
+	}
+	return info.Mode().Perm()&0o111 != 0
+}
+
+// ResolveBundledUV 检查当前平台内置 uv 是否存在且可执行。
 func ResolveBundledUV(exePath string) string {
+	return ResolveBundledUVForOS(runtime.GOOS, exePath)
+}
+
+// ResolveBundledUVForOS 按目标操作系统探测随应用打包的 uv 可执行文件。
+// Darwin: <exeDir>/../Resources/bin/uv；Windows: <exeDir>/resources/bin/uv.exe 或 <exeDir>/uv.exe。
+func ResolveBundledUVForOS(goos, exePath string) string {
 	if strings.TrimSpace(exePath) == "" {
 		return ""
 	}
-	candidate := filepath.Clean(filepath.Join(filepath.Dir(exePath), "..", "Resources", "bin", "uv"))
-	if isExecutableFile(candidate) {
+	exeDir := filepath.Dir(exePath)
+	if goos == "windows" {
+		candidates := []string{
+			filepath.Clean(filepath.Join(exeDir, "resources", "bin", "uv.exe")),
+			filepath.Clean(filepath.Join(exeDir, "uv.exe")),
+		}
+		for _, cand := range candidates {
+			if IsExecutableFileForOS("windows", cand) {
+				return cand
+			}
+		}
+		return ""
+	}
+	candidate := filepath.Clean(filepath.Join(exeDir, "..", "Resources", "bin", "uv"))
+	if IsExecutableFileForOS(goos, candidate) {
 		return candidate
 	}
 	return ""
@@ -45,7 +105,7 @@ func BuildMLXVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror string, u
 	env := buildUVEnv(baseEnv, pythonInstallMirror)
 	venvArgs := []string{"venv", "--python", defaultPythonVersion, venvDir}
 
-	pythonPath := filepath.Join(venvDir, "bin", "python")
+	pythonPath := VenvPythonPathForOS(runtime.GOOS, venvDir)
 	installArgs := []string{"pip", "install", "--python", pythonPath}
 	if upgrade {
 		installArgs = append(installArgs, "--upgrade")
@@ -66,7 +126,7 @@ func BuildGGUFVenvCmds(uvPath, venvDir, convertScriptPath, pypiMirror, pythonIns
 	env := buildUVEnv(baseEnv, pythonInstallMirror)
 	venvArgs := []string{"venv", "--python", defaultPythonVersion, venvDir}
 
-	pythonPath := filepath.Join(venvDir, "bin", "python")
+	pythonPath := VenvPythonPathForOS(runtime.GOOS, venvDir)
 	installArgs := []string{"pip", "install", "--python", pythonPath}
 	if strings.TrimSpace(pypiMirror) == "tsinghua" {
 		installArgs = append(installArgs, "--index-url", TsinghuaPyPIIndexURL)
@@ -91,7 +151,7 @@ func BuildKBVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror string, ba
 	})
 	venvArgs := []string{"venv", "--python", defaultPythonVersion, venvDir}
 
-	pythonPath := filepath.Join(venvDir, "bin", "python")
+	pythonPath := VenvPythonPathForOS(runtime.GOOS, venvDir)
 	installArgs := []string{"pip", "install", "--python", pythonPath}
 	if strings.TrimSpace(pypiMirror) == "tsinghua" {
 		installArgs = append(installArgs, "--index-url", TsinghuaPyPIIndexURL)
@@ -149,7 +209,7 @@ func (s *Service) EnsureGGUFVenv(ctx context.Context, pypiMirror string, convert
 
 	scriptPath := strings.TrimSpace(convertScriptPath)
 	if scriptPath == "" {
-		_, scriptPath = FindLlamaCPP(cfg.CustomLlamaCPPDir, os.Getenv("PATH"), s.brewPrefixes)
+		scriptPath = FindLlamaCPPForOS(s.effectiveGOOS(), cfg.CustomLlamaCPPDir, s.paths.GGUFToolsDir, os.Getenv("PATH"), s.brewPrefixes).ConvertScriptPath
 	}
 	mirror := strings.TrimSpace(pypiMirror)
 	if mirror == "" {
@@ -396,14 +456,7 @@ func upsertEnv(base []string, updates map[string]string) []string {
 }
 
 func isExecutableFile(path string) bool {
-	if strings.TrimSpace(path) == "" {
-		return false
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
+	return IsExecutableFileForOS(runtime.GOOS, path)
 }
 
 func isRegularFile(path string) bool {
