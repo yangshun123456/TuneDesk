@@ -285,15 +285,22 @@ func TestEnsureQwenAudioVenvSwitchesProviderEvenWhenPythonExists(t *testing.T) {
 		t.Fatalf("EnsureQwenAudioVenv failed: %v", err)
 	}
 
+	sawVenvRebuild := false
 	sawCudaInstall := false
 	sawPipOverride := false
 	for _, sp := range specs {
+		if len(sp.Args) >= 2 && sp.Args[0] == "venv" {
+			sawVenvRebuild = true
+		}
 		if hasFlagValue(sp.Args, "--index-url", TorchIndexCUDA126) && slices.Contains(sp.Args, "torch") && slices.Contains(sp.Args, "torchaudio") {
 			sawCudaInstall = true
 		}
 		if hasFlagValue(sp.Args, "--override", filepath.Join(paths.QwenAudioVenvDir, "overrides.txt")) && slices.Contains(sp.Args, "qwen-asr") && slices.Contains(sp.Args, "qwen-tts") {
 			sawPipOverride = true
 		}
+	}
+	if !sawVenvRebuild {
+		t.Fatalf("expected clean venv rebuild on cpu->cuda switch, specs=%+v", specs)
 	}
 	if !sawCudaInstall {
 		t.Fatalf("expected step 1 CUDA torch+torchaudio reinstall even though python.exe exists, specs=%+v", specs)
@@ -302,7 +309,22 @@ func TestEnsureQwenAudioVenvSwitchesProviderEvenWhenPythonExists(t *testing.T) {
 		t.Fatalf("expected step 2 qwen-asr/qwen-tts install with --override, specs=%+v", specs)
 	}
 	st, ok := readProviderState(paths.QwenAudioVenvDir)
-	if !ok || st.Provider != "cuda" {
-		t.Fatalf("expected updated provider_state=cuda, got ok=%v st=%+v", ok, st)
+	if !ok || st.Provider != "cuda" || st.CUDAAvailable == nil || !*st.CUDAAvailable {
+		t.Fatalf("expected updated provider_state=cuda with cuda_available=true, got ok=%v st=%+v", ok, st)
+	}
+
+	// 验证 CUDA 不可用时写入 cuda_available=false，且 readProviderState 正确回读
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		if slices.Contains(spec.Args, "-c") && strings.Contains(strings.Join(spec.Args, " "), "torchaudio") {
+			onLine("stdout", `{"torch":"2.6.0","torchaudio":"2.6.0","cuda_available":false}`)
+		}
+		return nil
+	}
+	if err := svc.EnsureQwenAudioVenv(context.Background(), "tsinghua", nil); err != nil {
+		t.Fatalf("EnsureQwenAudioVenv cuda_available=false failed: %v", err)
+	}
+	st2, ok2 := readProviderState(paths.QwenAudioVenvDir)
+	if !ok2 || st2.CUDAAvailable == nil || *st2.CUDAAvailable {
+		t.Fatalf("expected cuda_available=false persisted, got ok=%v st=%+v", ok2, st2)
 	}
 }

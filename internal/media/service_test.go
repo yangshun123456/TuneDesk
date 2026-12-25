@@ -216,7 +216,7 @@ func TestASRQwenRoutingAndValidation(t *testing.T) {
 		"m-mlx": {ID: "m-mlx", RepoID: "mlx-community/Qwen3-ASR-0.6B-4bit", LocalPath: mlxDir, ModelType: "qwen3_asr", Format: "mlx", Capability: "asr"},
 		"m-hf":  {ID: "m-hf", RepoID: "Qwen/Qwen3-ASR-0.6B", LocalPath: hfDir, ModelType: "qwen3_asr", Format: "hf", Capability: "asr"},
 		"m-tts": {ID: "m-tts", RepoID: "Qwen/Qwen3-TTS-12Hz-0.6B-Base", LocalPath: hfDir, ModelType: "qwen3_tts", Format: "hf", Capability: "tts", TTSModelType: "base"},
-		"m-gone": {ID: "m-gone", RepoID: "Qwen/gone", LocalPath: filepath.Join(tmp, "missing"), ModelType: "qwen3_asr", Format: "hf", Capability: "asr"},
+		"m-gone": {ID: "m-gone", RepoID: "Qwen/gone", LocalPath: filepath.Join(tmp, "missing"), ModelType: "qwen3_asr", Format: "hf", Capability: "llm"},
 	}
 
 	envSvc := env.NewService(paths, nil, config.TokenStore{}, nil)
@@ -283,8 +283,12 @@ func TestASRQwenRoutingAndValidation(t *testing.T) {
 	}
 	svc.goos = "darwin"
 
-	// 5) 错配能力 / 目录缺失 / 未知 model_id
-	for _, badID := range []string{"m-tts", "m-gone", "missing-id", ""} {
+	// 5) 目录缺失必须报「找不到对应的本地模型目录」（而非类别不匹配）
+	if _, err := svc.Transcribe(context.Background(), ASRRequest{Engine: "qwen3-asr", ModelID: "m-gone", AudioPath: audioPath}, nil); err == nil || !strings.Contains(err.Error(), "找不到对应的本地模型目录") {
+		t.Fatalf("expected missing dir error for m-gone, got %v", err)
+	}
+	// 6) 错配能力 / 未知 model_id
+	for _, badID := range []string{"m-tts", "missing-id", ""} {
 		if _, err := svc.Transcribe(context.Background(), ASRRequest{Engine: "qwen3-asr", ModelID: badID, AudioPath: audioPath}, nil); err == nil {
 			t.Fatalf("expected error for invalid ModelID %q", badID)
 		}

@@ -165,46 +165,65 @@ func InspectModelCapability(modelDir string) ModelCapabilityInfo {
 		return fallback
 	}
 
-	var cfg struct {
-		ModelType     string   `json:"model_type"`
-		Architectures []string `json:"architectures"`
-		TTSModelType  string   `json:"tts_model_type"`
-		TalkerConfig  *struct {
-			SpkID map[string]any `json:"spk_id"`
-		} `json:"talker_config"`
+	var (
+		modelType    string
+		archs        []string
+		ttsModelType string
+		speakers     []string
+	)
+	if rawMT, ok := obj["model_type"]; ok {
+		_ = json.Unmarshal(rawMT, &modelType)
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return fallback
-	}
-
-	mt := strings.ToLower(strings.TrimSpace(cfg.ModelType))
-	if mt == "qwen3_asr" || archListContains(cfg.Architectures, "qwen3asr") {
-		return ModelCapabilityInfo{Capability: CapabilityASR}
-	}
-	if mt == "qwen3_tts" || archListContains(cfg.Architectures, "qwen3tts") {
-		var speakers []string
-		if cfg.TalkerConfig != nil && len(cfg.TalkerConfig.SpkID) > 0 {
-			for name, val := range cfg.TalkerConfig.SpkID {
-				cleanName := strings.TrimSpace(name)
-				if cleanName == "" {
-					continue
-				}
-				if _, isNum := val.(float64); isNum {
-					speakers = append(speakers, cleanName)
+	if rawArchs, ok := obj["architectures"]; ok {
+		var items []json.RawMessage
+		if json.Unmarshal(rawArchs, &items) == nil {
+			for _, item := range items {
+				var s string
+				if json.Unmarshal(item, &s) == nil && strings.TrimSpace(s) != "" {
+					archs = append(archs, s)
 				}
 			}
-			sort.Strings(speakers)
+		}
+	}
+
+	mt := strings.ToLower(strings.TrimSpace(modelType))
+	if mt == "qwen3_asr" || archListContains(archs, "qwen3asr") {
+		return ModelCapabilityInfo{Capability: CapabilityASR}
+	}
+	if mt == "qwen3_tts" || archListContains(archs, "qwen3tts") {
+		if rawTTSType, ok := obj["tts_model_type"]; ok {
+			_ = json.Unmarshal(rawTTSType, &ttsModelType)
+		}
+		if rawTalker, ok := obj["talker_config"]; ok {
+			var talker map[string]json.RawMessage
+			if json.Unmarshal(rawTalker, &talker) == nil && talker != nil {
+				if rawSpk, ok := talker["spk_id"]; ok {
+					var spkMap map[string]any
+					if json.Unmarshal(rawSpk, &spkMap) == nil && len(spkMap) > 0 {
+						for name, val := range spkMap {
+							cleanName := strings.TrimSpace(name)
+							if cleanName == "" {
+								continue
+							}
+							if _, isNum := val.(float64); isNum {
+								speakers = append(speakers, cleanName)
+							}
+						}
+						sort.Strings(speakers)
+					}
+				}
+			}
 		}
 		return ModelCapabilityInfo{
 			Capability:   CapabilityTTS,
-			TTSModelType: strings.ToLower(strings.TrimSpace(cfg.TTSModelType)),
+			TTSModelType: strings.ToLower(strings.TrimSpace(ttsModelType)),
 			TTSSpeakers:  speakers,
 		}
 	}
 	if vlmModelTypes[mt] || strings.HasSuffix(mt, "_vl") {
 		return ModelCapabilityInfo{Capability: CapabilityVLM}
 	}
-	for _, arch := range cfg.Architectures {
+	for _, arch := range archs {
 		low := strings.ToLower(strings.TrimSpace(arch))
 		for _, tok := range vlmArchTokens {
 			if strings.Contains(low, tok) {

@@ -458,6 +458,12 @@ onUnmounted(() => {
       </section>
 
       <ErrorCard
+        v-if="envStore.error"
+        :error="envStore.error"
+        @dismiss="envStore.clearError()"
+      />
+
+      <ErrorCard
         v-if="voiceStore.asrError"
         :error="voiceStore.asrError"
         @dismiss="voiceStore.asrError = null"
@@ -777,6 +783,12 @@ onUnmounted(() => {
           </span>
         </button>
       </section>
+
+      <ErrorCard
+        v-if="envStore.error"
+        :error="envStore.error"
+        @dismiss="envStore.clearError()"
+      />
 
       <ErrorCard
         v-if="voiceStore.ttsError"

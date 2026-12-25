@@ -401,6 +401,179 @@ class TestQwenAudioHelper(unittest.TestCase):
         self.assertIn("sox", msg.lower())
         self.assertIn("音频", msg)
 
+    def test_mlx_base_keeps_temp_ref_wav_until_lazy_generator_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = self._make_model_dir(tmp, {"model_type": "qwen3_tts", "tts_model_type": "base"})
+            # 传入非 wav 文件触发真实临时文件生命周期
+            ref_m4a = Path(tmp) / "ref.m4a"
+            ref_m4a.write_bytes(b"fake-m4a")
+            out_wav = Path(tmp) / "out.wav"
+
+            class FakeFrame:
+                def to_ndarray(self):
+                    return [[10, 20, -10, -20]]
+
+            class FakeStream:
+                type = "audio"
+
+            class FakeInContainer:
+                def __init__(self) -> None:
+                    self.streams = types.SimpleNamespace(audio=[FakeStream()])
+
+                def decode(self, audio=0):
+                    return [FakeFrame()]
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            flush_called = {"value": False}
+
+            class FakeResampler:
+                def __init__(self, **kwargs) -> None:
+                    pass
+
+                def resample(self, frame):
+                    if frame is None:
+                        flush_called["value"] = True
+                        return [FakeFrame()]
+                    return [FakeFrame()]
+
+            fake_av = types.SimpleNamespace(
+                open=lambda path, mode="r": FakeInContainer(),
+                AudioResampler=FakeResampler,
+            )
+
+            seen_paths: list[str] = []
+            exists_during_yield: list[bool] = []
+
+            class LazyMLXModel:
+                def generate(self, **kwargs):
+                    ref_p = kwargs["ref_audio"]
+                    seen_paths.append(ref_p)
+
+                    def _gen():
+                        exists_during_yield.append(os.path.isfile(ref_p))
+                        yield types.SimpleNamespace(audio=[0.1, 0.2], sample_rate=24000)
+
+                    return _gen()
+
+            class FakeSF:
+                @staticmethod
+                def write(path, data, sr):
+                    Path(path).write_bytes(b"RIFFok")
+
+            with mock.patch.dict(sys.modules, {"av": fake_av}):
+                self.mod.run_tts(
+                    backend="mlx",
+                    model_dir=model_dir,
+                    text="惰性生成器测试",
+                    output_path=str(out_wav),
+                    language="Chinese",
+                    variant="base",
+                    ref_audio=str(ref_m4a),
+                    ref_text="hi",
+                    mlx_tts_loader=lambda d: LazyMLXModel(),
+                    soundfile_mod=FakeSF,
+                    emit_fn=lambda e: None,
+                )
+
+            self.assertTrue(flush_called["value"], "expected resampler.resample(None) flush")
+            self.assertEqual(exists_during_yield, [True], "temp ref_wav must exist while lazy generator iterates")
+            self.assertEqual(len(seen_paths), 1)
+            self.assertFalse(os.path.exists(seen_paths[0]), "temp ref_wav must be cleaned up after generation")
+
+    def test_tts_torch_oserror_falls_back_and_write_error_does_not_rerun(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = self._make_model_dir(tmp, {"model_type": "qwen3_tts", "tts_model_type": "custom_voice"})
+            out_wav = Path(tmp) / "out.wav"
+
+            class FakeTorch:
+                float32 = "fp32"
+                bfloat16 = "bf16"
+                float16 = "fp16"
+
+                class cuda:
+                    @staticmethod
+                    def is_available():
+                        return True
+
+            # 1) CUDA OSError 必须回退到 CPU
+            tried_devs: list[str] = []
+
+            class OSErrorOnCUDA:
+                @staticmethod
+                def from_pretrained(path, **kwargs):
+                    dev = kwargs.get("device_map", "cpu")
+                    tried_devs.append(dev)
+                    if dev.startswith("cuda"):
+                        raise OSError("cuda driver library missing")
+                    return OSErrorOnCUDA()
+
+                def generate_custom_voice(self, **kwargs):
+                    return [[0.0, 0.1]], 24000
+
+            class FakeSF:
+                @staticmethod
+                def write(path, data, sr):
+                    Path(path).write_bytes(b"RIFFok")
+
+            res = self.mod.run_tts(
+                backend="torch",
+                model_dir=model_dir,
+                text="回退测试",
+                output_path=str(out_wav),
+                language="Chinese",
+                variant="custom_voice",
+                speaker="Vivian",
+                device="auto",
+                torch_mod=FakeTorch,
+                qwen_tts_cls=OSErrorOnCUDA,
+                soundfile_mod=FakeSF,
+                emit_fn=lambda e: None,
+            )
+            self.assertEqual(res["device_used"], "cpu")
+            self.assertEqual(tried_devs, ["cuda:0", "cpu"])
+
+            # 2) soundfile.write 抛 RuntimeError 不得触发 CPU 重跑合成
+            synth_calls = 0
+
+            class CountingTTS:
+                @staticmethod
+                def from_pretrained(path, **kwargs):
+                    return CountingTTS()
+
+                def generate_custom_voice(self, **kwargs):
+                    nonlocal synth_calls
+                    synth_calls += 1
+                    return [[0.0, 0.1]], 24000
+
+            class RuntimeErrSF:
+                @staticmethod
+                def write(path, data, sr):
+                    Path(path).write_bytes(b"partial")
+                    raise RuntimeError("libsndfile write failed")
+
+            with self.assertRaisesRegex(RuntimeError, "libsndfile"):
+                self.mod.run_tts(
+                    backend="torch",
+                    model_dir=model_dir,
+                    text="不重跑测试",
+                    output_path=str(out_wav),
+                    language="Chinese",
+                    variant="custom_voice",
+                    speaker="Vivian",
+                    device="auto",
+                    torch_mod=FakeTorch,
+                    qwen_tts_cls=CountingTTS,
+                    soundfile_mod=RuntimeErrSF,
+                    emit_fn=lambda e: None,
+                )
+            self.assertEqual(synth_calls, 1, "write failure must not rerun synthesis on CPU")
+            self.assertFalse(out_wav.exists())
+
 
 class _noop_ctx:
     def __init__(self, path: str) -> None:

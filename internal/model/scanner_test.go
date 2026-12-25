@@ -321,6 +321,17 @@ func TestInspectModelCapability(t *testing.T) {
 			cfg:     `["not","object"]`,
 			wantCap: CapabilityLLM,
 		},
+		{
+			name:        "tts_with_array_spk_id",
+			cfg:         `{"model_type":"qwen3_tts","tts_model_type":"base","talker_config":{"spk_id":["unexpected"]}}`,
+			wantCap:     CapabilityTTS,
+			wantTTSType: "base",
+		},
+		{
+			name:    "asr_with_non_string_arch",
+			cfg:     `{"model_type":"qwen3_asr","architectures":[123,"Qwen3ASRForConditionalGeneration"]}`,
+			wantCap: CapabilityASR,
+		},
 	}
 
 	for _, tc := range cases {

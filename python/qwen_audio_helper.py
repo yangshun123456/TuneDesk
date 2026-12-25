@@ -180,6 +180,18 @@ def prepared_audio_wav(audio_path: str, target_sr: int = 16000) -> Iterator[str]
                         if pcm:
                             wf.writeframes(pcm)
                             wrote_any = True
+                # 刷新重采样器尾帧，避免短音频或非整数倍采样率丢失末尾采样
+                tail_frames = resampler.resample(None)
+                if tail_frames:
+                    if not isinstance(tail_frames, (list, tuple)):
+                        tail_frames = [tail_frames]
+                    for out_frame in tail_frames:
+                        if out_frame is None:
+                            continue
+                        pcm = _pcm_frame_to_bytes(out_frame)
+                        if pcm:
+                            wf.writeframes(pcm)
+                            wrote_any = True
         if not wrote_any:
             raise ValueError("音频解码后为空，请确认文件未损坏。")
         yield tmp_path
@@ -567,12 +579,14 @@ def run_tts(
                     language=lang_arg,
                     instruct=cleaned_instruct or None,
                 )
+                merged, sr = _collect_mlx_tts_output(raw)
             elif variant_key == "voice_design":
                 raw = model.generate_voice_design(
                     text=cleaned_text,
                     language=lang_arg,
                     instruct=cleaned_instruct,
                 )
+                merged, sr = _collect_mlx_tts_output(raw)
             else:
                 assert validated_ref is not None
                 with prepared_audio_wav(str(validated_ref), target_sr=24000) as ref_wav:
@@ -580,7 +594,8 @@ def run_tts(
                     if cleaned_ref_text:
                         gen_kwargs["ref_text"] = cleaned_ref_text
                     raw = model.generate(**gen_kwargs)
-            merged, sr = _collect_mlx_tts_output(raw)
+                    # 必须在临时参考 WAV 清理前消费完惰性生成器
+                    merged, sr = _collect_mlx_tts_output(raw)
         except Exception as exc:
             raise RuntimeError(translate_runtime_error(exc)) from exc
         return _write_wav_and_emit(merged, sr, "mlx")
@@ -607,6 +622,9 @@ def run_tts(
         })
 
     last_exc: Optional[Exception] = None
+    synth_wav: Any = None
+    synth_sr = DEFAULT_SAMPLE_RATE
+    used_dev = ""
     for idx, cand_dev in enumerate(device_order):
         try:
             dev_map = "cuda:0" if cand_dev == "cuda" else cand_dev
@@ -643,11 +661,11 @@ def run_tts(
                     )
             if not wavs:
                 raise RuntimeError("模型未生成任何音频数据。")
-            sample_rate = int(sr or DEFAULT_SAMPLE_RATE)
-            return _write_wav_and_emit(wavs[0], sample_rate, cand_dev)
+            synth_wav = wavs[0]
+            synth_sr = int(sr or DEFAULT_SAMPLE_RATE)
+            used_dev = cand_dev
+            break
         except Exception as exc:
-            if isinstance(exc, IOError):
-                raise
             last_exc = exc
             if idx + 1 < len(device_order):
                 emit_fn({
@@ -656,7 +674,9 @@ def run_tts(
                 })
                 continue
             raise RuntimeError(translate_runtime_error(exc)) from exc
-    raise RuntimeError(translate_runtime_error(last_exc or RuntimeError("未知 TTS 错误")))
+    if not used_dev:
+        raise RuntimeError(translate_runtime_error(last_exc or RuntimeError("未知 TTS 错误")))
+    return _write_wav_and_emit(synth_wav, synth_sr, used_dev)
 
 
 def cmd_probe(backend: str) -> None:

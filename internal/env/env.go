@@ -167,9 +167,10 @@ type runtimeProbePayload struct {
 }
 
 type providerState struct {
-	Provider     string          `json:"provider"`
-	TorchVersion string          `json:"torch_version"`
-	InstalledAt  json.RawMessage `json:"installed_at,omitempty"`
+	Provider      string          `json:"provider"`
+	TorchVersion  string          `json:"torch_version"`
+	CUDAAvailable *bool           `json:"cuda_available,omitempty"`
+	InstalledAt   json.RawMessage `json:"installed_at,omitempty"`
 }
 
 type kbProbePayload struct {
@@ -434,6 +435,9 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 	}
 	if qwenState, hasQwenState := readProviderState(s.paths.QwenAudioVenvDir); hasQwenState {
 		status.QwenAudioProvider = qwenState.Provider
+		if qwenState.Provider == "cuda" && qwenState.CUDAAvailable != nil && !*qwenState.CUDAAvailable {
+			status.QwenAudioProvider = "cuda (回退cpu)"
+		}
 		status.QwenAudioProviderMismatch = computeQwenAudioMismatch(goos, qwenState.Provider, status.GPUCandidates)
 	}
 

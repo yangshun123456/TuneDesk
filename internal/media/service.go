@@ -149,17 +149,18 @@ func (s *Service) lookupModel(modelID string) (ModelRef, error) {
 }
 
 func (s *Service) resolveQwenAudioRuntime(ref ModelRef, capability string) (pythonPath, backend, helperScript string, err error) {
+	// 先校验本地目录是否存在（目录缺失时 InspectModelCapability 会回退为 llm，若先查 capability 会误报「类别不匹配」）
+	localPath := strings.TrimSpace(ref.LocalPath)
+	info, statErr := os.Stat(localPath)
+	if localPath == "" || statErr != nil || !info.IsDir() {
+		return "", "", "", errorsx.New("model_not_found", "找不到对应的本地模型目录（可能已被移动或删除），请刷新模型库。", localPath)
+	}
 	if strings.ToLower(strings.TrimSpace(ref.Capability)) != capability {
 		return "", "", "", errorsx.New(
 			"unsupported_model_capability",
 			fmt.Sprintf("所选模型类别不匹配：需要 %s 模型，当前为 %s。", strings.ToUpper(capability), strings.ToUpper(ref.Capability)),
 			fmt.Sprintf("model=%s capability=%s want=%s", ref.ID, ref.Capability, capability),
 		)
-	}
-	localPath := strings.TrimSpace(ref.LocalPath)
-	info, statErr := os.Stat(localPath)
-	if localPath == "" || statErr != nil || !info.IsDir() {
-		return "", "", "", errorsx.New("model_not_found", "找不到对应的本地模型目录（可能已被移动或删除），请刷新模型库。", localPath)
 	}
 
 	helperScript = filepath.Join(s.paths.ScriptsDir, "qwen_audio_helper.py")

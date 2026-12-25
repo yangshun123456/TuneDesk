@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"mlx-workbench/internal/errorsx"
 	"mlx-workbench/internal/task"
@@ -473,6 +474,12 @@ func (s *Service) EnsureQwenAudioVenv(ctx context.Context, pypiMirror string, on
 	prevState, hasState := readProviderState(s.paths.QwenAudioVenvDir)
 	providerSwitched := hasState && prevState.Provider != "" && prevState.Provider != targetProvider
 	pythonExists := IsExecutableFileForOS(goos, localTorchPythonPath(goos, s.paths.QwenAudioVenvDir))
+	if providerSwitched {
+		if err := removeTorchVenvDir(s.paths.QwenAudioVenvDir); err != nil {
+			return fmt.Errorf("清理旧版 qwen-audio-venv 失败: %w", err)
+		}
+		pythonExists = false
+	}
 
 	if err := os.MkdirAll(filepath.Dir(s.paths.QwenAudioVenvDir), 0o755); err != nil {
 		return fmt.Errorf("create venv parent dir %q: %w", filepath.Dir(s.paths.QwenAudioVenvDir), err)
@@ -482,7 +489,7 @@ func (s *Service) EnsureQwenAudioVenv(ctx context.Context, pypiMirror string, on
 	defer logger.finish()
 
 	if providerSwitched {
-		logger.emit("stdout", fmt.Sprintf("检测到 Qwen 语音后端变更（%s -> %s），将重新安装匹配的 torch 与 torchaudio wheel。", prevState.Provider, targetProvider))
+		logger.emit("stdout", fmt.Sprintf("检测到 Qwen 语音后端变更（%s -> %s），已清理旧环境并干净重建匹配的 torch 与 torchaudio wheel。", prevState.Provider, targetProvider))
 	}
 
 	runFn := s.runProcessFn
@@ -522,11 +529,31 @@ func (s *Service) EnsureQwenAudioVenv(ctx context.Context, pypiMirror string, on
 	if goos == "windows" && targetProvider == "cuda" && !cudaAvail {
 		logger.emit("stderr", "告警：已安装 CUDA 版 PyTorch，但当前探测到 torch.cuda.is_available() 为 False，运行时将自动回退 CPU，请检查 NVIDIA 驱动版本。")
 	}
-	if err := writeProviderState(s.paths.QwenAudioVenvDir, targetProvider, torchVer); err != nil {
+	if err := writeQwenProviderState(s.paths.QwenAudioVenvDir, targetProvider, torchVer, cudaAvail); err != nil {
 		return fmt.Errorf("写入 %s 失败: %w", providerStateFileName, err)
 	}
-	logger.emit("stdout", fmt.Sprintf("Qwen 语音环境就绪：provider=%s, torch=%s, torchaudio=%s", targetProvider, torchVer, torchaudioVer))
+	logger.emit("stdout", fmt.Sprintf("Qwen 语音环境就绪：provider=%s, torch=%s, torchaudio=%s, cuda_available=%v", targetProvider, torchVer, torchaudioVer, cudaAvail))
 	return nil
+}
+
+func writeQwenProviderState(venvDir, provider, torchVersion string, cudaAvail bool) error {
+	ts, err := json.Marshal(time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	ca := cudaAvail
+	st := providerState{
+		Provider:      strings.ToLower(strings.TrimSpace(provider)),
+		TorchVersion:  strings.TrimSpace(torchVersion),
+		CUDAAvailable: &ca,
+		InstalledAt:   ts,
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return writeFileAtomic(filepath.Join(venvDir, providerStateFileName), data, 0o644)
 }
 
 func (s *Service) probeInstalledQwenTorchVersions(
