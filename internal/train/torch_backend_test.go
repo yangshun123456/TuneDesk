@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -21,7 +22,7 @@ func setupTorchTestEnv(t *testing.T, provider string, repoID string, cfgJSON str
 	te := setupTestEnv(t)
 
 	// 创建假的 torch Python 可执行文件与 torch_train_helper.py。
-	torchPy := filepath.Join(te.paths.TorchVenvDir, "Scripts", "python")
+	torchPy := env.VenvPythonPathForOS(runtime.GOOS, te.paths.TorchVenvDir)
 	if err := os.MkdirAll(filepath.Dir(torchPy), 0o755); err != nil {
 		t.Fatalf("mkdir torch python dir: %v", err)
 	}
