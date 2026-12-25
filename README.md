@@ -1,6 +1,6 @@
 # MLX 工作台（MLX Workbench）
 
-面向 **Apple Silicon（`darwin/arm64`）** 的桌面级 `mlx-lm` 微调工作台，基于 **Wails v2 + Go + Vue 3** 构建，开箱支持国内镜像与独立 Python 环境隔离，覆盖从模型下载、数据准备、LoRA / QLoRA / DoRA 微调到 GGUF 导出与本地 OpenAI 兼容服务测试的完整流程。
+面向 **Apple Silicon（`darwin/arm64`）** 与 **Windows 64 位（`windows/amd64`）** 的桌面级微调工作台（macOS 使用 `mlx-lm`，Windows 使用按显卡分档的 PyTorch 后端与 `llama-server.exe` 推理路由），基于 **Wails v2 + Go + Vue 3** 构建，开箱支持国内镜像与独立 Python 环境隔离，覆盖从模型下载、数据准备、LoRA / QLoRA / DoRA 微调到 GGUF 导出与本地 OpenAI 兼容服务测试的完整流程。
 
 ---
 
@@ -24,9 +24,15 @@
   - Go `1.27`（见 `go.mod`）
   - Node.js 与 `pnpm`
   - Wails CLI v2（`wails`）
-- **打包 `.dmg` 额外要求**：
+- **打包 `.dmg` 额外要求（macOS）**：
   - macOS 自带的 `hdiutil`
   - 提前准备好的 `darwin/arm64` 架构 `uv` 二进制文件
+- **Windows 运行要求（`windows/amd64`）**：
+  - Windows 10（64 位）或 Windows 11，只需安装对应显卡官方驱动，**无需提前安装系统 Python、CUDA Toolkit 或 Visual Studio**。
+  - **WebView2 运行时**：安装包使用 Wails `-webview2 download` 嵌入在线引导程序；Windows 11 默认自带 WebView2，若 Windows 10 目标机未安装 WebView2，**首次安装时需要联网**自动下载 Evergreen 运行时。
+- **构建/打包 Windows NSIS 安装包额外要求**：
+  - NSIS 编译器 `makensis`（macOS 可执行 `brew install makensis`）
+  - 提前准备好的 `windows/amd64` 架构 `uv.exe`（见下文打包步骤）
 
 ---
 
@@ -145,6 +151,87 @@ wails build -platform darwin/arm64
   - 默认产物根目录：`~/Library/Application Support/MLXWorkbench/artifacts/`（含 `datasets/`、`runs/`、`adapters/`、`exports/`，可在「环境设置」修改 `artifacts_root`）
   - 默认 HF 缓存目录：`~/.cache/huggingface/hub`（支持额外添加扫描目录）
   - 升级新版本时直接将新 `.app` 覆盖到 `/Applications/` 即可，上述目录不会被删除或重置。
+
+---
+
+## Windows 兼容支持（`windows/amd64`）
+
+### 1. 交叉编译与 NSIS 安装包打包
+
+安装包**不内置**数 GB 的 PyTorch wheel，仅随包释放 `mlx-workbench.exe`、`resources\bin\uv.exe`、`THIRD_PARTY_NOTICES.md` 与 `README.md`；PyTorch 运行时在用户首次打开应用后由 `uv.exe` 按探测到的 GPU 档位按需安装。
+
+1. **仅验证 Windows 交叉编译（无需 `uv.exe`）**
+
+   ```bash
+   CGO_ENABLED=0 wails build -platform windows/amd64
+   # 产物：build/bin/MLX 工作台.exe
+   ```
+
+2. **准备官方 Windows `uv.exe` 二进制文件**
+
+   打包脚本不会自动联网下载。请从 Astral GitHub Releases（`https://github.com/astral-sh/uv/releases`）下载 **`uv-x86_64-pc-windows-msvc.zip`**，解压出 `uv.exe` 并放到 `packaging-bin/windows/uv.exe`：
+
+   ```bash
+   mkdir -p packaging-bin/windows
+   unzip -o /path/to/uv-x86_64-pc-windows-msvc.zip uv.exe -d packaging-bin/windows
+   ```
+
+   也可通过 `UV_WIN_BIN` 环境变量指定本地已有的 `uv.exe` 路径。
+
+3. **执行 NSIS 打包脚本**
+
+   确保已安装 `makensis`（macOS：`brew install makensis`）后运行：
+
+   ```bash
+   ./scripts/package-windows.sh
+   # 或自定义 uv.exe 路径
+   UV_WIN_BIN=/path/to/uv.exe ./scripts/package-windows.sh
+   ```
+
+   脚本会调用 `CGO_ENABLED=0 wails build -platform windows/amd64 -webview2 download -nsis -clean`，读取 `build/windows/installer/project.nsi` 将 `uv.exe` 释放至 `$INSTDIR\resources\bin\uv.exe`、将文档释放至 `$INSTDIR\`，最终产出 `build/bin/mlx-workbench-amd64-installer.exe`。
+
+   > **首次安装联网提示**：`-webview2 download` 仅将轻量级 WebView2 Evergreen 引导程序打入安装包；Windows 10 目标机若尚未安装 WebView2 运行时，首次运行安装器时需要保持联网以下载运行时组件。
+
+### 2. N / I / A / DirectML / CPU 能力矩阵
+
+与 `internal/env/gpu.go` 及 `internal/env/torch_install.go` 实现保持一致：
+
+| Provider | 适用环境 | LoRA | DoRA | QLoRA | BF16 | FP16 | 推荐参数规模 | 预计安装体积 / 预检磁盘 | `torch` 安装源策略 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| `cuda` | NVIDIA 独显 | ✅ | ✅ | ✅（`bitsandbytes`） | ✅ | ✅ | 视显存而定 | 约 3–4.5 GB / 6 GiB | 按驱动自动选 `cu124` / `cu126` / `cu128` |
+| `xpu` | Intel Arc / Core Ultra | ✅ | ❌ | 实验开关 | ✅ | ✅ | 视显存而定 | 约 2.5–3.5 GB / 5 GiB | `https://download.pytorch.org/whl/xpu` |
+| `rocm` | Win11 且命中 AMD 官方白名单（RX 7000/9000、Ryzen AI 等） | ✅ | ❌ | 实验开关 | ✅ | ✅ | 视显存而定 | 约 4–6 GB / 8 GiB | `https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/`（可覆写） |
+| `directml` | AMD RX 6000 系 / Win10 等未命中白名单 A 卡兜底 | ✅ | ❌ | ❌ | ❌ | ✅（遇算子不支持自动回退 FP32） | 0.5B–3B | 约 1–1.8 GB / 3 GiB | `torch-directml`（官方 PyPI，不走清华源覆盖） |
+| `cpu` | 无独显或手动回退 | ✅ | ❌ | ❌ | ❌ | ❌ | ≤ 1.5B | 约 0.6–1.2 GB / 2 GiB | `https://download.pytorch.org/whl/cpu` |
+
+> **防覆盖保护**：Windows 下 `torch-venv` 采用两步安装——先从专用源安装 `torch`（或 `torch-directml`）并写入 `torch_constraints.txt`，再按用户的 PyPI 镜像设置安装 `transformers`、`peft`、`trl` 等 HF 生态包，避免清华源将 GPU 版 `torch` 覆盖为 CPU 版。切换显卡 Provider 时会通过 `provider_state.json` 提示重装/重建。
+
+### 3. Windows 10 + AMD Radeon RX 6750 GRE 12GB（`gfx1031`）说明与预期
+
+- **后端路由**：`gfx1031`（RDNA2）不在 AMD 官方 Windows ROCm 支持列表内，且 Windows 10 不满足 Win11 ROCm 条件。应用会保守地自动推荐 **`directml`** 轻量兜底并展示风险提示。
+- **训练预期**：推荐先用标准 Hugging Face `safetensors` 小模型（如 `Qwen/Qwen2.5-0.5B-Instruct`、`Qwen/Qwen2.5-1.5B-Instruct`）跑 0.5B–3B LoRA；不支持 QLoRA / DoRA / BF16，遇到 FP16 算子不兼容时会自动回退 FP32。若需高速训练 7B 及以上模型或完整 QLoRA，建议使用 Ubuntu 双系统原生 ROCm 或 NVIDIA CUDA 环境。
+- **推理聊天推荐**：强烈建议安装带 **Vulkan** 后端的 **`llama-server.exe`**（`llama.cpp` Windows Vulkan 构建）加载 GGUF 模型进行本地聊天，在 RX 6750 GRE 12GB 上体验流畅；GGUF 模式不支持直接挂载 PEFT LoRA（需先融合再导出 GGUF）。若未安装 `llama-server.exe` 或需动态挂载未融合 LoRA 测效，应用会自动回退至内置的 `torch_server_helper.py`。
+- **真机验收清单**：
+  1. 运行 `mlx-workbench-amd64-installer.exe`，确认 Win10 WebView2 引导与窗口渲染正常；
+  2. 确认 `%LOCALAPPDATA%\MLXWorkbench\` 目录创建成功，GPU 探测识别出 RX 6750 GRE 12GB 并默认推荐 `directml`；
+  3. 通过内置 `uv.exe` 安装 `torch-directml` 与 `kb-venv`；
+  4. 下载 `Qwen/Qwen2.5-0.5B-Instruct`，验证轻量 LoRA 训练、Loss 曲线实时刷新与停止任务无孤儿进程残留；
+  5. 验证合并导出 HF → 转换 GGUF → 托管 `llama-server.exe`（Vulkan）流式聊天，以及未装 `llama-server.exe` 时回退 `torch_server_helper.py`。
+
+### 4. Windows 下 `llama.cpp` 与 GGUF 导出
+
+- 官方 `llama.cpp` Windows Release / WinGet 包通常只含二进制与 DLL（`llama-quantize.exe`、`llama-server.exe`），推荐下载 **Vulkan** 构建版本（兼容 AMD / Intel / NVIDIA 显卡）。
+- 应用按以下顺序自动探测：`自定义目录 → %LOCALAPPDATA%\MLXWorkbench\runtime\gguf-tools\ → PATH → WinGet（Links/Packages）/ LocalAppData / Program Files`。
+- 导出 GGUF 时默认**复用 `torch-venv`**（无需再装一份数 GB 的 PyTorch）：在应用内点击补齐 GGUF 转换依赖时，会向 `torch-venv` 安装锁定版本 `gguf==0.19.0`（含 `sentencepiece`、`protobuf`、`numpy`，带 `torch_constraints.txt` 保护），并自动从固定标签 `gguf-v0.19.0` 下载 `convert_hf_to_gguf.py` 到 `runtime\gguf-tools\`。
+
+### 5. Windows 数据目录与升级保护
+
+- 固定元目录：`%LOCALAPPDATA%\MLXWorkbench\`（不放入漫游 `%APPDATA%`）
+  - `app.db`、`settings.json`、`scripts\`、`artifacts\`
+  - `runtime\torch-venv\`、`runtime\gguf-tools\`、`runtime\kb-venv\`、`runtime\kb-models\`
+- 默认 HF 缓存：`%USERPROFILE%\.cache\huggingface\hub`（尊重 `HF_HOME`）
+- Hugging Face Token 存储于 **Windows 凭据管理器**（异常时回退 `0600` 本地文件），不以明文写入 `settings.json`。
+- 覆盖升级或卸载程序目录时，`%LOCALAPPDATA%\MLXWorkbench\` 内的数据库、环境、模型与产物均会完整保留。
 
 ---
 

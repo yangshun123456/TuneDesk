@@ -32,16 +32,33 @@
 
 ## 3. 打包内置工具与运行时按需安装组件
 
+### 3.1 macOS 与通用组件
+
 | 组件 | 集成方式 | 许可证 | 说明 |
 | --- | --- | --- | --- |
-| [`uv`](https://github.com/astral-sh/uv) | 打包 `.dmg` 时通过 `scripts/package-dmg.sh` 内置到 `Contents/Resources/bin/uv`（DMG 内显示为 `MLX 工作台.app`） | **Apache-2.0 OR MIT** | Astral 开发的 Python 环境与包管理器；本 Git 仓库不提交其二进制文件，分发 `.dmg` 时请一并保留本声明文件 |
+| [`uv`](https://github.com/astral-sh/uv) | macOS `.dmg` 通过 `scripts/package-dmg.sh` 内置到 `Contents/Resources/bin/uv`；Windows NSIS 安装包通过 `scripts/package-windows.sh` 内置到 `resources\bin\uv.exe` | **Apache-2.0 OR MIT** | Astral 开发的 Python 环境与包管理器；本 Git 仓库不提交其二进制文件，分发安装包时请一并保留本声明文件 |
 | [`mlx-lm`](https://github.com/ml-explore/mlx-lm) | **不内置于 `.dmg`**，用户首次配置后由 `uv` 按需安装到 `mlx-venv` | **MIT** | Apple MLX 社区提供的 Apple Silicon 语言模型推理与微调工具库 |
 | [`fastembed`](https://github.com/qdrant/fastembed) | **不内置于 `.dmg`**，用户开启知识库混合检索后由 `uv` 按需安装到 `kb-venv` | **Apache-2.0** | 轻量 CPU ONNX Runtime 文本向量推理库（无 PyTorch 依赖） |
 | [`pypdf`](https://github.com/py-pdf/pypdf) | **不内置于 `.dmg`**，随 `kb-venv` 按需安装 | **BSD-3-Clause** | 纯 Python PDF 文档文本提取库 |
 | [`python-docx`](https://github.com/python-openxml/python-docx) | **不内置于 `.dmg`**，随 `kb-venv` 按需安装 | **MIT** | DOCX 文档文本提取库 |
 | [`BAAI/bge-small-zh-v1.5`](https://huggingface.co/BAAI/bge-small-zh-v1.5) | **不内置于 `.dmg`**，用户点击下载后缓存到 `runtime/kb-models/` | **MIT** | 智源研究院开源中文语义向量模型（512 维，约 95 MB，CPU 离线推理） |
 
-用户在应用运行期间通过 `uv` 或 Homebrew 按需安装的其他第三方组件（例如 `huggingface_hub`、`transformers`、`pyyaml`、`onnxruntime`、以及可选导出链路使用的 `llama.cpp`、`gguf`、`torch`、`sentencepiece`、`protobuf`、`numpy`、`safetensors`）均由各自上游仓库分发并受其自身许可协议约束；如未来制作离线安装包并捆绑上述组件，请另行补充其许可证与 `NOTICE` 原文。
+### 3.2 Windows 按需安装组件与外部工具（不内置于 NSIS 安装包）
+
+Windows NSIS 安装包（`mlx-workbench-amd64-installer.exe`）仅内置应用主程序、`uv.exe`、`README.md`、`THIRD_PARTY_NOTICES.md` 与 Wails `-webview2 download` 引入的 Microsoft Edge WebView2 引导程序，**不包含 PyTorch wheel**。以下组件均在用户运行时按需下载/安装：
+
+| 组件 | 获取方式 | 许可证 | 说明 |
+| --- | --- | --- | --- |
+| [`PyTorch (torch)`](https://github.com/pytorch/pytorch) | **不内置**，由 `uv.exe` 按 CUDA / XPU / ROCm / CPU 专有源按需安装到 `torch-venv` | **BSD-3-Clause** | Windows 端深度学习训练与融合运行时 |
+| [`torch-directml`](https://github.com/microsoft/DirectML) | **不内置**，未命中官方 Windows ROCm 白名单的 AMD 显卡（如 Win10 + RX 6750 GRE）由 `uv.exe` 从 PyPI 按需安装 | **MIT**（附带 DirectML 二进制遵循 Microsoft 软件许可条款） | 基于 DirectML 的 PyTorch 轻量 GPU 加速插件（仅用于 0.5B–3B 小模型兜底） |
+| [`transformers`](https://github.com/huggingface/transformers) | **不内置**，随 `torch-venv` 按需安装 | **Apache-2.0** | Hugging Face 模型加载、Tokenizer 与对话模板处理库 |
+| [`peft`](https://github.com/huggingface/peft) | **不内置**，随 `torch-venv` 按需安装 | **Apache-2.0** | LoRA / DoRA / QLoRA 参数高效微调与适配器合并库 |
+| [`trl`](https://github.com/huggingface/trl) | **不内置**，随 `torch-venv` 按需安装 | **Apache-2.0** | Transformer 监督微调（SFT）辅助生态组件 |
+| [`bitsandbytes`](https://github.com/bitsandbytes-foundation/bitsandbytes) | **不内置**，CUDA 档位随 `torch-venv` 按需安装 | **MIT** | 4-bit / 8-bit 量化与 QLoRA 支撑库 |
+| [`llama.cpp`](https://github.com/ggml-org/llama.cpp) | **不内置二进制**；用户按需安装 Windows Vulkan/CUDA 构建（`llama-server.exe`、`llama-quantize.exe`），应用仅在补齐 GGUF 依赖时从固定标签 `gguf-v0.19.0` 下载 `convert_hf_to_gguf.py` 并安装 `gguf==0.19.0` | **MIT** | Windows 通用 GGUF 导出与推荐的本地 Vulkan 推理服务（`llama-server.exe`） |
+| Microsoft Edge WebView2 Evergreen Bootstrapper | 通过 `wails build -webview2 download -nsis` 随安装包引入轻量在线引导程序 | **Microsoft 软件许可条款** | Windows 10 若缺少 WebView2 运行时，首次安装时联网下载安装 Evergreen 运行时 |
+
+用户在应用运行期间通过 `uv`、Homebrew 或 WinGet 按需安装的其他第三方组件（例如 `huggingface_hub`、`datasets`、`accelerate`、`pyyaml`、`onnxruntime`、`gguf`、`sentencepiece`、`protobuf`、`numpy`、`safetensors`、`tqdm`）均由各自上游仓库分发并受其自身许可协议约束；如未来制作离线安装包并捆绑上述组件，请另行补充其许可证与 `NOTICE` 原文。
 
 ---
 
