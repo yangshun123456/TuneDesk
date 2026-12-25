@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -376,5 +377,150 @@ func TestTokenStoreDeletePropagatesKeychainError(t *testing.T) {
 	}
 	if _, statErr := os.Stat(fallbackPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected fallback file still removed even when keychain delete fails, err=%v", statErr)
+	}
+}
+
+func TestSettingsWindowsFieldsValidation(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	store := NewStore(paths)
+
+	defaults := DefaultSettings(paths)
+	if defaults.PreferredGPUIndex != -1 {
+		t.Fatalf("PreferredGPUIndex = %d, want -1", defaults.PreferredGPUIndex)
+	}
+	if defaults.PreferredProvider != "" {
+		t.Fatalf("PreferredProvider = %q, want empty", defaults.PreferredProvider)
+	}
+	if defaults.ExperimentalQLoRA {
+		t.Fatalf("ExperimentalQLoRA = true, want false")
+	}
+	if defaults.PyTorchIndexURL != "" {
+		t.Fatalf("PyTorchIndexURL = %q, want empty", defaults.PyTorchIndexURL)
+	}
+
+	for _, badProvider := range []string{"tpu", "metal", "nvidia", "mps"} {
+		cfg := DefaultSettings(paths)
+		cfg.PreferredProvider = badProvider
+		if err := store.Save(cfg); err == nil {
+			t.Fatalf("expected error for invalid preferred_provider %q", badProvider)
+		}
+	}
+
+	for _, badURL := range []string{"ftp://x", "file:///tmp/whl", "not-a-url", "https://", "http://"} {
+		cfg := DefaultSettings(paths)
+		cfg.PyTorchIndexURL = badURL
+		if err := store.Save(cfg); err == nil {
+			t.Fatalf("expected error for invalid pytorch_index_url %q", badURL)
+		}
+	}
+
+	badGPU := DefaultSettings(paths)
+	badGPU.PreferredGPUIndex = -2
+	if err := store.Save(badGPU); err == nil {
+		t.Fatalf("expected error for invalid preferred_gpu_index -2")
+	}
+
+	for _, provider := range []string{"", "cuda", "xpu", "rocm", "directml", "cpu", " CUDA "} {
+		cfg := DefaultSettings(paths)
+		cfg.PreferredProvider = provider
+		cfg.PreferredGPUIndex = 0
+		cfg.ExperimentalQLoRA = true
+		cfg.PyTorchIndexURL = "https://download.pytorch.org/whl/cu124"
+		if err := store.Save(cfg); err != nil {
+			t.Fatalf("expected provider %q to save cleanly, got: %v", provider, err)
+		}
+		got, err := store.Load()
+		if err != nil {
+			t.Fatalf("Load after Save failed: %v", err)
+		}
+		wantProvider := provider
+		if provider == " CUDA " {
+			wantProvider = "cuda"
+		}
+		if got.PreferredProvider != wantProvider {
+			t.Fatalf("PreferredProvider = %q, want %q", got.PreferredProvider, wantProvider)
+		}
+		if got.PreferredGPUIndex != 0 {
+			t.Fatalf("PreferredGPUIndex = %d, want 0", got.PreferredGPUIndex)
+		}
+		if !got.ExperimentalQLoRA {
+			t.Fatalf("ExperimentalQLoRA = false, want true")
+		}
+		if got.PyTorchIndexURL != cfg.PyTorchIndexURL {
+			t.Fatalf("PyTorchIndexURL = %q, want %q", got.PyTorchIndexURL, cfg.PyTorchIndexURL)
+		}
+	}
+}
+
+func TestSettingsLegacyJSONDefaults(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	store := NewStore(paths)
+
+	legacy := []byte(`{
+  "hf_endpoint": "https://hf-mirror.com",
+  "pypi_mirror": "tsinghua",
+  "default_port": 8080,
+  "onboarding_done": true
+}`)
+
+	var direct Settings
+	if err := json.Unmarshal(legacy, &direct); err != nil {
+		t.Fatalf("json.Unmarshal legacy failed: %v", err)
+	}
+	if direct.PreferredGPUIndex != -1 {
+		t.Fatalf("direct PreferredGPUIndex = %d, want -1", direct.PreferredGPUIndex)
+	}
+	if direct.PreferredProvider != "" {
+		t.Fatalf("direct PreferredProvider = %q, want empty", direct.PreferredProvider)
+	}
+	if direct.ExperimentalQLoRA {
+		t.Fatalf("direct ExperimentalQLoRA = true, want false")
+	}
+	if direct.PyTorchIndexURL != "" {
+		t.Fatalf("direct PyTorchIndexURL = %q, want empty", direct.PyTorchIndexURL)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(paths.SettingsPath), 0o755); err != nil {
+		t.Fatalf("mkdir settings dir: %v", err)
+	}
+	if err := os.WriteFile(paths.SettingsPath, legacy, 0o644); err != nil {
+		t.Fatalf("write legacy settings.json: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load legacy failed: %v", err)
+	}
+	if loaded.PreferredGPUIndex != -1 {
+		t.Fatalf("loaded PreferredGPUIndex = %d, want -1", loaded.PreferredGPUIndex)
+	}
+
+	// 显式为 0 时必须保持为 0（不可被覆盖为 -1）
+	explicitZero := []byte(`{"hf_endpoint":"https://hf-mirror.com","preferred_gpu_index":0}`)
+	var zeroCfg Settings
+	if err := json.Unmarshal(explicitZero, &zeroCfg); err != nil {
+		t.Fatalf("json.Unmarshal explicit 0 failed: %v", err)
+	}
+	if zeroCfg.PreferredGPUIndex != 0 {
+		t.Fatalf("explicit 0 PreferredGPUIndex = %d, want 0", zeroCfg.PreferredGPUIndex)
+	}
+	if err := os.WriteFile(paths.SettingsPath, explicitZero, 0o644); err != nil {
+		t.Fatalf("write explicit 0 settings.json: %v", err)
+	}
+	loadedZero, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load explicit 0 failed: %v", err)
+	}
+	if loadedZero.PreferredGPUIndex != 0 {
+		t.Fatalf("loaded explicit 0 PreferredGPUIndex = %d, want 0", loadedZero.PreferredGPUIndex)
+	}
+
+	// 显式 null 应回填为 -1
+	explicitNull := []byte(`{"hf_endpoint":"https://hf-mirror.com","preferred_gpu_index":null}`)
+	var nullCfg Settings
+	if err := json.Unmarshal(explicitNull, &nullCfg); err != nil {
+		t.Fatalf("json.Unmarshal explicit null failed: %v", err)
+	}
+	if nullCfg.PreferredGPUIndex != -1 {
+		t.Fatalf("explicit null PreferredGPUIndex = %d, want -1", nullCfg.PreferredGPUIndex)
 	}
 }

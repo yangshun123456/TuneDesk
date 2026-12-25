@@ -18,6 +18,8 @@ const (
 	DefaultPyPIMirror = "tsinghua"
 	// DefaultAPIPort 默认本地 API 服务端口。
 	DefaultAPIPort = 8080
+	// DefaultPreferredGPUIndex 默认 GPU 选择策略（-1 表示自动选择）。
+	DefaultPreferredGPUIndex = -1
 )
 
 // Settings 保存应用级用户设置（持久化到 settings.json）。
@@ -31,6 +33,30 @@ type Settings struct {
 	CustomUVPath        string   `json:"custom_uv_path"`
 	DefaultPort         int      `json:"default_port"`
 	OnboardingDone      bool     `json:"onboarding_done"`
+	PreferredProvider   string   `json:"preferred_provider"`
+	PreferredGPUIndex   int      `json:"preferred_gpu_index"`
+	ExperimentalQLoRA   bool     `json:"experimental_qlora"`
+	PyTorchIndexURL     string   `json:"pytorch_index_url"`
+}
+
+// UnmarshalJSON 在反序列化旧版 settings.json 时区分缺失的 preferred_gpu_index 与显式 0：
+// 字段缺失或为 null 时默认回填为 -1（自动选择），显式 0 保持不变。
+func (s *Settings) UnmarshalJSON(data []byte) error {
+	type settingsAlias Settings
+	raw := struct {
+		settingsAlias
+		PreferredGPUIndex *int `json:"preferred_gpu_index"`
+	}{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*s = Settings(raw.settingsAlias)
+	if raw.PreferredGPUIndex == nil {
+		s.PreferredGPUIndex = DefaultPreferredGPUIndex
+	} else {
+		s.PreferredGPUIndex = *raw.PreferredGPUIndex
+	}
+	return nil
 }
 
 // DefaultSettings 返回基于路径配置的默认设置。
@@ -43,6 +69,10 @@ func DefaultSettings(paths Paths) Settings {
 		HFCacheDirs:         []string{paths.DefaultHFCacheDir},
 		DefaultPort:         DefaultAPIPort,
 		OnboardingDone:      false,
+		PreferredProvider:   "",
+		PreferredGPUIndex:   DefaultPreferredGPUIndex,
+		ExperimentalQLoRA:   false,
+		PyTorchIndexURL:     "",
 	}
 }
 
@@ -100,6 +130,17 @@ func (s *Store) Save(cfg Settings) error {
 	if normalized.DefaultPort < 1 || normalized.DefaultPort > 65535 {
 		return fmt.Errorf("invalid default_port %d: must be between 1 and 65535", normalized.DefaultPort)
 	}
+	if !isValidPreferredProvider(normalized.PreferredProvider) {
+		return fmt.Errorf("invalid preferred_provider %q: must be one of \"\", \"cuda\", \"xpu\", \"rocm\", \"directml\", \"cpu\"", normalized.PreferredProvider)
+	}
+	if normalized.PreferredGPUIndex < -1 {
+		return fmt.Errorf("invalid preferred_gpu_index %d: must be -1 (auto) or >= 0", normalized.PreferredGPUIndex)
+	}
+	if normalized.PyTorchIndexURL != "" {
+		if err := validateEndpointURL("pytorch_index_url", normalized.PyTorchIndexURL); err != nil {
+			return err
+		}
+	}
 
 	data, err := json.MarshalIndent(normalized, "", "  ")
 	if err != nil {
@@ -107,6 +148,15 @@ func (s *Store) Save(cfg Settings) error {
 	}
 	data = append(data, '\n')
 	return writeFileAtomic(s.paths.SettingsPath, data, 0o644)
+}
+
+func isValidPreferredProvider(provider string) bool {
+	switch provider {
+	case "", "cuda", "xpu", "rocm", "directml", "cpu":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateEndpointURL(fieldName, raw string) error {
@@ -133,6 +183,8 @@ func normalizeSettings(cfg Settings, defaults Settings) Settings {
 	}
 	cfg.CustomLlamaCPPDir = strings.TrimSpace(cfg.CustomLlamaCPPDir)
 	cfg.CustomUVPath = strings.TrimSpace(cfg.CustomUVPath)
+	cfg.PreferredProvider = strings.ToLower(strings.TrimSpace(cfg.PreferredProvider))
+	cfg.PyTorchIndexURL = strings.TrimSpace(cfg.PyTorchIndexURL)
 
 	dirs := make([]string, 0, len(cfg.HFCacheDirs))
 	for _, d := range cfg.HFCacheDirs {

@@ -1,20 +1,16 @@
 package config
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 const (
-	// TokenSourceKeychain 表示 Token 来自 macOS Keychain。
+	// TokenSourceKeychain 表示 Token 来自系统凭据存储（macOS Keychain / Windows Credential Manager）。
 	TokenSourceKeychain = "keychain"
 	// TokenSourceFile 表示 Token 来自 0600 权限的回退 JSON 文件。
 	TokenSourceFile = "file"
@@ -22,20 +18,19 @@ const (
 	defaultKeychainService = "mlx-workbench.hf-token"
 	defaultKeychainAccount = "default"
 	fallbackTokenFileName  = "hf_token.json"
-	keychainTimeout        = 5 * time.Second
 )
 
-// ErrTokenNotFound 表示 Keychain 中不存在目标条目。
+// ErrTokenNotFound 表示系统凭据存储中不存在目标条目。
 var ErrTokenNotFound = errors.New("token not found")
 
-// KeychainBackend 抽象底层系统钥匙串操作，便于测试注入而不触碰用户真实 Keychain。
+// KeychainBackend 抽象底层系统钥匙串/凭据管理器操作，便于测试注入而不触碰用户真实凭据。
 type KeychainBackend interface {
 	Get(service, account string) (string, error)
 	Set(service, account, value string) error
 	Delete(service, account string) error
 }
 
-// TokenStore 管理 Hugging Face Token，优先使用 macOS Keychain，失败时退回 0600 权限 JSON 文件。
+// TokenStore 管理 Hugging Face Token，优先使用系统凭据存储，失败或不可用时退回 0600 权限 JSON 文件。
 type TokenStore struct {
 	filePath string
 	service  string
@@ -47,13 +42,13 @@ type tokenFilePayload struct {
 	HFToken string `json:"hf_token"`
 }
 
-// NewTokenStore 创建默认 TokenStore（使用 macOS security CLI + 应用支持目录回退文件）。
+// NewTokenStore 创建默认 TokenStore（使用当前平台凭据后端 + 应用支持目录回退文件）。
 func NewTokenStore(appSupportDir string) TokenStore {
 	return TokenStore{
 		filePath: filepath.Join(appSupportDir, fallbackTokenFileName),
 		service:  defaultKeychainService,
 		account:  defaultKeychainAccount,
-		keychain: macOSKeychainBackend{},
+		keychain: newDefaultKeychainBackend(),
 	}
 }
 
@@ -67,7 +62,7 @@ func NewTokenStoreWithBackend(fallbackPath string, backend KeychainBackend) Toke
 	}
 }
 
-// GetHFToken 读取 HF Token（优先 Keychain，不存在或不可用时检查回退文件）。
+// GetHFToken 读取 HF Token（优先系统凭据存储，不存在或不可用时检查回退文件）。
 func (t TokenStore) GetHFToken() (string, error) {
 	token, _, err := t.GetHFTokenWithSource()
 	return token, err
@@ -100,7 +95,7 @@ func (t TokenStore) GetHFTokenWithSource() (string, string, error) {
 	return tok, TokenSourceFile, nil
 }
 
-// SetHFToken 保存 HF Token（优先写入 Keychain，失败时原子写入 0600 文件）。
+// SetHFToken 保存 HF Token（优先写入系统凭据存储，失败时原子写入 0600 文件）。
 func (t TokenStore) SetHFToken(token string) error {
 	_, err := t.SetHFTokenWithSource(token)
 	return err
@@ -134,7 +129,7 @@ func (t TokenStore) SetHFTokenWithSource(token string) (string, error) {
 	return TokenSourceFile, nil
 }
 
-// DeleteHFToken 同时清理 Keychain 与回退文件中的 HF Token，并透传实际删除错误。
+// DeleteHFToken 同时清理系统凭据存储与回退文件中的 HF Token，并透传实际删除错误。
 func (t TokenStore) DeleteHFToken() error {
 	var errs []error
 	if t.keychain != nil {
@@ -146,66 +141,4 @@ func (t TokenStore) DeleteHFToken() error {
 		errs = append(errs, fmt.Errorf("remove fallback token file: %w", err))
 	}
 	return errors.Join(errs...)
-}
-
-type macOSKeychainBackend struct{}
-
-func (macOSKeychainBackend) Get(service, account string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account, "-w")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("security find-generic-password timeout: %w", ctx.Err())
-		}
-		if isKeychainItemNotFound(err, stderr.String()) {
-			return "", ErrTokenNotFound
-		}
-		return "", fmt.Errorf("security find-generic-password: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	return strings.TrimSpace(stdout.String()), nil
-}
-
-func (macOSKeychainBackend) Set(service, account, value string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", value)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("security add-generic-password timeout: %w", ctx.Err())
-		}
-		return fmt.Errorf("security add-generic-password: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
-}
-
-func (macOSKeychainBackend) Delete(service, account string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "security", "delete-generic-password", "-s", service, "-a", account)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("security delete-generic-password timeout: %w", ctx.Err())
-		}
-		if isKeychainItemNotFound(err, stderr.String()) {
-			return nil
-		}
-		return fmt.Errorf("security delete-generic-password: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
-}
-
-func isKeychainItemNotFound(err error, stderr string) bool {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
-		return true
-	}
-	return strings.Contains(strings.ToLower(stderr), "could not be found")
 }
