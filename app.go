@@ -1244,20 +1244,25 @@ func (a *App) TrainEstimateMemory(cfg train.RunConfig) (train.MemoryEstimate, er
 	budgetGB := totalMemGB * 0.75
 	if a.env != nil {
 		if st, detectErr := a.env.Detect(a.opContext()); detectErr == nil {
-			if strings.TrimSpace(st.Provider) != "" {
-				provider = st.Provider
-			}
-			if st.TotalMemGB > 0 {
-				totalMemGB = st.TotalMemGB
-			}
-			if st.VRAMGB > 0 {
-				budgetGB = st.VRAMGB
-			} else {
-				budgetGB = totalMemGB * 0.75
-			}
+			provider, budgetGB = resolveTorchEstimateInputs(cfg.Provider, st, totalMemGB)
 		}
 	}
 	return train.EstimateMemoryForBackend(cfg, sizeBytes, backend, provider, budgetGB), nil
+}
+
+func resolveTorchEstimateInputs(cfgProvider string, st env.Status, fallbackTotalMemGB float64) (provider string, budgetGB float64) {
+	provider = strings.TrimSpace(cfgProvider)
+	if provider == "" && strings.TrimSpace(st.Provider) != "" {
+		provider = strings.TrimSpace(st.Provider)
+	}
+	totalMemGB := fallbackTotalMemGB
+	if st.TotalMemGB > 0 {
+		totalMemGB = st.TotalMemGB
+	}
+	if !strings.EqualFold(provider, "cpu") && st.VRAMGB > 0 {
+		return provider, st.VRAMGB
+	}
+	return provider, totalMemGB * 0.75
 }
 
 // TrainStart 启动 LoRA/DoRA/QLoRA 微调任务并返回 runID。

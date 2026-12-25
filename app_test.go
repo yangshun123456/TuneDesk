@@ -12,6 +12,7 @@ import (
 
 	"mlx-workbench/internal/config"
 	"mlx-workbench/internal/db"
+	"mlx-workbench/internal/env"
 	"mlx-workbench/internal/task"
 	"mlx-workbench/internal/train"
 )
@@ -527,5 +528,75 @@ func TestInitWithPathsRecoversStaleRunningRows(t *testing.T) {
 	defer app2.shutdown(context.Background())
 	if app2.InitError() != "" {
 		t.Fatalf("expected empty InitError after successful init, got %q", app2.InitError())
+	}
+}
+
+func TestResolveTorchEstimateInputs(t *testing.T) {
+	cases := []struct {
+		name               string
+		cfgProvider        string
+		st                 env.Status
+		fallbackTotalMemGB float64
+		wantProvider       string
+		wantBudgetGB       float64
+	}{
+		{
+			name:               "explicit_cpu_overrides_cuda_and_ignores_vram",
+			cfgProvider:        "cpu",
+			st:                 env.Status{Provider: "cuda", VRAMGB: 8, TotalMemGB: 32},
+			fallbackTotalMemGB: 16,
+			wantProvider:       "cpu",
+			wantBudgetGB:       24,
+		},
+		{
+			name:               "explicit_gpu_provider_preserved_with_vram",
+			cfgProvider:        "directml",
+			st:                 env.Status{Provider: "cuda", VRAMGB: 8, TotalMemGB: 32},
+			fallbackTotalMemGB: 16,
+			wantProvider:       "directml",
+			wantBudgetGB:       8,
+		},
+		{
+			name:               "empty_provider_falls_back_to_detected_cuda_vram",
+			cfgProvider:        "  ",
+			st:                 env.Status{Provider: "cuda", VRAMGB: 12, TotalMemGB: 32},
+			fallbackTotalMemGB: 16,
+			wantProvider:       "cuda",
+			wantBudgetGB:       12,
+		},
+		{
+			name:               "empty_provider_detected_cpu_ignores_stale_vram",
+			cfgProvider:        "",
+			st:                 env.Status{Provider: "cpu", VRAMGB: 8, TotalMemGB: 20},
+			fallbackTotalMemGB: 16,
+			wantProvider:       "cpu",
+			wantBudgetGB:       15,
+		},
+		{
+			name:               "zero_vram_falls_back_to_detected_ram_budget",
+			cfgProvider:        "",
+			st:                 env.Status{Provider: "directml", VRAMGB: 0, TotalMemGB: 32},
+			fallbackTotalMemGB: 16,
+			wantProvider:       "directml",
+			wantBudgetGB:       24,
+		},
+		{
+			name:               "zero_detected_ram_falls_back_to_fallback_ram_budget",
+			cfgProvider:        "CPU",
+			st:                 env.Status{Provider: "cuda", VRAMGB: 8, TotalMemGB: 0},
+			fallbackTotalMemGB: 16,
+			wantProvider:       "CPU",
+			wantBudgetGB:       12,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotProvider, gotBudget := resolveTorchEstimateInputs(tc.cfgProvider, tc.st, tc.fallbackTotalMemGB)
+			if gotProvider != tc.wantProvider || gotBudget != tc.wantBudgetGB {
+				t.Fatalf("resolveTorchEstimateInputs(%q, %+v, %v) = (%q, %v), want (%q, %v)",
+					tc.cfgProvider, tc.st, tc.fallbackTotalMemGB, gotProvider, gotBudget, tc.wantProvider, tc.wantBudgetGB)
+			}
+		})
 	}
 }
