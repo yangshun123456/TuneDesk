@@ -131,7 +131,7 @@ func IsProtectedPathForOS(goos, target string, extraPaths ...string) bool {
 	var protected []string
 	if goos == "windows" {
 		cleanTarget = cleanWindowsPath(trimmed)
-		if cleanTarget == "" || cleanTarget == "." || cleanTarget == `\` || isWindowsDriveRoot(cleanTarget) {
+		if cleanTarget == "" || cleanTarget == "." || cleanTarget == `\` || isWindowsDriveRoot(cleanTarget) || isWindowsBareUNCRoot(cleanTarget) {
 			return true
 		}
 		protected = []string{
@@ -288,6 +288,16 @@ func cleanWindowsPath(raw string) string {
 		return "."
 	}
 
+	// 将扩展长度路径前缀归一化为标准盘符或 UNC 路径，避免绕过保护与祖先校验
+	if strings.HasPrefix(s, `\\?\`) || strings.HasPrefix(s, `\\.\`) {
+		rest := s[4:]
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+			s = `\\` + rest[4:]
+		} else if len(rest) >= 3 && isASCIIAlpha(rest[0]) && rest[1] == ':' && rest[2] == '\\' {
+			s = rest
+		}
+	}
+
 	// 处理盘符前缀（如 C:\... 或 C:relative）
 	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
 		drive := s[:2]
@@ -344,6 +354,19 @@ func cleanWindowsPath(raw string) string {
 
 func isWindowsDriveRoot(p string) bool {
 	return len(p) == 3 && isASCIIAlpha(p[0]) && p[1] == ':' && p[2] == '\\'
+}
+
+// isWindowsBareUNCRoot 判断已归一化的 Windows 路径是否为裸 UNC 根（\\、\\server 或 \\server\share\）。
+func isWindowsBareUNCRoot(p string) bool {
+	if !strings.HasPrefix(p, `\\`) {
+		return false
+	}
+	trimmed := strings.TrimSuffix(p[2:], `\`)
+	if trimmed == "" {
+		return true
+	}
+	parts := strings.Split(trimmed, `\`)
+	return len(parts) <= 2
 }
 
 func isASCIIAlpha(b byte) bool {

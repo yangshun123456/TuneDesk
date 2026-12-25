@@ -113,6 +113,16 @@ func TestIsProtectedPathWindowsCaseInsensitive(t *testing.T) {
 		`c:\users\demo`,
 		`C:\Users\demo\AppData\Local`,
 		p.AppSupportDir,
+		`\\?\C:\`,
+		`\\.\C:\`,
+		`\\?\C:\Windows`,
+		`\\?\c:\users\demo`,
+		`\\`,
+		`\\server`,
+		`\\server\share`,
+		`\\server\share\`,
+		`\\?\UNC\server\share`,
+		`\\.\unc\server\share\`,
 	}
 	for _, target := range protectedCases {
 		if !IsProtectedPathForOS("windows", target, p.AppSupportDir, p.DefaultArtifactsDir) {
@@ -120,9 +130,16 @@ func TestIsProtectedPathWindowsCaseInsensitive(t *testing.T) {
 		}
 	}
 
-	allowed := `C:\Users\demo\models\qwen`
-	if IsProtectedPathForOS("windows", allowed, p.AppSupportDir, p.DefaultArtifactsDir) {
-		t.Errorf("IsProtectedPathForOS(windows, %q) = true, want false", allowed)
+	allowedCases := []string{
+		`C:\Users\demo\models\qwen`,
+		`\\?\C:\Users\demo\models\qwen`,
+		`\\server\share\models\qwen`,
+		`\\?\UNC\server\share\models\qwen`,
+	}
+	for _, allowed := range allowedCases {
+		if IsProtectedPathForOS("windows", allowed, p.AppSupportDir, p.DefaultArtifactsDir) {
+			t.Errorf("IsProtectedPathForOS(windows, %q) = true, want false", allowed)
+		}
 	}
 }
 
@@ -140,6 +157,12 @@ func TestIsSameOrAncestorWindows(t *testing.T) {
 		{`C:\Users\demo\..\demo`, `C:\Users\demo\app`, true},
 		{`\\server\share`, `\\SERVER\SHARE\dir`, true},
 		{`\\server\share`, `\\server\share2\dir`, false},
+		{`\\?\C:\Users\Demo`, `c:\users\demo\app`, true},
+		{`C:\Users\Demo`, `\\?\c:\users\demo\app`, true},
+		{`\\.\C:\`, `C:\Windows`, true},
+		{`\\?\UNC\server\share`, `\\SERVER\SHARE\dir`, true},
+		{`\\.\unc\server\share\dir`, `\\server\share\dir\sub`, true},
+		{`\\?\UNC\server\share`, `\\server\share2\dir`, false},
 	}
 	for _, tc := range cases {
 		if got := IsSameOrAncestorForOS("windows", tc.candidate, tc.target); got != tc.want {
