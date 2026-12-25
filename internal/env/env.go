@@ -84,10 +84,16 @@ type Status struct {
 	TTSPackages       string              `json:"tts_packages"`
 	EspeakFound       bool                `json:"espeak_found"`
 	EspeakPath        string              `json:"espeak_path"`
-	VLMVenvReady      bool                `json:"vlm_venv_ready"`
-	VLMVersion        string              `json:"vlm_version"`
-	TorchPillowReady  bool                `json:"torch_pillow_ready"`
-	OllamaPath        string              `json:"ollama_path"`
+	VLMVenvReady              bool                `json:"vlm_venv_ready"`
+	VLMVersion                string              `json:"vlm_version"`
+	TorchPillowReady          bool                `json:"torch_pillow_ready"`
+	MLXAudioVenvReady         bool                `json:"mlx_audio_venv_ready"`
+	MLXAudioVersion           string              `json:"mlx_audio_version"`
+	QwenAudioVenvReady        bool                `json:"qwen_audio_venv_ready"`
+	QwenAudioPackages         string              `json:"qwen_audio_packages"`
+	QwenAudioProvider         string              `json:"qwen_audio_provider"`
+	QwenAudioProviderMismatch bool                `json:"qwen_audio_provider_mismatch"`
+	OllamaPath                string              `json:"ollama_path"`
 	Platform          string              `json:"platform"`
 	Backend           string              `json:"backend"`
 	Provider          string              `json:"provider"`
@@ -127,8 +133,10 @@ type Service struct {
 	ggufInstallMu  sync.Mutex
 	kbInstallMu    sync.Mutex
 	asrInstallMu   sync.Mutex
-	ttsInstallMu   sync.Mutex
-	vlmInstallMu   sync.Mutex
+	ttsInstallMu       sync.Mutex
+	vlmInstallMu       sync.Mutex
+	mlxAudioInstallMu  sync.Mutex
+	qwenAudioInstallMu sync.Mutex
 
 	lastStatusMu sync.RWMutex
 	lastStatus   *Status
@@ -405,6 +413,28 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 			status.VLMVenvReady = true
 			status.VLMVersion = vlmPayload.Version
 		}
+
+		mlxAudioPayload, mlxAudioOK, err := s.probeMLXAudioVenv(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		if mlxAudioOK && mlxAudioPayload.MLXAudio && mlxAudioPayload.Soundfile && mlxAudioPayload.AV {
+			status.MLXAudioVenvReady = true
+			status.MLXAudioVersion = mlxAudioPayload.MLXAudioVersion
+		}
+	}
+
+	qwenPayload, qwenOK, err := s.probeQwenAudioVenv(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	if qwenOK {
+		status.QwenAudioVenvReady = qwenPayload.QwenASR && qwenPayload.QwenTTS && qwenPayload.AV
+		status.QwenAudioPackages = formatQwenAudioPackages(qwenPayload)
+	}
+	if qwenState, hasQwenState := readProviderState(s.paths.QwenAudioVenvDir); hasQwenState {
+		status.QwenAudioProvider = qwenState.Provider
+		status.QwenAudioProviderMismatch = computeQwenAudioMismatch(goos, qwenState.Provider, status.GPUCandidates)
 	}
 
 	status.KBModelName = DefaultKBEmbedModel

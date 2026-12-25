@@ -1,10 +1,16 @@
 package env
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"mlx-workbench/internal/config"
+	"mlx-workbench/internal/sysmon"
+	"mlx-workbench/internal/task"
 )
 
 func TestBuildASRVenvCmds(t *testing.T) {
@@ -103,5 +109,200 @@ func TestFindEspeakNGForOS(t *testing.T) {
 	}
 	if gotWin := FindEspeakNGForOS("windows", "", []string{winDir}); gotWin != winBin {
 		t.Fatalf("FindEspeakNGForOS windows = %q, want %q", gotWin, winBin)
+	}
+}
+
+func TestBuildMLXAudioVenvCmds(t *testing.T) {
+	venvDir := "/tmp/runtime/mlx-audio-venv"
+	cmds := BuildMLXAudioVenvCmds("uv", venvDir, "tsinghua", "", nil)
+	if len(cmds) != 2 {
+		t.Fatalf("len(cmds) = %d, want 2", len(cmds))
+	}
+	if !hasFlagValue(cmds[1].Args, "--index-url", TsinghuaPyPIIndexURL) {
+		t.Fatalf("expected tsinghua mirror: %v", cmds[1].Args)
+	}
+	for _, pkg := range []string{"mlx-audio", "soundfile", "av"} {
+		if !slices.Contains(cmds[1].Args, pkg) {
+			t.Fatalf("expected pkg %q in %v", pkg, cmds[1].Args)
+		}
+	}
+}
+
+func TestBuildQwenAudioVenvCmds(t *testing.T) {
+	// Windows CUDA 12.6
+	winDir := `C:\Users\demo\runtime\qwen-audio-venv`
+	winCmds := BuildQwenAudioVenvCmds("windows", "uv.exe", winDir, "cuda", "12.6", "tsinghua", "", "", nil)
+	if len(winCmds) != 3 {
+		t.Fatalf("windows cuda len(cmds) = %d, want 3", len(winCmds))
+	}
+	if !hasFlagValue(winCmds[1].Args, "--index-url", TorchIndexCUDA126) {
+		t.Fatalf("expected CUDA126 index in step 1: %v", winCmds[1].Args)
+	}
+	for _, pkg := range []string{"torch", "torchaudio"} {
+		if !slices.Contains(winCmds[1].Args, pkg) {
+			t.Fatalf("expected %q in step 1: %v", pkg, winCmds[1].Args)
+		}
+	}
+	if !hasFlagValue(winCmds[2].Args, "-c", winDir+`\torch_constraints.txt`) {
+		t.Fatalf("expected -c constraints in step 2: %v", winCmds[2].Args)
+	}
+	if !hasFlagValue(winCmds[2].Args, "--override", winDir+`\overrides.txt`) {
+		t.Fatalf("expected --override overrides in step 2: %v", winCmds[2].Args)
+	}
+	for _, pkg := range []string{"qwen-asr", "qwen-tts", "av"} {
+		if !slices.Contains(winCmds[2].Args, pkg) {
+			t.Fatalf("expected %q in step 2: %v", pkg, winCmds[2].Args)
+		}
+	}
+
+	// Windows CPU
+	cpuCmds := BuildQwenAudioVenvCmds("windows", "uv.exe", winDir, "cpu", "", "default", "", "", nil)
+	if !hasFlagValue(cpuCmds[1].Args, "--index-url", TorchIndexCPU) {
+		t.Fatalf("expected CPU index in step 1: %v", cpuCmds[1].Args)
+	}
+
+	// macOS HF fallback
+	macDir := "/tmp/runtime/qwen-audio-venv"
+	macCmds := BuildQwenAudioVenvCmds("darwin", "uv", macDir, "mps", "", "tsinghua", "", "", nil)
+	if len(macCmds) != 3 {
+		t.Fatalf("darwin len(cmds) = %d, want 3", len(macCmds))
+	}
+	if !hasFlagValue(macCmds[1].Args, "--index-url", TsinghuaPyPIIndexURL) {
+		t.Fatalf("expected tsinghua mirror on macOS step 1: %v", macCmds[1].Args)
+	}
+	if !hasFlagValue(macCmds[2].Args, "--override", macDir+"/overrides.txt") {
+		t.Fatalf("expected --override on macOS step 2: %v", macCmds[2].Args)
+	}
+}
+
+func TestQwenAudioOverridesAndConstraints(t *testing.T) {
+	dir := t.TempDir()
+	ovPath := filepath.Join(dir, "overrides.txt")
+	if err := WriteQwenAudioOverridesFile(ovPath); err != nil {
+		t.Fatalf("WriteQwenAudioOverridesFile: %v", err)
+	}
+	ovBytes, err := os.ReadFile(ovPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ovBytes) != "transformers==4.57.6\n" {
+		t.Fatalf("overrides = %q, want %q", string(ovBytes), "transformers==4.57.6\n")
+	}
+
+	cPath := filepath.Join(dir, "torch_constraints.txt")
+	if err := WriteQwenTorchConstraintsFile(cPath, "2.6.0", "2.6.0"); err != nil {
+		t.Fatalf("WriteQwenTorchConstraintsFile: %v", err)
+	}
+	cBytes, err := os.ReadFile(cPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(cBytes)
+	if !strings.Contains(got, "torch==2.6.0\n") || !strings.Contains(got, "torchaudio==2.6.0\n") {
+		t.Fatalf("unexpected constraints content: %q", got)
+	}
+	if err := WriteQwenTorchConstraintsFile(cPath, "2.6.0\n--extra-index-url evil", "2.6.0"); err == nil {
+		t.Fatal("expected invalid version string to fail")
+	}
+}
+
+func TestQwenAudioProviderMismatchDetection(t *testing.T) {
+	nvidiaGPUs := []GPUInfo{{Index: 0, Name: "RTX 4070", Vendor: "nvidia", CUDAVersion: "12.6"}}
+	amdGPUs := []GPUInfo{{Index: 0, Name: "RX 6750 GRE", Vendor: "amd"}}
+
+	if !computeQwenAudioMismatch("windows", "cpu", nvidiaGPUs) {
+		t.Fatal("expected mismatch when cpu installed with nvidia GPU")
+	}
+	if !computeQwenAudioMismatch("windows", "cuda", amdGPUs) {
+		t.Fatal("expected mismatch when cuda installed without nvidia GPU")
+	}
+	if computeQwenAudioMismatch("windows", "cuda", nvidiaGPUs) {
+		t.Fatal("did not expect mismatch when cuda matches nvidia GPU")
+	}
+	if computeQwenAudioMismatch("darwin", "mps", nil) {
+		t.Fatal("did not expect mismatch on darwin")
+	}
+}
+
+func TestEnsureMLXAudioVenvRejectsWindows(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.PathsForHome(tmp)
+	svc := NewService(paths, config.NewStore(paths), config.TokenStore{}, nil)
+	svc.goos = "windows"
+	if err := svc.EnsureMLXAudioVenv(context.Background(), "tsinghua", nil); err == nil {
+		t.Fatal("expected windows EnsureMLXAudioVenv to return error")
+	}
+}
+
+func TestEnsureQwenAudioVenvSwitchesProviderEvenWhenPythonExists(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.PathsForHome(tmp)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	// 预先放置一个 fake python 与旧 provider_state.json (cpu)
+	pyPath := filepath.Join(paths.QwenAudioVenvDir, "Scripts", "python.exe")
+	if err := os.MkdirAll(filepath.Dir(pyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pyPath, []byte("exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeProviderState(paths.QwenAudioVenvDir, "cpu", "2.6.0"); err != nil {
+		t.Fatal(err)
+	}
+	fakeUV := filepath.Join(tmp, "uv.exe")
+	if err := os.WriteFile(fakeUV, []byte("uv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := config.NewStore(paths)
+	cfg := config.DefaultSettings(paths)
+	cfg.CustomUVPath = fakeUV
+	if err := settings.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(paths, settings, config.TokenStore{}, nil)
+	svc.goos = "windows"
+	svc.readSysmonFn = func(string) (sysmon.Snapshot, error) {
+		return sysmon.Snapshot{FreeDiskBytes: 50 * 1024 * 1024 * 1024}, nil
+	}
+	svc.detectGPUsFn = func(context.Context) []GPUInfo {
+		return []GPUInfo{{Index: 0, Name: "RTX 4070", Vendor: "nvidia", CUDAVersion: "12.6"}}
+	}
+
+	var specs []task.ProcessSpec
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		specs = append(specs, spec)
+		if slices.Contains(spec.Args, "-c") && strings.Contains(strings.Join(spec.Args, " "), "torchaudio") {
+			onLine("stdout", `{"torch":"2.6.0","torchaudio":"2.6.0","cuda_available":true}`)
+		}
+		return nil
+	}
+
+	if err := svc.EnsureQwenAudioVenv(context.Background(), "tsinghua", nil); err != nil {
+		t.Fatalf("EnsureQwenAudioVenv failed: %v", err)
+	}
+
+	sawCudaInstall := false
+	sawPipOverride := false
+	for _, sp := range specs {
+		if hasFlagValue(sp.Args, "--index-url", TorchIndexCUDA126) && slices.Contains(sp.Args, "torch") && slices.Contains(sp.Args, "torchaudio") {
+			sawCudaInstall = true
+		}
+		if hasFlagValue(sp.Args, "--override", filepath.Join(paths.QwenAudioVenvDir, "overrides.txt")) && slices.Contains(sp.Args, "qwen-asr") && slices.Contains(sp.Args, "qwen-tts") {
+			sawPipOverride = true
+		}
+	}
+	if !sawCudaInstall {
+		t.Fatalf("expected step 1 CUDA torch+torchaudio reinstall even though python.exe exists, specs=%+v", specs)
+	}
+	if !sawPipOverride {
+		t.Fatalf("expected step 2 qwen-asr/qwen-tts install with --override, specs=%+v", specs)
+	}
+	st, ok := readProviderState(paths.QwenAudioVenvDir)
+	if !ok || st.Provider != "cuda" {
+		t.Fatalf("expected updated provider_state=cuda, got ok=%v st=%+v", ok, st)
 	}
 }

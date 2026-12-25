@@ -61,6 +61,12 @@ func TestPathsForPlatformWindows(t *testing.T) {
 	if p.VLMVenvDir != wantSupport+`\runtime\vlm-venv` {
 		t.Fatalf("VLMVenvDir = %q", p.VLMVenvDir)
 	}
+	if p.MLXAudioVenvDir != wantSupport+`\runtime\mlx-audio-venv` {
+		t.Fatalf("MLXAudioVenvDir = %q", p.MLXAudioVenvDir)
+	}
+	if p.QwenAudioVenvDir != wantSupport+`\runtime\qwen-audio-venv` {
+		t.Fatalf("QwenAudioVenvDir = %q", p.QwenAudioVenvDir)
+	}
 	if p.ChatImagesDir != wantSupport+`\artifacts\chat-images` {
 		t.Fatalf("ChatImagesDir = %q", p.ChatImagesDir)
 	}
@@ -102,6 +108,12 @@ func TestPathsForPlatformDarwin(t *testing.T) {
 	if p.GGUFToolsDir != wantSupport+"/runtime/gguf-tools" {
 		t.Fatalf("GGUFToolsDir = %q, want %q", p.GGUFToolsDir, wantSupport+"/runtime/gguf-tools")
 	}
+	if p.MLXAudioVenvDir != wantSupport+"/runtime/mlx-audio-venv" {
+		t.Fatalf("MLXAudioVenvDir = %q", p.MLXAudioVenvDir)
+	}
+	if p.QwenAudioVenvDir != wantSupport+"/runtime/qwen-audio-venv" {
+		t.Fatalf("QwenAudioVenvDir = %q", p.QwenAudioVenvDir)
+	}
 	if p.DefaultHFCacheDir != "/Users/demo/.cache/huggingface/hub" {
 		t.Fatalf("DefaultHFCacheDir = %q, unexpected", p.DefaultHFCacheDir)
 	}
@@ -117,7 +129,7 @@ func TestPathsForPlatformDarwin(t *testing.T) {
 	if err := EnsureDirs(tp); err != nil {
 		t.Fatalf("EnsureDirs failed: %v", err)
 	}
-	for _, dir := range []string{tp.TorchVenvDir, tp.GGUFToolsDir, tp.ASRVenvDir, tp.TTSVenvDir, tp.VLMVenvDir} {
+	for _, dir := range []string{tp.TorchVenvDir, tp.GGUFToolsDir, tp.ASRVenvDir, tp.TTSVenvDir, tp.VLMVenvDir, tp.MLXAudioVenvDir, tp.QwenAudioVenvDir} {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected dir %q not to be pre-created, err=%v", dir, err)
 		}
