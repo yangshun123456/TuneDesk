@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,8 +78,10 @@ type Service struct {
 	dlCancels map[string]context.CancelFunc
 
 	// 测试注入钩子，默认使用真实系统实现。
-	readSysmonFn func(diskPath string) (sysmon.Snapshot, error)
-	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	backendFn       func() string
+	runtimePythonFn func() string
+	readSysmonFn    func(diskPath string) (sysmon.Snapshot, error)
+	runProcessFn    func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
 }
 
 // NewService 创建模型库服务实例。
@@ -96,9 +99,9 @@ func NewService(paths config.Paths, settings *config.Store, tokens config.TokenS
 	}
 }
 
-// Presets 返回内置中文友好的 mlx-community 推荐模型列表。
+// Presets 返回当前平台后端对应的内置推荐模型列表。
 func (s *Service) Presets() []PresetModel {
-	return DefaultPresets()
+	return PresetsForBackend(s.backend())
 }
 
 // SearchHF 调用 python/hf_helper.py 搜索 Hugging Face Hub 模型。
@@ -113,7 +116,7 @@ func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFMo
 		limit = maxSearchLimit
 	}
 
-	pythonPath, err := s.requireMLXPython()
+	pythonPath, err := s.requireRuntimePython()
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +172,7 @@ func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFMo
 		return nil, runErr
 	}
 	if jsonErr != "" {
-		return nil, errorsx.Translate(jsonErr)
+		return nil, s.translateErr(jsonErr)
 	}
 	if runErr != nil {
 		raw := strings.Join(captured, "\n")
@@ -178,10 +181,10 @@ func (s *Service) SearchHF(ctx context.Context, query string, limit int) ([]HFMo
 		} else {
 			raw = runErr.Error()
 		}
-		return nil, errorsx.Translate(raw)
+		return nil, s.translateErr(raw)
 	}
 	if !gotDone {
-		return nil, errorsx.Translate("hf_helper search 未返回结果：" + strings.Join(captured, "\n"))
+		return nil, s.translateErr("hf_helper search 未返回结果：" + strings.Join(captured, "\n"))
 	}
 	if items == nil {
 		items = []HFModelItem{}
@@ -197,7 +200,7 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 		return "", errors.New("模型仓库 ID 不能为空")
 	}
 
-	pythonPath, err := s.requireMLXPython()
+	pythonPath, err := s.requireRuntimePython()
 	if err != nil {
 		return "", err
 	}
@@ -328,7 +331,7 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 			return
 		}
 		if jsonErr != "" {
-			appErr := errorsx.Translate(jsonErr)
+			appErr := s.translateErr(jsonErr)
 			s.logLine(taskID, "stderr", appErr.UserMessage)
 			s.updateProgress(taskID, 0, "下载失败："+appErr.UserMessage)
 			return
@@ -340,7 +343,7 @@ func (s *Service) StartDownload(ctx context.Context, repoID string) (string, err
 			} else {
 				raw = runErr.Error()
 			}
-			appErr := errorsx.Translate(raw)
+			appErr := s.translateErr(raw)
 			s.logLine(taskID, "stderr", appErr.UserMessage)
 			s.updateProgress(taskID, 0, "下载失败："+appErr.UserMessage)
 			return
@@ -528,6 +531,13 @@ func (s *Service) Delete(modelID string, deleteFiles bool) (int, error) {
 
 // StartConvert 获取重任务锁并调用 mlx_lm.convert 将 HF 模型转换（及可选量化）为 MLX 格式。
 func (s *Service) StartConvert(ctx context.Context, req ConvertRequest) (string, error) {
+	if s.backend() == "torch" {
+		return "", errorsx.New(
+			"convert_mlx_unsupported",
+			"HF 转 MLX 格式仅支持在 macOS（Apple Silicon）上执行；Windows 平台请直接下载或导入标准 Hugging Face（safetensors）模型。",
+			"backend=torch",
+		)
+	}
 	srcRaw := strings.TrimSpace(req.SourcePath)
 	dstRaw := strings.TrimSpace(req.OutputDir)
 	if srcRaw == "" {
@@ -564,7 +574,7 @@ func (s *Service) StartConvert(ctx context.Context, req ConvertRequest) (string,
 		}
 	}
 
-	pythonPath, err := s.requireMLXPython()
+	pythonPath, err := s.requireRuntimePython()
 	if err != nil {
 		return "", err
 	}
@@ -698,7 +708,7 @@ func (s *Service) queryModelSize(ctx context.Context, pythonPath, helperScript s
 		return 0, err
 	}
 	if jsonErr != "" {
-		return 0, errorsx.Translate(jsonErr)
+		return 0, s.translateErr(jsonErr)
 	}
 	if err != nil {
 		return 0, err
@@ -724,6 +734,7 @@ func (s *Service) upsertModelRecord(repoID, absDir string, insp modelInspection,
 			prev.ModelType = insp.ModelType
 			prev.QuantBits = insp.QuantBits
 			prev.SizeBytes = insp.SizeBytes
+			prev.Format = DetectModelFormat(prev.LocalPath, repoID)
 			prev.NativeGGUF = insp.NativeGGUF
 			return prev, nil
 		}
@@ -737,6 +748,7 @@ func (s *Service) upsertModelRecord(repoID, absDir string, insp modelInspection,
 		QuantBits:  insp.QuantBits,
 		SizeBytes:  insp.SizeBytes,
 		Source:     source,
+		Format:     DetectModelFormat(absDir, repoID),
 		NativeGGUF: insp.NativeGGUF,
 		CreatedAt:  time.Now().Unix(),
 	}
@@ -778,6 +790,7 @@ func (s *Service) listDBModels(ctx context.Context) ([]ModelRecord, error) {
 		if quantBits.Valid {
 			rec.QuantBits = int(quantBits.Int64)
 		}
+		rec.Format = DetectModelFormat(rec.LocalPath, rec.RepoID)
 		rec.NativeGGUF = IsNativeGGUFModelType(rec.ModelType)
 		out = append(out, rec)
 	}
@@ -785,6 +798,56 @@ func (s *Service) listDBModels(ctx context.Context) ([]ModelRecord, error) {
 		return nil, fmt.Errorf("遍历模型列表失败: %w", err)
 	}
 	return out, nil
+}
+
+func (s *Service) backend() string {
+	if s.backendFn != nil {
+		return strings.ToLower(strings.TrimSpace(s.backendFn()))
+	}
+	if s.envSvc != nil {
+		return strings.ToLower(strings.TrimSpace(s.envSvc.Backend()))
+	}
+	return "mlx"
+}
+
+func (s *Service) translateErr(raw string) errorsx.AppError {
+	if s.backend() == "torch" {
+		return errorsx.TranslateForOS("windows", raw)
+	}
+	return errorsx.Translate(raw)
+}
+
+func (s *Service) requireRuntimePython() (string, error) {
+	if s.backend() != "torch" {
+		if s.runtimePythonFn != nil {
+			pyPath := s.runtimePythonFn()
+			if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+				return "", errorsx.New(
+					"mlx_env_missing",
+					"MLX 运行环境尚未就绪：请先前往「环境设置」完成 MLX 虚拟环境安装后重试。",
+					"python not found or not executable: "+pyPath,
+				)
+			}
+			return pyPath, nil
+		}
+		return s.requireMLXPython()
+	}
+	var pyPath string
+	if s.runtimePythonFn != nil {
+		pyPath = s.runtimePythonFn()
+	} else if s.envSvc != nil {
+		pyPath = s.envSvc.RuntimePythonPath()
+	} else {
+		pyPath = env.VenvPythonPathForOS(runtime.GOOS, s.paths.TorchVenvDir)
+	}
+	if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+		return "", errorsx.New(
+			"torch_env_missing",
+			"PyTorch 运行环境尚未就绪：请先前往「环境设置」完成运行时虚拟环境安装后重试。",
+			"python not found or not executable: "+pyPath,
+		)
+	}
+	return pyPath, nil
 }
 
 func (s *Service) requireMLXPython() (string, error) {

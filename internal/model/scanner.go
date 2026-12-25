@@ -18,6 +18,12 @@ const (
 	SourceFused     = "fused"
 )
 
+// 模型权重格式常量。
+const (
+	FormatMLX = "mlx"
+	FormatHF  = "hf"
+)
+
 var tokenizerCandidateFiles = map[string]struct{}{
 	"tokenizer.json":        {},
 	"tokenizer.model":       {},
@@ -34,6 +40,7 @@ type ModelRecord struct {
 	QuantBits  int    `json:"quant_bits"`
 	SizeBytes  int64  `json:"size_bytes"`
 	Source     string `json:"source"`
+	Format     string `json:"format"`
 	NativeGGUF bool   `json:"native_gguf"`
 	CreatedAt  int64  `json:"created_at"`
 }
@@ -52,7 +59,48 @@ type rawModelConfig struct {
 }
 
 type quantBlock struct {
-	Bits int `json:"bits"`
+	Bits        int    `json:"bits"`
+	GroupSize   int    `json:"group_size"`
+	QuantMethod string `json:"quant_method"`
+}
+
+// DetectModelFormat 根据仓库前缀与本地 config.json 特征动态判定模型格式（"mlx" 或 "hf"）。
+// mlx-community/ 仓库前缀、config.json 含 MLX quantization（bits/group_size）或 mlx 标记时返回 "mlx"，其余返回 "hf"。
+func DetectModelFormat(localPath, repoID string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(repoID)), "mlx-community/") {
+		return FormatMLX
+	}
+	trimmedPath := strings.TrimSpace(localPath)
+	if trimmedPath == "" {
+		return FormatHF
+	}
+	data, err := os.ReadFile(filepath.Join(trimmedPath, "config.json"))
+	if err != nil {
+		return FormatHF
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
+		return FormatHF
+	}
+	if raw, ok := obj["mlx"]; ok {
+		s := strings.ToLower(strings.TrimSpace(string(raw)))
+		if s != "" && s != "null" && s != "false" {
+			return FormatMLX
+		}
+	}
+	if raw, ok := obj["quantization"]; ok {
+		var q quantBlock
+		if json.Unmarshal(raw, &q) == nil && (q.Bits > 0 || q.GroupSize > 0) {
+			return FormatMLX
+		}
+	}
+	if raw, ok := obj["quantization_config"]; ok {
+		var q quantBlock
+		if json.Unmarshal(raw, &q) == nil && strings.Contains(strings.ToLower(q.QuantMethod), "mlx") {
+			return FormatMLX
+		}
+	}
+	return FormatHF
 }
 
 // ScanHFCacheDirs 扫描多个 HF 缓存根目录（models--org--name/snapshots/<hash>/），
@@ -95,13 +143,15 @@ func ScanHFCacheDirs(dirs []string) []ModelRecord {
 			}
 			seenCanonical[canon] = struct{}{}
 
+			repoID := parseRepoIDFromCacheDir(name)
 			records = append(records, ModelRecord{
-				RepoID:     parseRepoIDFromCacheDir(name),
+				RepoID:     repoID,
 				LocalPath:  absSnap,
 				ModelType:  insp.ModelType,
 				QuantBits:  insp.QuantBits,
 				SizeBytes:  insp.SizeBytes,
 				Source:     SourceHFCache,
+				Format:     DetectModelFormat(absSnap, repoID),
 				NativeGGUF: insp.NativeGGUF,
 			})
 		}

@@ -117,10 +117,126 @@ var defaultPresets = []PresetModel{
 	},
 }
 
+var hfDefaultPresets = []PresetModel{
+	{
+		RepoID:      "Qwen/Qwen2.5-0.5B-Instruct",
+		Title:       "Qwen2.5 0.5B 指令微调（HF 原版）",
+		Family:      "qwen2",
+		Params:      "0.5B",
+		QuantBits:   0,
+		MinMemGB:    4,
+		Description: "轻量级标准 Hugging Face 中文模型，适合 CPU / DirectML 快速验证微调流程。",
+		Tags:        []string{"推荐入门", "中文友好", "DirectML推荐"},
+	},
+	{
+		RepoID:      "Qwen/Qwen2.5-1.5B-Instruct",
+		Title:       "Qwen2.5 1.5B 指令微调（HF 原版）",
+		Family:      "qwen2",
+		Params:      "1.5B",
+		QuantBits:   0,
+		MinMemGB:    6,
+		Description: "兼顾速度与中文效果的标准 HF 模型，适合 DirectML 或 6GB+ 显存设备微调。",
+		Tags:        []string{"中文主力", "轻量微调", "DirectML可跑"},
+	},
+	{
+		RepoID:      "Qwen/Qwen2.5-3B-Instruct",
+		Title:       "Qwen2.5 3B 指令微调（HF 原版）",
+		Family:      "qwen2",
+		Params:      "3B",
+		QuantBits:   0,
+		MinMemGB:    8,
+		Description: "指令遵循与对话质量均衡，CUDA 8GB 可运行 QLoRA，DirectML 建议 12GB+ 显存。",
+		Tags:        []string{"性价比高", "中文友好", "CUDA推荐"},
+	},
+	{
+		RepoID:      "Qwen/Qwen2.5-7B-Instruct",
+		Title:       "Qwen2.5 7B 指令微调（HF 原版）",
+		Family:      "qwen2",
+		Params:      "7B",
+		QuantBits:   0,
+		MinMemGB:    16,
+		Description: "中文问答、总结与工具调用能力突出，建议 NVIDIA CUDA QLoRA（12GB+ 显存）或 16GB+ 显存使用。",
+		Tags:        []string{"综合主力", "中文强", "QLoRA推荐"},
+	},
+	{
+		RepoID:      "meta-llama/Llama-3.2-1B-Instruct",
+		Title:       "Llama 3.2 1B 指令微调（HF 原版）",
+		Family:      "llama",
+		Params:      "1B",
+		QuantBits:   0,
+		MinMemGB:    6,
+		Description: "轻量 Llama 架构标准权重，兼容性好，适合端侧微调与 GGUF 导出（需 HF 授权）。",
+		Tags:        []string{"轻量", "需授权", "DirectML可跑"},
+	},
+	{
+		RepoID:      "meta-llama/Llama-3.2-3B-Instruct",
+		Title:       "Llama 3.2 3B 指令微调（HF 原版）",
+		Family:      "llama",
+		Params:      "3B",
+		QuantBits:   0,
+		MinMemGB:    8,
+		Description: "多语言均衡的 3B 标准 HF 模型，生态成熟，适合对话微调与部署测试（需 HF 授权）。",
+		Tags:        []string{"端侧部署", "需授权", "CUDA推荐"},
+	},
+	{
+		RepoID:      "meta-llama/Llama-3.1-8B-Instruct",
+		Title:       "Llama 3.1 8B 指令微调（HF 原版）",
+		Family:      "llama",
+		Params:      "8B",
+		QuantBits:   0,
+		MinMemGB:    16,
+		Description: "经典 8B 开源底座，建议搭配 CUDA 4-bit QLoRA 使用（需 HF 授权）。",
+		Tags:        []string{"经典底座", "需授权", "QLoRA推荐"},
+	},
+	{
+		RepoID:      "mistralai/Mistral-7B-Instruct-v0.3",
+		Title:       "Mistral 7B v0.3 指令微调（HF 原版）",
+		Family:      "mistral",
+		Params:      "7B",
+		QuantBits:   0,
+		MinMemGB:    16,
+		Description: "长文本与英文指令表现稳定，建议 CUDA QLoRA 或大显存显卡微调。",
+		Tags:        []string{"英文优秀", "QLoRA推荐"},
+	},
+	{
+		RepoID:      "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+		Title:       "DeepSeek R1 蒸馏 Qwen 7B（HF 原版）",
+		Family:      "qwen2",
+		Params:      "7B",
+		QuantBits:   0,
+		MinMemGB:    16,
+		Description: "具备思维链推理能力的蒸馏模型，适合逻辑分析、数学推理与实验对话。",
+		Tags:        []string{"推理增强", "中文友好", "QLoRA推荐"},
+	},
+	{
+		RepoID:      "google/gemma-2-2b-it",
+		Title:       "Gemma 2 2B 指令微调（HF 原版）",
+		Family:      "gemma2",
+		Params:      "2B",
+		QuantBits:   0,
+		MinMemGB:    8,
+		Description: "Google 轻量高效架构，适合轻量对话微调实验（需 HF 授权）。",
+		Tags:        []string{"轻量高速", "需授权"},
+	},
+}
+
 // DefaultPresets 返回内置推荐模型列表的独立副本，避免调用方修改全局切片。
 func DefaultPresets() []PresetModel {
-	out := make([]PresetModel, len(defaultPresets))
-	for i, p := range defaultPresets {
+	return clonePresets(defaultPresets)
+}
+
+// PresetsForBackend 按运行时后端返回对应的推荐模型列表副本。
+// "torch" 返回标准 Hugging Face 模型预设，"mlx" 及其他值返回现有的 mlx-community 预设。
+func PresetsForBackend(backend string) []PresetModel {
+	if strings.EqualFold(strings.TrimSpace(backend), "torch") {
+		return clonePresets(hfDefaultPresets)
+	}
+	return clonePresets(defaultPresets)
+}
+
+func clonePresets(src []PresetModel) []PresetModel {
+	out := make([]PresetModel, len(src))
+	for i, p := range src {
 		cp := p
 		if len(p.Tags) > 0 {
 			cp.Tags = append([]string(nil), p.Tags...)

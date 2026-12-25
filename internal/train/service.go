@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +21,9 @@ import (
 	"mlx-workbench/internal/db"
 	"mlx-workbench/internal/env"
 	"mlx-workbench/internal/errorsx"
+	"mlx-workbench/internal/model"
 	"mlx-workbench/internal/task"
+	"mlx-workbench/python"
 )
 
 const (
@@ -36,7 +40,10 @@ const (
 	maxCapturedErrLines = 80
 )
 
-var reStepCheckpoint = regexp.MustCompile(`^(\d+)_adapters\.safetensors$`)
+var (
+	reStepCheckpoint     = regexp.MustCompile(`^(\d+)_adapters\.safetensors$`)
+	rePEFTStepCheckpoint = regexp.MustCompile(`^step-(\d+)$`)
+)
 
 // TrainingRunRecord 描述持久化在 SQLite training_runs 表中的训练任务记录。
 type TrainingRunRecord struct {
@@ -68,8 +75,11 @@ type Service struct {
 	mu       sync.RWMutex
 	onMetric func(runID string, pt MetricPoint)
 
-	// 测试注入钩子，默认使用 task.RunProcess。
-	runProcessFn func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	// 测试注入钩子，默认使用真实系统实现。
+	backendFn       func() string
+	detectEnvFn     func(ctx context.Context) (env.Status, error)
+	runtimePythonFn func() string
+	runProcessFn    func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
 }
 
 // NewService 创建微调训练引擎服务实例。
@@ -118,7 +128,7 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 		return "", err
 	}
 
-	modelPath, modelLabel, err := s.lookupModel(baseModelID)
+	modelPath, modelLabel, repoID, err := s.lookupModel(baseModelID)
 	if err != nil {
 		return "", err
 	}
@@ -129,9 +139,58 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 	if err := ensureValidSplitReady(datasetID, dataDir, validCount); err != nil {
 		return "", err
 	}
-	pythonPath, err := s.requireMLXPython()
-	if err != nil {
-		return "", err
+
+	backend := s.backend()
+	isTorch := backend == "torch"
+
+	var (
+		pythonPath   string
+		helperScript string
+		provider     string
+		gpuIndex     int
+	)
+	if isTorch {
+		if model.DetectModelFormat(modelPath, repoID) == model.FormatMLX {
+			return "", errorsx.New(
+				"incompatible_model_format",
+				"当前选中的是 MLX 专用格式模型，Windows PyTorch 后端不支持直接训练。请改选标准 Hugging Face（safetensors）模型。",
+				fmt.Sprintf("model_id=%s repo_id=%s path=%s", baseModelID, repoID, modelPath),
+			)
+		}
+		envStatus, err := s.detectEnv(ctx)
+		if err != nil {
+			return "", err
+		}
+		provider = strings.ToLower(strings.TrimSpace(cfg.Provider))
+		if provider == "" {
+			provider = strings.ToLower(strings.TrimSpace(envStatus.Provider))
+		}
+		if provider == "" {
+			provider = "cpu"
+		}
+		caps := envStatus.Capabilities
+		if provider != strings.ToLower(strings.TrimSpace(envStatus.Provider)) || caps.Provider == "" {
+			caps = env.BuildCapabilities("windows", provider, false, envStatus.SelectedGPU)
+		}
+		if err := validateTorchModeCapability(provider, mode, caps); err != nil {
+			return "", err
+		}
+		if envStatus.SelectedGPU != nil && envStatus.SelectedGPU.Index >= 0 {
+			gpuIndex = envStatus.SelectedGPU.Index
+		}
+		pythonPath, err = s.requireRuntimePython(backend)
+		if err != nil {
+			return "", err
+		}
+		helperScript, err = s.ensureTorchTrainHelperScript()
+		if err != nil {
+			return "", err
+		}
+	} else {
+		pythonPath, err = s.requireRuntimePython(backend)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	parentRunID := strings.TrimSpace(cfg.ParentRunID)
@@ -150,7 +209,17 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			if best == "" {
 				return "", errors.New("父训练目录中未找到可用于续训的检查点文件")
 			}
-			parentCheckpoint = filepath.Join(parentAdapterDir, best)
+			resolved, err := resolveCheckpointPath(parentAdapterDir, best)
+			if err != nil {
+				return "", fmt.Errorf("解析父训练检查点失败: %w", err)
+			}
+			parentCheckpoint = resolved
+		} else if !filepath.IsAbs(parentCheckpoint) {
+			resolved, err := resolveCheckpointPath(parentAdapterDir, parentCheckpoint)
+			if err != nil {
+				return "", fmt.Errorf("解析父训练检查点失败: %w", err)
+			}
+			parentCheckpoint = resolved
 		}
 	}
 	if parentCheckpoint != "" {
@@ -161,9 +230,13 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 		absCkpt = filepath.Clean(absCkpt)
 		fi, err := os.Stat(absCkpt)
 		if err != nil {
-			return "", fmt.Errorf("续训检查点文件不存在或不可访问: %s", absCkpt)
+			return "", fmt.Errorf("续训检查点路径不存在或不可访问: %s", absCkpt)
 		}
-		if fi.IsDir() {
+		if isTorch {
+			if !isPEFTCheckpointDir(absCkpt) {
+				return "", fmt.Errorf("PyTorch 续训检查点必须为包含 adapter_config.json 与 adapter_model.safetensors/bin 的目录: %s", absCkpt)
+			}
+		} else if fi.IsDir() {
 			return "", fmt.Errorf("续训检查点路径必须为权重文件而非目录: %s", absCkpt)
 		}
 		parentCheckpoint = absCkpt
@@ -190,9 +263,26 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 	}
 	cfg.Name = runName
 
-	yamlBytes, err := BuildYAML(modelPath, dataDir, adapterDir, cfg)
-	if err != nil {
-		return "", err
+	var (
+		configBytes []byte
+		configPath  string
+		configLabel string
+	)
+	if isTorch {
+		cfg.Provider = provider
+		configBytes, err = BuildTorchConfigJSON(cfg, modelPath, dataDir, adapterDir, parentCheckpoint, provider, gpuIndex)
+		if err != nil {
+			return "", err
+		}
+		configPath = filepath.Join(adapterDir, "train_config.json")
+		configLabel = "train_config.json"
+	} else {
+		configBytes, err = BuildYAML(modelPath, dataDir, adapterDir, cfg)
+		if err != nil {
+			return "", err
+		}
+		configPath = filepath.Join(runDir, "config.yaml")
+		configLabel = "config.yaml"
 	}
 	hfEnv, err := s.buildHFEnv()
 	if err != nil {
@@ -225,9 +315,8 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 	if err := os.MkdirAll(adapterDir, 0o755); err != nil {
 		return "", fmt.Errorf("创建训练输出目录失败: %w", err)
 	}
-	configPath := filepath.Join(runDir, "config.yaml")
-	if err := os.WriteFile(configPath, yamlBytes, 0o644); err != nil {
-		return "", fmt.Errorf("写入训练配置 config.yaml 失败: %w", err)
+	if err := os.WriteFile(configPath, configBytes, 0o644); err != nil {
+		return "", fmt.Errorf("写入训练配置 %s 失败: %w", configLabel, err)
 	}
 
 	now := time.Now().Unix()
@@ -243,7 +332,7 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 		baseModelID,
 		datasetID,
 		adapterDir,
-		string(yamlBytes),
+		string(configBytes),
 		mode,
 		StatusRunning,
 		now,
@@ -263,39 +352,15 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			}
 		}()
 
-		s.updateProgress(taskID, 0.01, "正在启动 mlx_lm lora...")
-		s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s -m mlx_lm lora -c %s", pythonPath, configPath))
-
 		var (
 			mu             sync.Mutex
 			captured       []string
 			bestValLoss    *float64
 			finalTrainLoss *float64
+			jsonErr        string
 		)
 
-		spec := task.ProcessSpec{
-			Cmd:  pythonPath,
-			Args: []string{"-m", "mlx_lm", "lora", "-c", configPath},
-			Dir:  runDir,
-			Env:  hfEnv,
-		}
-
-		runErr := runFn(trainCtx, spec, func(stream, line string) {
-			cleanLine := reANSI.ReplaceAllString(line, "")
-			displayLine := strings.TrimRight(cleanLine, " \t\r\n")
-			trimmed := strings.TrimSpace(cleanLine)
-			if trimmed != "" {
-				mu.Lock()
-				captured = appendTail(captured, trimmed, maxCapturedErrLines)
-				mu.Unlock()
-				s.logLine(taskID, stream, displayLine)
-			}
-
-			pt, ok := ParseMetricLine(line)
-			if !ok {
-				return
-			}
-
+		recordMetric := func(pt MetricPoint) {
 			if err := s.insertMetric(runID, pt); err != nil {
 				s.logLine(taskID, "stderr", fmt.Sprintf("记录训练指标失败: %v", err))
 			}
@@ -321,12 +386,84 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			msg := fmt.Sprintf("Iter %d/%d · %s loss %.4f", pt.Step, totalIters, pt.Split, pt.Loss)
 			s.updateProgress(taskID, progress, msg)
 			s.emitMetric(runID, pt)
+		}
+
+		var spec task.ProcessSpec
+		if isTorch {
+			s.updateProgress(taskID, 0.01, "正在启动 PyTorch/PEFT 训练...")
+			s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s %s --config %s", pythonPath, helperScript, configPath))
+			spec = task.ProcessSpec{
+				Cmd:  pythonPath,
+				Args: []string{helperScript, "--config", configPath},
+				Dir:  runDir,
+				Env:  hfEnv,
+			}
+		} else {
+			s.updateProgress(taskID, 0.01, "正在启动 mlx_lm lora...")
+			s.logLine(taskID, "stdout", fmt.Sprintf("执行: %s -m mlx_lm lora -c %s", pythonPath, configPath))
+			spec = task.ProcessSpec{
+				Cmd:  pythonPath,
+				Args: []string{"-m", "mlx_lm", "lora", "-c", configPath},
+				Dir:  runDir,
+				Env:  hfEnv,
+			}
+		}
+
+		runErr := runFn(trainCtx, spec, func(stream, line string) {
+			cleanLine := reANSI.ReplaceAllString(line, "")
+			displayLine := strings.TrimRight(cleanLine, " \t\r\n")
+			trimmed := strings.TrimSpace(cleanLine)
+			if trimmed != "" {
+				mu.Lock()
+				captured = appendTail(captured, trimmed, maxCapturedErrLines)
+				mu.Unlock()
+			}
+
+			if isTorch {
+				if stream == "stdout" {
+					if ev, ok := ParseJSONEventLine(line); ok {
+						switch ev.Event {
+						case "init":
+							s.logLine(taskID, "stdout", fmt.Sprintf("已初始化训练环境：backend=%s device=%s dtype=%s trainable_params=%d", ev.Provider, ev.Device, ev.DType, ev.TrainableParams))
+						case "metric":
+							s.logLine(taskID, "stdout", fmt.Sprintf("step=%d split=%s loss=%.4f lr=%.3e peak_mem=%.2fGB", ev.Metric.Step, ev.Metric.Split, ev.Metric.Loss, ev.Metric.LR, ev.Metric.PeakMemGB))
+							recordMetric(ev.Metric)
+						case "saved":
+							s.logLine(taskID, "stdout", fmt.Sprintf("已保存检查点：step %d -> %s", ev.Step, ev.Path))
+						case "warning":
+							s.logLine(taskID, "stderr", ev.Message)
+						case "done":
+							s.logLine(taskID, "stdout", fmt.Sprintf("训练完成：final_step=%d best_val_loss=%.4f", ev.FinalStep, ev.BestValLoss))
+						case "error":
+							mu.Lock()
+							jsonErr = ev.Message
+							mu.Unlock()
+							s.logLine(taskID, "stderr", ev.Message)
+						}
+						return
+					}
+				}
+				if trimmed != "" {
+					s.logLine(taskID, stream, displayLine)
+				}
+				return
+			}
+
+			if trimmed != "" {
+				s.logLine(taskID, stream, displayLine)
+			}
+			pt, ok := ParseMetricLine(line)
+			if !ok {
+				return
+			}
+			recordMetric(pt)
 		})
 
 		mu.Lock()
 		finalBestVal := bestValLoss
 		finalTrain := finalTrainLoss
 		errLines := append([]string(nil), captured...)
+		errEventMsg := jsonErr
 		mu.Unlock()
 
 		// 无论完成、停止还是失败，均扫描并登记已落盘的检查点文件。
@@ -340,14 +477,27 @@ func (s *Service) Start(ctx context.Context, cfg RunConfig) (string, error) {
 			s.finalizeRun(runID, StatusStopped, finalBestVal, finalTrain, finishedAt, "")
 			s.logLine(taskID, "stderr", "训练任务已停止，已保留并扫描已保存的检查点。")
 			s.updateProgress(taskID, 0, "训练已停止")
-		case runErr != nil:
-			raw := strings.Join(errLines, "\n")
-			if raw != "" {
-				raw = raw + "\n" + runErr.Error()
-			} else {
-				raw = runErr.Error()
+		case runErr != nil || errEventMsg != "":
+			raw := errEventMsg
+			tail := strings.Join(errLines, "\n")
+			if raw != "" && tail != "" {
+				raw = raw + "\n" + tail
+			} else if raw == "" {
+				raw = tail
 			}
-			appErr := errorsx.Translate(raw)
+			if runErr != nil {
+				if raw != "" {
+					raw = raw + "\n" + runErr.Error()
+				} else {
+					raw = runErr.Error()
+				}
+			}
+			var appErr errorsx.AppError
+			if isTorch {
+				appErr = errorsx.TranslateForOS("windows", raw)
+			} else {
+				appErr = errorsx.Translate(raw)
+			}
 			s.finalizeRun(runID, StatusFailed, finalBestVal, finalTrain, finishedAt, appErr.UserMessage)
 			s.logLine(taskID, "stderr", appErr.UserMessage)
 			s.updateProgress(taskID, 0, "训练失败："+appErr.UserMessage)
@@ -561,23 +711,24 @@ func isDirectChildOf(child, parent string) bool {
 	return true
 }
 
-func (s *Service) lookupModel(modelID string) (localPath, label string, err error) {
-	var repoID sql.NullString
+func (s *Service) lookupModel(modelID string) (localPath, label, repoID string, err error) {
+	var rawRepoID sql.NullString
 	err = s.db.SQL().QueryRow(
 		`SELECT local_path, repo_id FROM models WHERE id = ?`,
 		modelID,
-	).Scan(&localPath, &repoID)
+	).Scan(&localPath, &rawRepoID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", fmt.Errorf("未找到底座模型记录: %s", modelID)
+			return "", "", "", fmt.Errorf("未找到底座模型记录: %s", modelID)
 		}
-		return "", "", fmt.Errorf("查询底座模型失败: %w", err)
+		return "", "", "", fmt.Errorf("查询底座模型失败: %w", err)
 	}
-	label = strings.TrimSpace(repoID.String)
+	repoID = strings.TrimSpace(rawRepoID.String)
+	label = repoID
 	if label == "" {
 		label = localPath
 	}
-	return localPath, label, nil
+	return localPath, label, repoID, nil
 }
 
 func (s *Service) lookupDataset(datasetID string) (dirPath, name string, validCount int, err error) {
@@ -743,7 +894,190 @@ func findBestCheckpoint(adapterDir string) (string, error) {
 	if hasFinal {
 		return "adapters.safetensors", nil
 	}
-	return bestFile, nil
+	if bestFile != "" {
+		return bestFile, nil
+	}
+
+	// 兼容 PyTorch/PEFT 检查点目录布局：checkpoints/step-<N>/ 或根目录 adapter_model.*。
+	ckptsDir := filepath.Join(adapterDir, "checkpoints")
+	if ckptEntries, readErr := os.ReadDir(ckptsDir); readErr == nil {
+		bestPEFTStep := -1
+		bestPEFTName := ""
+		for _, entry := range ckptEntries {
+			if !entry.IsDir() {
+				continue
+			}
+			m := rePEFTStepCheckpoint.FindStringSubmatch(entry.Name())
+			if len(m) != 2 {
+				continue
+			}
+			step, convErr := strconv.Atoi(m[1])
+			if convErr != nil {
+				continue
+			}
+			if !isPEFTCheckpointDir(filepath.Join(ckptsDir, entry.Name())) {
+				continue
+			}
+			if step > bestPEFTStep {
+				bestPEFTStep = step
+				bestPEFTName = entry.Name()
+			}
+		}
+		if bestPEFTName != "" {
+			return path.Join("checkpoints", bestPEFTName), nil
+		}
+	}
+	if isPEFTCheckpointDir(adapterDir) {
+		if isNonEmptyRegularFile(filepath.Join(adapterDir, "adapter_model.safetensors")) {
+			return "adapter_model.safetensors", nil
+		}
+		return "adapter_model.bin", nil
+	}
+	return "", nil
+}
+
+// resolveCheckpointPath 将检查点相对名（支持 MLX `^(\d+)_adapters\.safetensors$` / `adapters.safetensors`
+// 以及 PEFT `checkpoints/step-<N>` / 根目录 `adapter_model.*`）解析为绝对磁盘路径。
+func resolveCheckpointPath(adapterDir, checkpoint string) (string, error) {
+	trimmed := strings.TrimSpace(checkpoint)
+	if trimmed == "" {
+		return "", errors.New("检查点标识不能为空")
+	}
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed), nil
+	}
+	norm := strings.TrimPrefix(path.Clean(filepath.ToSlash(trimmed)), "./")
+	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+		return "", fmt.Errorf("非法的检查点路径: %s", checkpoint)
+	}
+	if norm == "adapters.safetensors" || reStepCheckpoint.MatchString(norm) {
+		return filepath.Join(adapterDir, norm), nil
+	}
+	if strings.HasPrefix(norm, "checkpoints/") {
+		base := path.Base(norm)
+		if path.Dir(norm) == "checkpoints" && rePEFTStepCheckpoint.MatchString(base) {
+			return filepath.Join(adapterDir, filepath.FromSlash(norm)), nil
+		}
+	}
+	if norm == "adapter_model.safetensors" || norm == "adapter_model.bin" {
+		return filepath.Clean(adapterDir), nil
+	}
+	return "", fmt.Errorf("不支持的检查点格式: %s", checkpoint)
+}
+
+func isPEFTCheckpointDir(dir string) bool {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if !isNonEmptyRegularFile(filepath.Join(dir, "adapter_config.json")) {
+		return false
+	}
+	return isNonEmptyRegularFile(filepath.Join(dir, "adapter_model.safetensors")) ||
+		isNonEmptyRegularFile(filepath.Join(dir, "adapter_model.bin"))
+}
+
+func isNonEmptyRegularFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
+}
+
+func validateTorchModeCapability(provider, mode string, caps env.BackendCapabilities) error {
+	switch mode {
+	case ModeLoRA:
+		if !caps.SupportsLoRA {
+			return errorsx.New(
+				"unsupported_mode",
+				fmt.Sprintf("当前 %s 后端不支持 LoRA 模式。", strings.ToUpper(provider)),
+				fmt.Sprintf("provider=%s mode=%s", provider, mode),
+			)
+		}
+	case ModeDoRA:
+		if !caps.SupportsDoRA {
+			return errorsx.New(
+				"unsupported_mode",
+				fmt.Sprintf("当前 %s 后端不支持 DoRA 模式，请改用 LoRA。", strings.ToUpper(provider)),
+				fmt.Sprintf("provider=%s mode=%s", provider, mode),
+			)
+		}
+	case ModeQLoRA:
+		if !caps.SupportsQLoRA {
+			return errorsx.New(
+				"unsupported_mode",
+				fmt.Sprintf("当前 %s 后端不支持 QLoRA 模式，请改用 LoRA。", strings.ToUpper(provider)),
+				fmt.Sprintf("provider=%s mode=%s", provider, mode),
+			)
+		}
+	}
+	return nil
+}
+
+func (s *Service) backend() string {
+	if s.backendFn != nil {
+		return strings.ToLower(strings.TrimSpace(s.backendFn()))
+	}
+	if s.envSvc != nil {
+		return strings.ToLower(strings.TrimSpace(s.envSvc.Backend()))
+	}
+	return "mlx"
+}
+
+func (s *Service) detectEnv(ctx context.Context) (env.Status, error) {
+	if s.detectEnvFn != nil {
+		return s.detectEnvFn(ctx)
+	}
+	if s.envSvc != nil {
+		return s.envSvc.Detect(ctx)
+	}
+	return env.Status{
+		Backend:      "torch",
+		Provider:     "cpu",
+		Capabilities: env.BuildCapabilities("windows", "cpu", false, nil),
+	}, nil
+}
+
+func (s *Service) ensureTorchTrainHelperScript() (string, error) {
+	scriptPath := filepath.Join(s.paths.ScriptsDir, "torch_train_helper.py")
+	if info, err := os.Stat(scriptPath); err == nil && info.Mode().IsRegular() {
+		return scriptPath, nil
+	}
+	if err := python.SyncScripts(s.paths.ScriptsDir); err != nil {
+		return "", fmt.Errorf("同步 torch_train_helper.py 失败: %w", err)
+	}
+	return scriptPath, nil
+}
+
+func (s *Service) requireRuntimePython(backend string) (string, error) {
+	if backend != "torch" {
+		if s.runtimePythonFn != nil {
+			pyPath := s.runtimePythonFn()
+			if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+				return "", errorsx.New(
+					"mlx_env_missing",
+					"MLX 运行环境尚未就绪：请先前往「环境设置」完成 MLX 虚拟环境安装后重试。",
+					"python not found or not executable: "+pyPath,
+				)
+			}
+			return pyPath, nil
+		}
+		return s.requireMLXPython()
+	}
+	var pyPath string
+	if s.runtimePythonFn != nil {
+		pyPath = s.runtimePythonFn()
+	} else if s.envSvc != nil {
+		pyPath = s.envSvc.RuntimePythonPath()
+	} else {
+		pyPath = env.VenvPythonPathForOS(runtime.GOOS, s.paths.TorchVenvDir)
+	}
+	if !env.IsExecutableFileForOS(runtime.GOOS, pyPath) {
+		return "", errorsx.New(
+			"torch_env_missing",
+			"PyTorch 运行环境尚未就绪：请先前往「环境设置」完成运行时虚拟环境安装后重试。",
+			"python not found or not executable: "+pyPath,
+		)
+	}
+	return pyPath, nil
 }
 
 func (s *Service) requireMLXPython() (string, error) {

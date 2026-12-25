@@ -1,6 +1,7 @@
 package train
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -59,6 +60,8 @@ type RunConfig struct {
 	Seed             int     `json:"seed"`
 	ParentRunID      string  `json:"parent_run_id"`
 	ParentCheckpoint string  `json:"parent_checkpoint"`
+	Provider         string  `json:"provider"`
+	DType            string  `json:"dtype"`
 }
 
 // MemoryEstimate 表示统一内存峰值估算区间、占比、风险等级及中文调优建议。
@@ -325,6 +328,270 @@ func EstimateMemory(cfg RunConfig, modelSizeBytes int64, quantBits int, totalMem
 		UsageRatio: ratio,
 		Level:      level,
 		Advice:     advice,
+	}
+}
+
+// EstimateMemoryForBackend 按运行时后端与目标 Provider 估算峰值显存/内存区间与风险等级。
+// backend 为 "torch" 时使用 VRAM（CPU 为内存）作为分母，并对 DirectML/FP32 应用更高的保守系数；
+// 其余后端（如 macOS "mlx"）直接复用现有 EstimateMemory 公式。
+func EstimateMemoryForBackend(cfg RunConfig, modelSizeBytes int64, backend, provider string, budgetGB float64) MemoryEstimate {
+	if !strings.EqualFold(strings.TrimSpace(backend), "torch") {
+		quantBits := 0
+		if strings.EqualFold(strings.TrimSpace(cfg.Mode), ModeQLoRA) {
+			quantBits = 4
+		}
+		return EstimateMemory(cfg, modelSizeBytes, quantBits, budgetGB)
+	}
+
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "" {
+		prov = strings.ToLower(strings.TrimSpace(cfg.Provider))
+	}
+	if prov == "" {
+		prov = "cpu"
+	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+	dtype := normalizeTorchDType(cfg.DType)
+
+	weightGB := 0.0
+	if modelSizeBytes > 0 {
+		weightGB = float64(modelSizeBytes) / gibBytes
+	}
+
+	effectiveWeightGB := weightGB
+	dequantBufferGB := 0.0
+	runtimeOverheadGB := 1.4
+	actFactor := 1.0
+	isCPU := prov == "cpu"
+
+	switch prov {
+	case "directml":
+		runtimeOverheadGB = 2.2
+		if dtype == "fp32" {
+			effectiveWeightGB = weightGB * 2.0
+			actFactor = 2.0
+		} else {
+			// DirectML 在算子不兼容时会回退 FP32，因此保留保守开销系数。
+			effectiveWeightGB = weightGB * 1.15
+			actFactor = 1.6
+		}
+	case "cpu":
+		runtimeOverheadGB = 1.5
+		effectiveWeightGB = weightGB * 2.0
+		actFactor = 1.6
+	case "rocm", "xpu":
+		runtimeOverheadGB = 1.6
+		if mode == ModeQLoRA {
+			effectiveWeightGB = weightGB * 0.32
+			dequantBufferGB = weightGB * 0.08
+		} else if dtype == "fp32" {
+			effectiveWeightGB = weightGB * 2.0
+			actFactor = 1.8
+		}
+	default: // cuda
+		runtimeOverheadGB = 1.4
+		if mode == ModeQLoRA {
+			effectiveWeightGB = weightGB * 0.32
+			dequantBufferGB = weightGB * 0.08
+		} else if dtype == "fp32" {
+			effectiveWeightGB = weightGB * 2.0
+			actFactor = 1.8
+		}
+	}
+
+	effectiveLayers := cfg.NumLayers
+	if effectiveLayers <= 0 {
+		effectiveLayers = 32
+	}
+	layers := float64(effectiveLayers)
+	rank := float64(maxInt(1, cfg.LoRARank))
+	bs := float64(maxInt(1, cfg.BatchSize))
+	seqK := float64(maxInt(128, cfg.MaxSeqLength)) / 1024.0
+
+	adapterGB := 0.004 * layers * rank
+	if mode == ModeDoRA {
+		adapterGB *= 1.35
+	}
+
+	approxParamsFactor := 1.0
+	if weightGB > 0 {
+		approxParamsFactor = weightGB / 14.0
+		if approxParamsFactor < 0.3 {
+			approxParamsFactor = 0.3
+		} else if approxParamsFactor > 4.0 {
+			approxParamsFactor = 4.0
+		}
+	}
+
+	layerScale := layers / 16.0
+	gradCheckpoint := cfg.GradCheckpoint || prov == "directml"
+	var actGB float64
+	if gradCheckpoint {
+		actGB = (1.3*bs*seqK*layerScale*approxParamsFactor + 0.15*bs*seqK*seqK*layerScale) * actFactor
+	} else {
+		actGB = (4.8*bs*seqK*layerScale*approxParamsFactor + 0.375*bs*seqK*seqK*layerScale) * actFactor
+	}
+
+	midGB := effectiveWeightGB + runtimeOverheadGB + dequantBufferGB + adapterGB + actGB
+	minGB := round1(midGB * 0.88)
+	maxGB := round1(midGB * 1.15)
+	if maxGB < minGB {
+		maxGB = minGB
+	}
+
+	memLabel := "显存（VRAM）"
+	if isCPU {
+		memLabel = "系统内存"
+	}
+
+	ratio := 0.0
+	level := MemLevelOK
+	advice := fmt.Sprintf("预计%s占用处于安全范围，可直接开始训练。", memLabel)
+	if budgetGB > 0 {
+		ratio = round2(maxGB / budgetGB)
+		switch {
+		case ratio >= 0.90:
+			level = MemLevelDanger
+			if prov == "directml" || prov == "cpu" {
+				advice = fmt.Sprintf("预计峰值%s接近或超过可用预算（>= 90%%），存在 OOM 风险。建议改用更小模型（如 0.5B/1.5B）、降低 batch_size 或 max_seq_length，并减少 num_layers。", memLabel)
+			} else {
+				advice = fmt.Sprintf("预计峰值%s接近或超过可用预算（>= 90%%），存在 OOM 风险。建议开启 QLoRA、降低 batch_size 或 max_seq_length、减少 num_layers 并开启 grad_checkpoint。", memLabel)
+			}
+		case ratio >= 0.75:
+			level = MemLevelWarn
+			advice = fmt.Sprintf("预计峰值%s偏高（>= 75%%），训练前建议关闭其他占用%s的程序，或适当减小 max_seq_length / batch_size / num_layers。", memLabel, memLabel)
+		}
+	}
+
+	return MemoryEstimate{
+		MinGB:      minGB,
+		MaxGB:      maxGB,
+		UsageRatio: ratio,
+		Level:      level,
+		Advice:     advice,
+	}
+}
+
+type torchTrainConfigJSON struct {
+	ModelPath            string  `json:"model_path"`
+	DataDir              string  `json:"data_dir"`
+	AdapterDir           string  `json:"adapter_dir"`
+	Provider             string  `json:"provider"`
+	GPUIndex             int     `json:"gpu_index"`
+	Mode                 string  `json:"mode"`
+	DType                string  `json:"dtype"`
+	Iters                int     `json:"iters"`
+	BatchSize            int     `json:"batch_size"`
+	LearningRate         float64 `json:"learning_rate"`
+	MaxSeqLength         int     `json:"max_seq_length"`
+	NumLayers            int     `json:"num_layers"`
+	LoRARank             int     `json:"lora_rank"`
+	LoRAScale            float64 `json:"lora_scale"`
+	LoRADropout          float64 `json:"lora_dropout"`
+	GradCheckpoint       bool    `json:"grad_checkpoint"`
+	MaskPrompt           bool    `json:"mask_prompt"`
+	StepsPerReport       int     `json:"steps_per_report"`
+	StepsPerEval         int     `json:"steps_per_eval"`
+	SaveEvery            int     `json:"save_every"`
+	ValBatches           int     `json:"val_batches"`
+	Seed                 int     `json:"seed"`
+	ResumeFromCheckpoint string  `json:"resume_from_checkpoint,omitempty"`
+}
+
+// BuildTorchConfigJSON 生成供 python/torch_train_helper.py --config 读取的 JSON 配置内容。
+func BuildTorchConfigJSON(cfg RunConfig, modelPath, dataDir, adapterDir, resumeDir, provider string, gpuIndex int) ([]byte, error) {
+	trimmedModel := strings.TrimSpace(modelPath)
+	trimmedData := strings.TrimSpace(dataDir)
+	trimmedAdapter := strings.TrimSpace(adapterDir)
+	if trimmedModel == "" {
+		return nil, fmt.Errorf("模型路径不能为空")
+	}
+	if trimmedData == "" {
+		return nil, fmt.Errorf("数据集目录路径不能为空")
+	}
+	if trimmedAdapter == "" {
+		return nil, fmt.Errorf("Adapter 输出目录不能为空")
+	}
+
+	mode, err := normalizeMode(cfg.Mode)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateHyperparams(cfg); err != nil {
+		return nil, err
+	}
+
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if prov == "" {
+		prov = strings.ToLower(strings.TrimSpace(cfg.Provider))
+	}
+	if prov == "" {
+		prov = "cpu"
+	}
+	switch prov {
+	case "cuda", "xpu", "rocm", "directml", "cpu":
+	default:
+		return nil, errorsx.New("invalid_config", fmt.Sprintf("不支持的计算后端 %q（可选 cuda / xpu / rocm / directml / cpu）。", prov), "provider="+prov)
+	}
+
+	dtype := strings.ToLower(strings.TrimSpace(cfg.DType))
+	if dtype == "" {
+		dtype = "auto"
+	}
+	switch dtype {
+	case "auto", "fp32", "float32", "fp16", "float16", "bf16", "bfloat16":
+		dtype = normalizeTorchDType(dtype)
+	default:
+		return nil, errorsx.New("invalid_config", fmt.Sprintf("不支持的训练精度 %q（可选 auto / fp32 / fp16 / bf16）。", cfg.DType), "dtype="+dtype)
+	}
+
+	if gpuIndex < 0 {
+		gpuIndex = 0
+	}
+
+	doc := torchTrainConfigJSON{
+		ModelPath:            trimmedModel,
+		DataDir:              trimmedData,
+		AdapterDir:           trimmedAdapter,
+		Provider:             prov,
+		GPUIndex:             gpuIndex,
+		Mode:                 mode,
+		DType:                dtype,
+		Iters:                cfg.Iters,
+		BatchSize:            cfg.BatchSize,
+		LearningRate:         cfg.LearningRate,
+		MaxSeqLength:         cfg.MaxSeqLength,
+		NumLayers:            cfg.NumLayers,
+		LoRARank:             cfg.LoRARank,
+		LoRAScale:            cfg.LoRAScale,
+		LoRADropout:          cfg.LoRADropout,
+		GradCheckpoint:       cfg.GradCheckpoint || prov == "directml",
+		MaskPrompt:           cfg.MaskPrompt,
+		StepsPerReport:       cfg.StepsPerReport,
+		StepsPerEval:         cfg.StepsPerEval,
+		SaveEvery:            cfg.SaveEvery,
+		ValBatches:           cfg.ValBatches,
+		Seed:                 cfg.Seed,
+		ResumeFromCheckpoint: strings.TrimSpace(resumeDir),
+	}
+
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("序列化 PyTorch 训练配置 JSON 失败: %w", err)
+	}
+	return out, nil
+}
+
+func normalizeTorchDType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fp32", "float32":
+		return "fp32"
+	case "fp16", "float16":
+		return "fp16"
+	case "bf16", "bfloat16":
+		return "bf16"
+	default:
+		return "auto"
 	}
 }
 

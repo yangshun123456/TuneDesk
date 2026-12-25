@@ -1,11 +1,48 @@
 package train
 
 import (
+	"encoding/json"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
 )
+
+// TrainEvent 描述从 torch_train_helper.py stdout 解析得到的单条结构化 JSON 事件。
+type TrainEvent struct {
+	Event           string      `json:"event"` // "init" | "metric" | "saved" | "warning" | "done" | "error"
+	Provider        string      `json:"provider,omitempty"`
+	Device          string      `json:"device,omitempty"`
+	DType           string      `json:"dtype,omitempty"`
+	TrainableParams int64       `json:"trainable_params,omitempty"`
+	Metric          MetricPoint `json:"metric,omitempty"`
+	Step            int         `json:"step,omitempty"`
+	Path            string      `json:"path,omitempty"`
+	FinalStep       int         `json:"final_step,omitempty"`
+	BestValLoss     float64     `json:"best_val_loss,omitempty"`
+	Code            string      `json:"code,omitempty"`
+	Message         string      `json:"message,omitempty"`
+}
+
+type rawJSONTrainEvent struct {
+	Event           string   `json:"event"`
+	Provider        string   `json:"provider"`
+	Device          string   `json:"device"`
+	DType           string   `json:"dtype"`
+	TrainableParams int64    `json:"trainable_params"`
+	Split           string   `json:"split"`
+	Step            int      `json:"step"`
+	Loss            *float64 `json:"loss"`
+	LR              float64  `json:"lr"`
+	ItPerSec        float64  `json:"it_per_sec"`
+	TokPerSec       float64  `json:"tok_per_sec"`
+	PeakMemGB       float64  `json:"peak_mem_gb"`
+	Path            string   `json:"path"`
+	FinalStep       int      `json:"final_step"`
+	BestValLoss     float64  `json:"best_val_loss"`
+	Code            string   `json:"code"`
+	Message         string   `json:"message"`
+}
 
 // MetricPoint 描述从 mlx_lm.lora 输出解析得到的单个训练或验证指标点。
 type MetricPoint struct {
@@ -158,4 +195,92 @@ func parseOptionalFloat(re *regexp.Regexp, seg string) (float64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+// ParseJSONEventLine 解析单行 torch_train_helper.py 输出的结构化 JSON 事件。
+// 兼容 init / metric / saved / warning / done / error；非 JSON、进度条、警告文本、截断或非法字段均安全返回 ok=false。
+func ParseJSONEventLine(line string) (TrainEvent, bool) {
+	if line == "" {
+		return TrainEvent{}, false
+	}
+	trimmed := strings.TrimSpace(reANSI.ReplaceAllString(line, ""))
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return TrainEvent{}, false
+	}
+
+	var raw rawJSONTrainEvent
+	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+		return TrainEvent{}, false
+	}
+
+	evName := strings.ToLower(strings.TrimSpace(raw.Event))
+	switch evName {
+	case "init":
+		return TrainEvent{
+			Event:           "init",
+			Provider:        raw.Provider,
+			Device:          raw.Device,
+			DType:           raw.DType,
+			TrainableParams: raw.TrainableParams,
+		}, true
+	case "metric":
+		if raw.Loss == nil || !isFinite(*raw.Loss) || raw.Step < 0 {
+			return TrainEvent{}, false
+		}
+		split := "train"
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw.Split)), "val") {
+			split = "val"
+		}
+		pt := MetricPoint{
+			Step:      raw.Step,
+			Split:     split,
+			Loss:      *raw.Loss,
+			LR:        finiteOrZero(raw.LR),
+			ItPerSec:  finiteOrZero(raw.ItPerSec),
+			TokPerSec: finiteOrZero(raw.TokPerSec),
+			PeakMemGB: finiteOrZero(raw.PeakMemGB),
+		}
+		return TrainEvent{
+			Event:  "metric",
+			Step:   raw.Step,
+			Metric: pt,
+		}, true
+	case "saved":
+		return TrainEvent{
+			Event: "saved",
+			Step:  raw.Step,
+			Path:  raw.Path,
+		}, true
+	case "warning":
+		return TrainEvent{
+			Event:   "warning",
+			Code:    raw.Code,
+			Message: raw.Message,
+		}, true
+	case "done":
+		return TrainEvent{
+			Event:       "done",
+			FinalStep:   raw.FinalStep,
+			BestValLoss: finiteOrZero(raw.BestValLoss),
+		}, true
+	case "error":
+		return TrainEvent{
+			Event:   "error",
+			Code:    raw.Code,
+			Message: raw.Message,
+		}, true
+	default:
+		return TrainEvent{}, false
+	}
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func finiteOrZero(v float64) float64 {
+	if !isFinite(v) {
+		return 0
+	}
+	return v
 }
