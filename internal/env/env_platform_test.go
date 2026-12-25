@@ -300,3 +300,82 @@ func TestDetectWindowsDirectMLReady(t *testing.T) {
 		t.Fatalf("expected RuntimeVenvReady=false and GGUFVenvReady=false, got %+v", st)
 	}
 }
+
+func TestDetectWindowsROCmReadiness(t *testing.T) {
+	cases := []struct {
+		name          string
+		cudaAvailable bool
+		rocmVersion   string
+		wantReady     bool
+	}{
+		{name: "rocm_version_without_cuda_available", cudaAvailable: false, rocmVersion: "7.2.1", wantReady: false},
+		{name: "cuda_available_without_rocm_version", cudaAvailable: true, rocmVersion: "", wantReady: false},
+		{name: "both_cuda_available_and_rocm_version", cudaAvailable: true, rocmVersion: "7.2.1", wantReady: true},
+	}
+
+	const gib = uint64(1024 * 1024 * 1024)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			paths := config.PathsForHome(home)
+			if err := config.EnsureDirs(paths); err != nil {
+				t.Fatal(err)
+			}
+			store := config.NewStore(paths)
+			tokens := config.NewTokenStoreWithBackend(filepath.Join(paths.AppSupportDir, "hf_token.json"), nil)
+
+			statePath := filepath.Join(paths.TorchVenvDir, "provider_state.json")
+			writeFile(t, statePath, 0o644)
+			if err := os.WriteFile(statePath, []byte(`{"provider":"rocm","torch_version":"2.6.0+rocm7.2.1"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			svc := NewService(paths, store, tokens, task.NewManager(nil))
+			svc.goos = "windows"
+			svc.exePathFn = func() (string, error) { return "", os.ErrNotExist }
+			svc.lookPathFn = func(string) (string, error) { return "", os.ErrNotExist }
+			svc.readSysmonFn = func(string) (sysmon.Snapshot, error) {
+				return sysmon.Snapshot{
+					Arch:          "amd64",
+					OSVersion:     "10.0.22631",
+					TotalMemBytes: 32 * gib,
+					FreeDiskBytes: 120 * gib,
+				}, nil
+			}
+			svc.detectGPUsFn = func(context.Context) []GPUInfo {
+				return []GPUInfo{
+					{
+						Index:               0,
+						Name:                "AMD Radeon RX 7900 XTX",
+						Vendor:              "amd",
+						VRAMBytes:           24 * gib,
+						VRAMGB:              24,
+						IsDiscrete:          true,
+						ArchTag:             "gfx1100",
+						RecommendedProvider: "rocm",
+					},
+				}
+			}
+			svc.probeTorchVenvFn = func(context.Context) (runtimeProbePayload, bool, error) {
+				return runtimeProbePayload{
+					PythonVersion: "3.12.8",
+					Arch:          "AMD64",
+					TorchVersion:  "2.6.0+rocm7.2.1",
+					CUDAAvailable: tc.cudaAvailable,
+					ROCmVersion:   tc.rocmVersion,
+				}, true, nil
+			}
+
+			st, err := svc.Detect(context.Background())
+			if err != nil {
+				t.Fatalf("Detect failed: %v", err)
+			}
+			if st.Provider != "rocm" || st.ProviderMismatch {
+				t.Fatalf("unexpected provider status: provider=%q mismatch=%v", st.Provider, st.ProviderMismatch)
+			}
+			if st.RuntimeVenvReady != tc.wantReady {
+				t.Fatalf("RuntimeVenvReady = %v, want %v (cuda=%v rocm=%q)", st.RuntimeVenvReady, tc.wantReady, tc.cudaAvailable, tc.rocmVersion)
+			}
+		})
+	}
+}

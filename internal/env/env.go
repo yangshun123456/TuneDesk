@@ -527,7 +527,7 @@ func isTorchProviderReady(provider string, payload runtimeProbePayload) bool {
 	case "xpu":
 		return payload.XPUAvailable
 	case "rocm":
-		return payload.CUDAAvailable || payload.ROCmVersion != ""
+		return payload.CUDAAvailable && payload.ROCmVersion != ""
 	case "directml":
 		return payload.DMLAvailable
 	case "cpu":
