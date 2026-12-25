@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""轻量 OpenAI 兼容本地推理服务（基于标准库 ThreadingHTTPServer + PyTorch/Transformers）。
+
+提供端点：
+- GET  /health
+- GET  /v1/models
+- POST /v1/chat/completions（支持 stream: true SSE 逐 token 流式与非流式 JSON）
+"""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+SSE_DONE = "data: [DONE]\n\n"
+
+
+def build_chat_prompt(tokenizer: Any, messages: List[Dict[str, Any]]) -> str:
+    """优先使用 tokenizer.apply_chat_template 构造推理提示词，失败时回退简单拼接。"""
+    has_template = bool(
+        hasattr(tokenizer, "apply_chat_template")
+        and getattr(tokenizer, "chat_template", None)
+    )
+    if has_template:
+        try:
+            rendered = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            if isinstance(rendered, str):
+                return rendered
+        except Exception as exc:
+            sys.stderr.write(f"[torch_server_helper] apply_chat_template 失败，已回退拼接: {exc}\n")
+
+    lines = [f"{str(m.get('role', 'user'))}: {str(m.get('content', ''))}" for m in messages]
+    lines.append("assistant: ")
+    return "\n".join(lines)
+
+
+def apply_stop_strings(text: str, stop_strings: Sequence[str]) -> Tuple[str, bool]:
+    """若文本命中任意 stop 字符串，则在最早命中位置截断并返回 (文本, True)。"""
+    earliest = -1
+    for stop in stop_strings:
+        if not stop:
+            continue
+        idx = text.find(stop)
+        if idx >= 0 and (earliest < 0 or idx < earliest):
+            earliest = idx
+    if earliest >= 0:
+        return text[:earliest], True
+    return text, False
+
+
+def _normalize_stop(raw_stop: Any) -> List[str]:
+    if isinstance(raw_stop, str) and raw_stop:
+        return [raw_stop]
+    if isinstance(raw_stop, list):
+        return [str(item) for item in raw_stop if isinstance(item, str) and item]
+    return []
+
+
+def format_models_response(model_id: str, created: Optional[int] = None) -> Dict[str, Any]:
+    ts = int(time.time()) if created is None else int(created)
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": model_id,
+                "object": "model",
+                "created": ts,
+                "owned_by": "local",
+            }
+        ],
+    }
+
+
+def format_sse_chunk(
+    completion_id: str,
+    model_id: str,
+    created: int,
+    content: Optional[str] = None,
+    role: Optional[str] = None,
+    finish_reason: Optional[str] = None,
+) -> str:
+    """格式化 OpenAI Chat Completions 流式 SSE 数据块。"""
+    delta: Dict[str, Any] = {}
+    if role is not None:
+        delta["role"] = role
+    if content is not None:
+        delta["content"] = content
+    payload = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": int(created),
+        "model": model_id,
+        "choices": [
+            {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def format_completion_response(
+    completion_id: str,
+    model_id: str,
+    created: int,
+    content: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    finish_reason: str = "stop",
+) -> Dict[str, Any]:
+    """格式化非流式 OpenAI Chat Completions JSON 响应。"""
+    return {
+        "id": completion_id,
+        "object": "chat.completion",
+        "created": int(created),
+        "model": model_id,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                },
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": int(prompt_tokens),
+            "completion_tokens": int(completion_tokens),
+            "total_tokens": int(prompt_tokens) + int(completion_tokens),
+        },
+    }
+
+
+def _resolve_device(torch_mod: Any, provider: str, gpu_index: int) -> Tuple[Any, str]:
+    prov = (provider or "cpu").strip().lower()
+    idx = max(0, int(gpu_index or 0))
+    if prov in ("cuda", "rocm"):
+        return torch_mod.device(f"cuda:{idx}"), prov
+    if prov == "xpu":
+        return torch_mod.device(f"xpu:{idx}"), "xpu"
+    if prov == "directml":
+        import torch_directml  # type: ignore
+
+        return torch_directml.device(idx), "directml"
+    return torch_mod.device("cpu"), "cpu"
+
+
+class _TorchModelState:
+    def __init__(self, model_path: str, adapter_path: str, provider: str, gpu_index: int, model_id: str):
+        import torch  # type: ignore
+        from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer  # type: ignore
+
+        self.torch = torch
+        self.TextIteratorStreamer = TextIteratorStreamer
+        self.model_id = model_id
+        self.lock = threading.Lock()
+
+        self.device, self.provider = _resolve_device(torch, provider, gpu_index)
+        if self.provider == "cpu":
+            self.dtype = torch.float32
+        elif self.provider == "directml":
+            self.dtype = torch.float16
+        elif self.provider == "cuda" and torch.cuda.is_available():
+            try:
+                self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            except Exception:
+                self.dtype = torch.float16
+        else:
+            self.dtype = torch.float16
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+        if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        model = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            torch_dtype=self.dtype,
+            low_cpu_mem_usage=True,
+            trust_remote_code=False,
+        )
+        if adapter_path:
+            from peft import PeftModel  # type: ignore
+
+            model = PeftModel.from_pretrained(model, adapter_path)
+
+        self.model = model.to(self.device)
+        self.model.eval()
+        self.created = int(time.time())
+
+    def prepare_inputs(self, messages: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
+        prompt = build_chat_prompt(self.tokenizer, messages)
+        encoded = self.tokenizer(prompt, return_tensors="pt")
+        input_ids = encoded["input_ids"].to(self.device)
+        payload: Dict[str, Any] = {"input_ids": input_ids}
+        if "attention_mask" in encoded:
+            payload["attention_mask"] = encoded["attention_mask"].to(self.device)
+        return payload, int(input_ids.shape[1])
+
+    def build_gen_kwargs(self, req: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        max_tokens = req.get("max_tokens", 512)
+        try:
+            max_tokens = max(1, int(max_tokens))
+        except (TypeError, ValueError):
+            max_tokens = 512
+
+        temperature = req.get("temperature", 0.7)
+        try:
+            temperature = max(0.0, float(temperature))
+        except (TypeError, ValueError):
+            temperature = 0.7
+
+        kwargs: Dict[str, Any] = {
+            "max_new_tokens": max_tokens,
+            "do_sample": temperature > 0.0,
+        }
+        if temperature > 0.0:
+            kwargs["temperature"] = temperature
+            top_p = req.get("top_p")
+            if top_p is not None:
+                try:
+                    top_p_val = float(top_p)
+                    if 0.0 < top_p_val <= 1.0:
+                        kwargs["top_p"] = top_p_val
+                except (TypeError, ValueError):
+                    pass
+
+        if self.tokenizer.pad_token_id is not None:
+            kwargs["pad_token_id"] = self.tokenizer.pad_token_id
+        if extra:
+            kwargs.update(extra)
+        return kwargs
+
+
+def _make_handler(state: _TorchModelState):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[torch_server_helper] {self.address_string()} - {fmt % args}\n")
+
+        def _send_json(self, status: int, body: Dict[str, Any]) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+            self.wfile.flush()
+
+        def _send_error(self, status: int, message: str, err_type: str = "invalid_request_error") -> None:
+            self._send_json(status, {"error": {"message": message, "type": err_type}})
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                self._send_json(200, {"status": "ok"})
+                return
+            if path == "/v1/models":
+                self._send_json(200, format_models_response(state.model_id, created=state.created))
+                return
+            self._send_error(404, f"未知路径：{path}", err_type="not_found_error")
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/v1/chat/completions":
+                self._send_error(404, f"未知路径：{path}", err_type="not_found_error")
+                return
+
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                content_len = 0
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+            try:
+                req = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self._send_error(400, "请求体不是有效的 JSON。")
+                return
+            if not isinstance(req, dict):
+                self._send_error(400, "请求体必须为 JSON 对象。")
+                return
+
+            messages = req.get("messages")
+            if not isinstance(messages, list) or len(messages) == 0:
+                self._send_error(400, "messages 必须为非空数组。")
+                return
+
+            stream = bool(req.get("stream", False))
+            stop_strings = _normalize_stop(req.get("stop"))
+            completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+            created = int(time.time())
+            model_id = str(req.get("model") or state.model_id)
+
+            try:
+                if stream:
+                    self._handle_stream(req, messages, stop_strings, completion_id, model_id, created)
+                else:
+                    self._handle_sync(req, messages, stop_strings, completion_id, model_id, created)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                sys.stderr.write(f"[torch_server_helper] 推理失败: {type(exc).__name__}: {exc}\n")
+                if not stream:
+                    self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
+
+        def _handle_sync(
+            self,
+            req: Dict[str, Any],
+            messages: List[Dict[str, Any]],
+            stop_strings: List[str],
+            completion_id: str,
+            model_id: str,
+            created: int,
+        ) -> None:
+            with state.lock:
+                inputs, prompt_len = state.prepare_inputs(messages)
+                gen_kwargs = state.build_gen_kwargs(req, inputs)
+                with state.torch.inference_mode():
+                    output_ids = state.model.generate(**gen_kwargs)
+                generated_ids = output_ids[0][prompt_len:]
+                completion_tokens = int(generated_ids.shape[0])
+                text = state.tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+            text, _ = apply_stop_strings(text, stop_strings)
+            self._send_json(
+                200,
+                format_completion_response(
+                    completion_id,
+                    model_id,
+                    created,
+                    text,
+                    prompt_tokens=prompt_len,
+                    completion_tokens=completion_tokens,
+                    finish_reason="stop",
+                ),
+            )
+
+        def _handle_stream(
+            self,
+            req: Dict[str, Any],
+            messages: List[Dict[str, Any]],
+            stop_strings: List[str],
+            completion_id: str,
+            model_id: str,
+            created: int,
+        ) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def _write_sse(chunk: str) -> None:
+                self.wfile.write(chunk.encode("utf-8"))
+                self.wfile.flush()
+
+            _write_sse(format_sse_chunk(completion_id, model_id, created, role="assistant"))
+
+            gen_error: List[BaseException] = []
+            streamer = state.TextIteratorStreamer(
+                state.tokenizer,
+                skip_prompt=True,
+                skip_special_tokens=True,
+            )
+
+            with state.lock:
+                inputs, _ = state.prepare_inputs(messages)
+                gen_kwargs = state.build_gen_kwargs(req, {**inputs, "streamer": streamer})
+
+                def _worker() -> None:
+                    try:
+                        with state.torch.inference_mode():
+                            state.model.generate(**gen_kwargs)
+                    except BaseException as exc:
+                        gen_error.append(exc)
+                        streamer.end()
+
+                thread = threading.Thread(target=_worker, daemon=True)
+                thread.start()
+
+                accumulated = ""
+                emitted_len = 0
+                max_stop_len = max((len(s) for s in stop_strings), default=0)
+                stopped = False
+
+                try:
+                    for piece in streamer:
+                        if not piece:
+                            continue
+                        accumulated += piece
+                        if stop_strings:
+                            trimmed, hit = apply_stop_strings(accumulated, stop_strings)
+                            if hit:
+                                tail = trimmed[emitted_len:]
+                                if tail:
+                                    _write_sse(format_sse_chunk(completion_id, model_id, created, content=tail))
+                                stopped = True
+                                break
+                            safe_end = max(emitted_len, len(accumulated) - max_stop_len)
+                            if safe_end > emitted_len:
+                                _write_sse(
+                                    format_sse_chunk(
+                                        completion_id,
+                                        model_id,
+                                        created,
+                                        content=accumulated[emitted_len:safe_end],
+                                    )
+                                )
+                                emitted_len = safe_end
+                        else:
+                            _write_sse(format_sse_chunk(completion_id, model_id, created, content=piece))
+                            emitted_len = len(accumulated)
+
+                    if not stopped and stop_strings and len(accumulated) > emitted_len:
+                        _write_sse(
+                            format_sse_chunk(
+                                completion_id,
+                                model_id,
+                                created,
+                                content=accumulated[emitted_len:],
+                            )
+                        )
+                finally:
+                    thread.join(timeout=5.0)
+
+            if gen_error:
+                err = gen_error[0]
+                sys.stderr.write(f"[torch_server_helper] 流式生成线程异常: {err}\n")
+                _write_sse(
+                    f"data: {json.dumps({'error': {'message': f'{type(err).__name__}: {err}', 'type': 'server_error'}}, ensure_ascii=False)}\n\n"
+                )
+                _write_sse(SSE_DONE)
+                return
+
+            _write_sse(format_sse_chunk(completion_id, model_id, created, finish_reason="stop"))
+            _write_sse(SSE_DONE)
+
+    return Handler
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="PyTorch/Transformers 本地 OpenAI 兼容推理服务")
+    parser.add_argument("--model", required=True, help="底座模型本地路径")
+    parser.add_argument("--adapter-path", default="", help="可选 PEFT LoRA Adapter 目录路径")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址")
+    parser.add_argument("--port", type=int, required=True, help="监听端口")
+    parser.add_argument("--provider", default="cpu", help="计算后端（cuda|xpu|rocm|directml|cpu）")
+    parser.add_argument("--gpu-index", type=int, default=0, help="GPU 设备序号")
+    parser.add_argument("--model-id", default="", help="对外暴露的模型 ID（默认取模型目录名）")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    model_path = os.path.expanduser(args.model.strip())
+    adapter_path = os.path.expanduser(args.adapter_path.strip()) if args.adapter_path else ""
+    model_id = (args.model_id or "").strip() or os.path.basename(os.path.normpath(model_path)) or "local-model"
+
+    state = _TorchModelState(
+        model_path=model_path,
+        adapter_path=adapter_path,
+        provider=args.provider,
+        gpu_index=args.gpu_index,
+        model_id=model_id,
+    )
+
+    server = ThreadingHTTPServer((args.host, int(args.port)), _make_handler(state))
+
+    def _shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    sys.stderr.write(
+        f"[torch_server_helper] 服务已启动: http://{args.host}:{args.port} model={model_id} provider={state.provider}\n"
+    )
+    sys.stderr.flush()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

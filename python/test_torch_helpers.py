@@ -1,0 +1,389 @@
+"""PyTorch 后端辅助脚本的纯逻辑与 Mock 单元测试（无需 GPU 或 torch 环境）。"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+
+class _FakeTokenizer:
+    """简易分词器桩：按空格与字符边界确定性编码，支持可选 chat_template。"""
+
+    def __init__(self, chat_template=None):
+        self.chat_template = chat_template
+        self.pad_token_id = 0
+        self.eos_token_id = 2
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        if not self.chat_template:
+            raise ValueError("no template")
+        lines = [f"<|{m['role']}|>{m['content']}<|end|>" for m in messages]
+        if add_generation_prompt:
+            lines.append("<|assistant|>")
+        rendered = "".join(lines)
+        if tokenize:
+            return self.encode(rendered, add_special_tokens=False)
+        return rendered
+
+    def encode(self, text, add_special_tokens=True):
+        # 将每个字符映射为一个稳定的正整数 ID，便于精确验证 prompt mask 边界。
+        ids = [ord(ch) + 10 for ch in text]
+        if add_special_tokens:
+            return [1] + ids
+        return ids
+
+
+class RuntimeProbeTests(unittest.TestCase):
+    def test_skips_torch_import_when_metadata_absent(self):
+        import runtime_probe
+
+        buf = io.StringIO()
+        real_import = __import__
+
+        def _guard_import(name, *args, **kwargs):
+            if name == "torch" or name == "torch_directml":
+                raise AssertionError(f"未安装 torch 时不应导入 {name}")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            mock.patch.object(runtime_probe, "_pkg_version", return_value=""),
+            mock.patch("builtins.__import__", side_effect=_guard_import),
+            mock.patch.object(sys, "stdout", buf),
+        ):
+            runtime_probe.main()
+
+        payload = json.loads(buf.getvalue().strip())
+        self.assertEqual(payload["torch_version"], "")
+        self.assertIs(payload["cuda_available"], False)
+        self.assertIs(payload["xpu_available"], False)
+        self.assertIs(payload["dml_available"], False)
+        self.assertEqual(payload["rocm_version"], "")
+        self.assertEqual(payload["bitsandbytes_version"], "")
+        self.assertEqual(payload["peft_version"], "")
+        self.assertEqual(payload["trl_version"], "")
+        self.assertEqual(payload["gguf_version"], "")
+        self.assertEqual(payload["device_name"], "")
+        self.assertEqual(payload["backend_error"], "")
+
+    def test_reports_rocm_and_device_name_when_torch_installed(self):
+        import runtime_probe
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.version = types.SimpleNamespace(hip="6.2.41133")
+        fake_torch.cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda idx=0: "AMD Radeon RX 7900 XTX",
+        )
+        fake_torch.xpu = types.SimpleNamespace(is_available=lambda: False)
+
+        versions = {
+            "torch": "2.5.1+rocm6.2",
+            "peft": "0.14.0",
+            "trl": "0.13.0",
+            "gguf": "0.10.0",
+        }
+        with (
+            mock.patch.object(runtime_probe, "_pkg_version", side_effect=lambda k: versions.get(k, "")),
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+        ):
+            info = runtime_probe.probe_torch_backend()
+
+        self.assertTrue(info["cuda_available"])
+        self.assertFalse(info["xpu_available"])
+        self.assertFalse(info["dml_available"])
+        self.assertEqual(info["rocm_version"], "6.2.41133")
+        self.assertEqual(info["device_name"], "AMD Radeon RX 7900 XTX")
+        self.assertEqual(info["backend_error"], "")
+
+    def test_reports_directml_when_available(self):
+        import runtime_probe
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.version = types.SimpleNamespace(hip=None)
+        fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+        fake_torch.xpu = types.SimpleNamespace(is_available=lambda: False)
+
+        fake_dml = types.ModuleType("torch_directml")
+        fake_dml.is_available = lambda: True
+        fake_dml.device_name = lambda idx=0: "AMD Radeon RX 6600"
+
+        with (
+            mock.patch.object(
+                runtime_probe,
+                "_pkg_version",
+                side_effect=lambda k: "2.4.1" if k == "torch" else ("0.2.5" if k == "torch-directml" else ""),
+            ),
+            mock.patch.dict(sys.modules, {"torch": fake_torch, "torch_directml": fake_dml}),
+        ):
+            info = runtime_probe.probe_torch_backend()
+
+        self.assertFalse(info["cuda_available"])
+        self.assertTrue(info["dml_available"])
+        self.assertEqual(info["device_name"], "AMD Radeon RX 6600")
+        self.assertEqual(info["backend_error"], "")
+
+
+class TorchTrainHelperTests(unittest.TestCase):
+    def test_resolve_dtype(self):
+        import torch_train_helper as th
+
+        self.assertEqual(th.resolve_dtype("directml", "bf16"), "fp16")
+        self.assertEqual(th.resolve_dtype("directml", "auto"), "fp16")
+        self.assertEqual(th.resolve_dtype("directml", "fp16"), "fp16")
+        self.assertEqual(th.resolve_dtype("directml", "fp32"), "fp32")
+
+        for req in ("auto", "fp16", "bf16", "fp32"):
+            self.assertEqual(th.resolve_dtype("cpu", req), "fp32")
+
+        for prov in ("cuda", "xpu", "rocm"):
+            self.assertEqual(th.resolve_dtype(prov, "fp32"), "fp32")
+            self.assertEqual(th.resolve_dtype(prov, "fp16"), "fp16")
+            self.assertEqual(th.resolve_dtype(prov, "bf16"), "bf16")
+            self.assertEqual(th.resolve_dtype(prov, "auto"), "bf16")
+
+        self.assertEqual(th.resolve_dtype("cuda", "auto", bf16_supported=False), "fp16")
+        with self.assertRaises(ValueError):
+            th.resolve_dtype("cuda", "int8")
+
+    def test_resolve_lora_target_modules_and_layers(self):
+        import torch_train_helper as th
+
+        default_mods = th.resolve_lora_target_modules(0)
+        self.assertIn("q_proj", default_mods)
+        self.assertIn("down_proj", default_mods)
+
+        filtered = th.resolve_lora_target_modules(8, available_modules=["q_proj", "v_proj", "lm_head"])
+        self.assertEqual(filtered, ["q_proj", "v_proj"])
+
+        gpt2_mods = th.resolve_lora_target_modules(8, available_modules=["c_attn", "c_proj", "ln_1"])
+        self.assertEqual(gpt2_mods, ["c_attn", "c_proj"])
+
+        self.assertIsNone(th.resolve_layers_to_transform(0, 32))
+        self.assertIsNone(th.resolve_layers_to_transform(-1, 32))
+        self.assertIsNone(th.resolve_layers_to_transform(32, 32))
+        self.assertEqual(th.resolve_layers_to_transform(4, 12), [8, 9, 10, 11])
+
+    def test_format_sample_for_sft_all_schemas_and_bom(self):
+        import torch_train_helper as th
+
+        tok_tpl = _FakeTokenizer(chat_template="fake")
+        tok_plain = _FakeTokenizer(chat_template=None)
+
+        # 1. messages schema + mask_prompt
+        msg_obj = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ]
+        }
+        full = th.format_sample_for_sft(msg_obj, tok_tpl, max_seq_length=256, mask_prompt=False)
+        self.assertEqual(full["input_ids"], full["labels"])
+        self.assertEqual(len(full["attention_mask"]), len(full["input_ids"]))
+
+        masked = th.format_sample_for_sft(msg_obj, tok_tpl, max_seq_length=256, mask_prompt=True)
+        self.assertTrue(masked["labels"][0] == -100)
+        self.assertTrue(any(v != -100 for v in masked["labels"]))
+        prefix_text = "<|user|>hi<|end|><|assistant|>"
+        self.assertEqual(masked["labels"][: len(prefix_text)], [-100] * len(prefix_text))
+        self.assertEqual(masked["labels"][len(prefix_text) :], masked["input_ids"][len(prefix_text) :])
+
+        # fallback without chat_template
+        plain_sample = th.format_sample_for_sft(msg_obj, tok_plain, max_seq_length=256, mask_prompt=True)
+        self.assertTrue(any(v == -100 for v in plain_sample["labels"]))
+        self.assertTrue(any(v != -100 for v in plain_sample["labels"]))
+
+        # 2. text schema + truncation
+        txt_sample = th.format_sample_for_sft({"text": "abcdefghij"}, tok_plain, max_seq_length=5)
+        self.assertEqual(len(txt_sample["input_ids"]), 5)
+        self.assertEqual(len(txt_sample["labels"]), 5)
+        self.assertEqual(len(txt_sample["attention_mask"]), 5)
+
+        # 3. prompt + completion schema + mask_prompt
+        pc_sample = th.format_sample_for_sft(
+            {"prompt": "Q:", "completion": "ANS"},
+            tok_plain,
+            max_seq_length=64,
+            mask_prompt=True,
+        )
+        # encode("Q:", add_special_tokens=True) -> [1, ord('Q')+10, ord(':')+10] (length 3)
+        self.assertEqual(pc_sample["labels"][:3], [-100, -100, -100])
+        self.assertEqual(pc_sample["labels"][3:], pc_sample["input_ids"][3:])
+
+        # 4. UTF-8-SIG BOM tolerance
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "train.jsonl")
+            with open(p, "w", encoding="utf-8-sig") as f:
+                f.write("\n")
+                f.write(json.dumps({"text": "hello"}, ensure_ascii=False) + "\n")
+            rows = th.load_jsonl_rows(p)
+            self.assertEqual(rows, [{"text": "hello"}])
+
+        # 5. invalid schema
+        with self.assertRaises(ValueError):
+            th.format_sample_for_sft({"foo": "bar"}, tok_plain)
+
+    def test_emit_event_schema(self):
+        import torch_train_helper as th
+
+        buf = io.StringIO()
+        with mock.patch.object(th, "_REAL_STDOUT", buf):
+            th.emit_event(
+                "metric",
+                split="train",
+                step=10,
+                loss=1.234,
+                lr=2e-5,
+                it_per_sec=1.5,
+                tok_per_sec=120.5,
+                peak_mem_gb=4.25,
+            )
+
+        raw = buf.getvalue()
+        self.assertTrue(raw.endswith("\n"))
+        self.assertEqual(len(raw.strip().splitlines()), 1)
+        payload = json.loads(raw)
+        self.assertEqual(payload["event"], "metric")
+        self.assertEqual(payload["split"], "train")
+        self.assertEqual(payload["step"], 10)
+        self.assertAlmostEqual(payload["loss"], 1.234)
+        self.assertAlmostEqual(payload["lr"], 2e-5)
+        self.assertAlmostEqual(payload["it_per_sec"], 1.5)
+        self.assertAlmostEqual(payload["tok_per_sec"], 120.5)
+        self.assertAlmostEqual(payload["peak_mem_gb"], 4.25)
+
+    def test_validate_provider_options(self):
+        import torch_train_helper as th
+
+        for prov in ("directml", "cpu"):
+            for mode in ("qlora", "dora"):
+                with self.assertRaises(ValueError) as ctx:
+                    th.validate_provider_options({"provider": prov, "mode": mode})
+                self.assertIn("不支持", str(ctx.exception))
+
+        for prov in ("xpu", "rocm"):
+            with self.assertRaises(ValueError) as ctx:
+                th.validate_provider_options({"provider": prov, "mode": "dora"})
+            self.assertIn("不支持", str(ctx.exception))
+
+        th.validate_provider_options({"provider": "directml", "mode": "lora"})
+        th.validate_provider_options({"provider": "cpu", "mode": "lora"})
+        th.validate_provider_options({"provider": "cuda", "mode": "qlora"})
+        th.validate_provider_options({"provider": "cuda", "mode": "dora"})
+        th.validate_provider_options({"provider": "cuda", "mode": "lora"})
+
+    def test_is_dml_dtype_error(self):
+        import torch_train_helper as th
+
+        self.assertTrue(th.is_dml_dtype_error(RuntimeError("Half precision not implemented for DML")))
+        self.assertTrue(th.is_dml_dtype_error(RuntimeError("float16 unsupported operator")))
+        self.assertFalse(th.is_dml_dtype_error(RuntimeError("out of memory")))
+
+
+class TorchFuseHelperTests(unittest.TestCase):
+    def test_normalize_fuse_dtype(self):
+        import torch_fuse_helper as tfh
+
+        self.assertEqual(tfh.normalize_fuse_dtype("fp16"), "fp16")
+        self.assertEqual(tfh.normalize_fuse_dtype("float16"), "fp16")
+        self.assertEqual(tfh.normalize_fuse_dtype("bf16"), "bf16")
+        self.assertEqual(tfh.normalize_fuse_dtype("float32"), "fp32")
+        with self.assertRaises(ValueError):
+            tfh.normalize_fuse_dtype("fp8")
+
+    def test_copy_extra_tokenizer_files(self):
+        import torch_fuse_helper as tfh
+
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            with open(os.path.join(src, "generation_config.json"), "w", encoding="utf-8") as f:
+                f.write('{"eos_token_id": 2}')
+            with open(os.path.join(src, "tokenizer_config.json"), "w", encoding="utf-8") as f:
+                f.write('{"from": "src"}')
+            with open(os.path.join(dst, "tokenizer_config.json"), "w", encoding="utf-8") as f:
+                f.write('{"from": "dst"}')
+
+            copied = tfh.copy_extra_tokenizer_files(src, dst)
+            self.assertIn("generation_config.json", copied)
+            self.assertNotIn("tokenizer_config.json", copied)
+            with open(os.path.join(dst, "tokenizer_config.json"), "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["from"], "dst")
+
+
+class CompareHelperTests(unittest.TestCase):
+    def test_parser_supports_backend_provider_and_default_mlx(self):
+        import compare_helper
+
+        parser = compare_helper.build_parser()
+        default_args = parser.parse_args(["--model", "/m", "--prompt", "hello"])
+        self.assertEqual(default_args.backend, "mlx")
+        self.assertEqual(default_args.gpu_index, 0)
+
+        torch_args = parser.parse_args(
+            [
+                "--model",
+                "/m",
+                "--prompt",
+                "hello",
+                "--backend=torch",
+                "--provider=directml",
+                "--gpu-index=1",
+            ]
+        )
+        self.assertEqual(torch_args.backend, "torch")
+        self.assertEqual(torch_args.provider, "directml")
+        self.assertEqual(torch_args.gpu_index, 1)
+
+
+class TorchServerHelperTests(unittest.TestCase):
+    def test_build_chat_prompt_and_sse_formatting(self):
+        import torch_server_helper as ts
+
+        messages = [
+            {"role": "system", "content": "you are helpful"},
+            {"role": "user", "content": "ping"},
+        ]
+        tok_tpl = _FakeTokenizer(chat_template="fake")
+        rendered = ts.build_chat_prompt(tok_tpl, messages)
+        self.assertEqual(
+            rendered,
+            "<|system|>you are helpful<|end|><|user|>ping<|end|><|assistant|>",
+        )
+
+        tok_plain = _FakeTokenizer(chat_template=None)
+        fallback = ts.build_chat_prompt(tok_plain, messages)
+        self.assertIn("system: you are helpful", fallback)
+        self.assertIn("user: ping", fallback)
+        self.assertTrue(fallback.endswith("assistant: "))
+
+        chunk = ts.format_sse_chunk("chatcmpl-1", "demo-model", 100, content="你好")
+        self.assertTrue(chunk.startswith("data: "))
+        self.assertTrue(chunk.endswith("\n\n"))
+        obj = json.loads(chunk[len("data: ") :].strip())
+        self.assertEqual(obj["object"], "chat.completion.chunk")
+        self.assertEqual(obj["model"], "demo-model")
+        self.assertEqual(obj["choices"][0]["delta"]["content"], "你好")
+        self.assertEqual(ts.SSE_DONE, "data: [DONE]\n\n")
+
+        models = ts.format_models_response("demo-model", created=100)
+        self.assertEqual(models["object"], "list")
+        self.assertEqual(models["data"][0]["id"], "demo-model")
+
+        resp = ts.format_completion_response("chatcmpl-1", "demo-model", 100, "pong", 5, 2)
+        self.assertEqual(resp["object"], "chat.completion")
+        self.assertEqual(resp["choices"][0]["message"]["content"], "pong")
+        self.assertEqual(resp["usage"]["total_tokens"], 7)
+
+        trimmed, hit = ts.apply_stop_strings("hello world<END>tail", ["<END>"])
+        self.assertEqual(trimmed, "hello world")
+        self.assertTrue(hit)
+
+
+if __name__ == "__main__":
+    unittest.main()

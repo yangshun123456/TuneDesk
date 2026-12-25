@@ -121,7 +121,7 @@ def build_generate_kwargs(generate_fn: Any, temp: float, max_tokens: int) -> Dic
     return kwargs
 
 
-def run_compare(args: argparse.Namespace) -> None:
+def run_compare_mlx(args: argparse.Namespace) -> None:
     try:
         from mlx_lm import generate, load  # type: ignore
     except ImportError:
@@ -167,14 +167,152 @@ def run_compare(args: argparse.Namespace) -> None:
     )
 
 
+def _resolve_torch_device(torch_mod: Any, provider: str, gpu_index: int) -> Tuple[Any, str]:
+    prov = (provider or "").strip().lower()
+    idx = max(0, int(gpu_index or 0))
+    if not prov:
+        if torch_mod.cuda.is_available():
+            return torch_mod.device(f"cuda:{idx}"), "cuda"
+        return torch_mod.device("cpu"), "cpu"
+    if prov in ("cuda", "rocm"):
+        return torch_mod.device(f"cuda:{idx}"), prov
+    if prov == "xpu":
+        return torch_mod.device(f"xpu:{idx}"), "xpu"
+    if prov == "directml":
+        import torch_directml  # type: ignore
+
+        return torch_directml.device(idx), "directml"
+    return torch_mod.device("cpu"), "cpu"
+
+
+def run_compare_torch(args: argparse.Namespace) -> None:
+    try:
+        import torch  # type: ignore
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
+    except ImportError:
+        emit(
+            {
+                "event": "error",
+                "message": "未安装 torch/transformers：请先在「环境设置」中安装或修复 PyTorch 运行环境。",
+            }
+        )
+        sys.exit(1)
+
+    model_path = os.path.expanduser(args.model.strip())
+    adapter_path = os.path.expanduser(args.adapter.strip()) if args.adapter else None
+    device, provider = _resolve_torch_device(torch, args.provider, args.gpu_index)
+
+    if provider == "cpu":
+        torch_dtype = torch.float32
+    elif provider == "directml":
+        torch_dtype = torch.float16
+    elif provider == "cuda" and torch.cuda.is_available():
+        try:
+            torch_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        except Exception:
+            torch_dtype = torch.float16
+    else:
+        torch_dtype = torch.float16
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+    if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        torch_dtype=torch_dtype,
+        low_cpu_mem_usage=True,
+        trust_remote_code=False,
+    )
+    if adapter_path:
+        try:
+            from peft import PeftModel  # type: ignore
+        except ImportError:
+            emit(
+                {
+                    "event": "error",
+                    "message": "未安装 peft：无法加载 LoRA Adapter 进行对比推理。",
+                }
+            )
+            sys.exit(1)
+        model = PeftModel.from_pretrained(model, adapter_path)
+
+    model = model.to(device)
+    model.eval()
+
+    rendered_prompt = build_prompt(tokenizer, args.system or "", args.prompt)
+    inputs = tokenizer(rendered_prompt, return_tensors="pt")
+    input_ids = inputs["input_ids"].to(device)
+    attention_mask = inputs.get("attention_mask")
+    if attention_mask is not None:
+        attention_mask = attention_mask.to(device)
+    input_len = int(input_ids.shape[1])
+
+    temp = float(args.temp)
+    gen_kwargs: Dict[str, Any] = {
+        "max_new_tokens": int(args.max_tokens),
+        "do_sample": temp > 0.0,
+    }
+    if temp > 0.0:
+        gen_kwargs["temperature"] = temp
+    if tokenizer.pad_token_id is not None:
+        gen_kwargs["pad_token_id"] = tokenizer.pad_token_id
+    if attention_mask is not None:
+        gen_kwargs["attention_mask"] = attention_mask
+
+    t0 = time.perf_counter()
+    with torch.inference_mode():
+        try:
+            output_ids = model.generate(input_ids, **gen_kwargs)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if provider == "directml" and torch_dtype == torch.float16 and ("half" in msg or "float16" in msg or "fp16" in msg):
+                sys.stderr.write("[compare_helper] DirectML fp16 推理失败，回退 fp32 重试。\n")
+                model = model.to(dtype=torch.float32)
+                output_ids = model.generate(input_ids, **gen_kwargs)
+            else:
+                raise
+    elapsed = max(0.0, time.perf_counter() - t0)
+
+    generated_ids = output_ids[0][input_len:]
+    tok_count = int(generated_ids.shape[0])
+    raw_output = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    if not isinstance(raw_output, str):
+        raw_output = str(raw_output)
+
+    duration_ms = int(round(elapsed * 1000))
+    tok_per_sec = round(tok_count / elapsed, 2) if elapsed > 0 else 0.0
+    text, reasoning = split_reasoning(raw_output)
+
+    emit(
+        {
+            "event": "result",
+            "text": text,
+            "reasoning": reasoning,
+            "duration_ms": duration_ms,
+            "tok_per_sec": tok_per_sec,
+        }
+    )
+
+
+def run_compare(args: argparse.Namespace) -> None:
+    if getattr(args, "backend", "mlx") == "torch":
+        run_compare_torch(args)
+        return
+    run_compare_mlx(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="单次加载 MLX 模型并生成对比结果")
+    parser = argparse.ArgumentParser(description="单次加载模型并生成对比结果（支持 MLX 与 PyTorch）")
     parser.add_argument("--model", required=True, help="底座模型本地路径")
     parser.add_argument("--adapter", default=None, help="可选 LoRA Adapter 目录路径")
     parser.add_argument("--system", default="", help="可选 system prompt")
     parser.add_argument("--prompt", required=True, help="用户输入提示词")
     parser.add_argument("--temp", type=float, default=0.7, help="采样温度")
     parser.add_argument("--max-tokens", type=int, default=512, help="最大生成 token 数")
+    parser.add_argument("--backend", choices=("mlx", "torch"), default="mlx", help="推理后端（默认 mlx）")
+    parser.add_argument("--provider", default="", help="PyTorch 计算后端（cuda|xpu|rocm|directml|cpu）")
+    parser.add_argument("--gpu-index", type=int, default=0, help="PyTorch GPU 设备序号")
     return parser
 
 

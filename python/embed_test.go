@@ -19,6 +19,20 @@ func TestSyncScripts_WritesSkipsAndOverwrites(t *testing.T) {
 		t.Fatalf("first SyncScripts failed: %v", err)
 	}
 
+	// 验证新增的 PyTorch 后端脚本均已内嵌并同步。
+	requiredScripts := []string{
+		"runtime_probe.py",
+		"torch_train_helper.py",
+		"torch_fuse_helper.py",
+		"torch_server_helper.py",
+		"compare_helper.py",
+	}
+	for _, script := range requiredScripts {
+		if _, err := os.Stat(filepath.Join(dest, script)); err != nil {
+			t.Fatalf("expected embedded script %s to exist in destDir: %v", script, err)
+		}
+	}
+
 	probePath := filepath.Join(dest, "runtime_probe.py")
 	content, err := os.ReadFile(probePath)
 	if err != nil {
@@ -124,25 +138,51 @@ func TestRuntimeProbeJSONOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("running runtime_probe.py failed: %v", err)
 	}
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal(out, &payload); err != nil {
 		t.Fatalf("invalid JSON from runtime_probe.py: %v (raw=%q)", err, string(out))
 	}
-	requiredKeys := []string{
+	stringKeys := []string{
 		"python_version",
 		"arch",
 		"mlx_version",
 		"mlx_lm_version",
 		"hf_hub_version",
 		"transformers_version",
+		"torch_version",
+		"rocm_version",
+		"bitsandbytes_version",
+		"peft_version",
+		"trl_version",
+		"gguf_version",
+		"device_name",
+		"backend_error",
 	}
-	for _, k := range requiredKeys {
-		v, ok := payload[k]
+	for _, k := range stringKeys {
+		raw, ok := payload[k]
 		if !ok {
 			t.Fatalf("missing key %q in runtime_probe output: %+v", k, payload)
 		}
+		v, isStr := raw.(string)
+		if !isStr {
+			t.Fatalf("expected key %q to be string, got %T (%v)", k, raw, raw)
+		}
 		if (k == "python_version" || k == "arch") && v == "" {
 			t.Fatalf("expected non-empty %q in runtime_probe output: %+v", k, payload)
+		}
+	}
+	boolKeys := []string{
+		"cuda_available",
+		"xpu_available",
+		"dml_available",
+	}
+	for _, k := range boolKeys {
+		raw, ok := payload[k]
+		if !ok {
+			t.Fatalf("missing key %q in runtime_probe output: %+v", k, payload)
+		}
+		if _, isBool := raw.(bool); !isBool {
+			t.Fatalf("expected key %q to be bool, got %T (%v)", k, raw, raw)
 		}
 	}
 }
