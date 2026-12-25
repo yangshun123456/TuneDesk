@@ -137,7 +137,7 @@ wails build -platform darwin/arm64
   - 可在「环境设置」中切换官方源或自定义 `UV_PYTHON_INSTALL_MIRROR`；Hugging Face Token 存储在 macOS 钥匙串（Keychain）中，不以明文写入 `settings.json`。
 - **数据目录与升级不丢数据**：
   - 固定元目录：`~/Library/Application Support/MLXWorkbench/`
-    - `app.db`（任务、数据集、训练记录、导出与聊天元数据）
+    - `app.db`（任务、数据集、知识库、训练记录、导出与聊天元数据）
     - `settings.json`（应用设置）
     - `scripts/`（随应用同步的辅助 Python 脚本）
     - `runtime/mlx-venv/`、`runtime/gguf-venv/` 与 `runtime/kb-venv/`（三独立虚拟环境，互不干扰）

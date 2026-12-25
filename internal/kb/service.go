@@ -33,9 +33,12 @@ const (
 	// DefaultMinCosine 是语义向量路参与融合的最小余弦相似度阈值，用于过滤无关噪声。
 	DefaultMinCosine = 0.20
 
-	embedBatchSize   = 32
-	maxTextFileBytes = 32 * 1024 * 1024 // 32 MiB
-	maxErrSnippet    = 240
+	embedBatchSize    = 32
+	maxTextFileBytes  = 32 * 1024 * 1024 // 32 MiB
+	maxBinaryDocBytes = 100 << 20        // 100 MiB
+	maxHelperStdout   = 64 << 20         // 64 MiB
+	helperTimeout     = 60 * time.Second
+	maxErrSnippet     = 240
 )
 
 // KBBase 表示一个知识库及其文档/切片/向量覆盖统计。
@@ -492,7 +495,7 @@ func (s *Service) ImportDocuments(ctx context.Context, kbID string, filePaths []
 }
 
 // BackfillEmbeddings 为知识库内尚未生成向量的切片（embed_dim=0 或 embedding IS NULL）补建向量并更新文档覆盖状态。
-func (s *Service) BackfillEmbeddings(ctx context.Context, kbID string, onProgress func(done, total int)) (BackfillResult, error) {
+func (s *Service) BackfillEmbeddings(ctx context.Context, kbID string, onProgress func(done, total int)) (retResult BackfillResult, retErr error) {
 	base, err := s.getBase(strings.TrimSpace(kbID))
 	if err != nil {
 		return BackfillResult{}, err
@@ -535,6 +538,21 @@ func (s *Service) BackfillEmbeddings(ctx context.Context, kbID string, onProgres
 	var warnings []string
 	done := 0
 	affectedDocs := make(map[string]struct{})
+	defer func() {
+		if len(affectedDocs) == 0 {
+			return
+		}
+		// 即使中途取消或后续批次出错，也要刷新已提交批次所属文档的向量状态，避免文档长期停留在 partial。
+		if refreshErr := s.refreshDocumentsVecStatus(base.ID, affectedDocs); refreshErr != nil {
+			if retErr == nil {
+				retErr = refreshErr
+			} else {
+				retErr = errors.Join(retErr, refreshErr)
+			}
+			return
+		}
+		_, _ = s.db.SQL().Exec(`UPDATE kb_bases SET updated_at = ? WHERE id = ?`, time.Now().Unix(), base.ID)
+	}()
 
 	for start := 0; start < total; start += embedBatchSize {
 		if err := ctx.Err(); err != nil {
@@ -613,12 +631,6 @@ func (s *Service) BackfillEmbeddings(ctx context.Context, kbID string, onProgres
 		}
 	}
 
-	if len(affectedDocs) > 0 {
-		if err := s.refreshDocumentsVecStatus(base.ID, affectedDocs); err != nil {
-			return result, err
-		}
-		_, _ = s.db.SQL().Exec(`UPDATE kb_bases SET updated_at = ? WHERE id = ?`, time.Now().Unix(), base.ID)
-	}
 	if len(warnings) > 0 {
 		result.Warning = strings.Join(warnings, "；")
 	}
@@ -678,6 +690,9 @@ func (s *Service) Search(ctx context.Context, kbID, query string, topK int) (Sea
 	}
 
 	qVecs, qDim, embErr := s.embedTexts(ctx, base.EmbedModel, []string{trimmedQuery})
+	if embErr != nil && (errors.Is(embErr, context.Canceled) || errors.Is(embErr, context.DeadlineExceeded)) {
+		return SearchResult{}, embErr
+	}
 	if embErr != nil || len(qVecs) != 1 || qDim == 0 || !isFiniteVector(qVecs[0]) {
 		reason := "向量计算返回无效结果"
 		if embErr != nil {
@@ -950,6 +965,9 @@ func (s *Service) extractDocumentText(ctx context.Context, path, ext string, siz
 		}
 		return string(raw), nil
 	case ".pdf", ".docx":
+		if sizeBytes > maxBinaryDocBytes {
+			return "", errorsx.New("kb_file_too_large", fmt.Sprintf("文件超过大小上限（%d MB）。", maxBinaryDocBytes/(1024*1024)), fmt.Sprintf("file size %d > %d", sizeBytes, maxBinaryDocBytes))
+		}
 		out, err := s.callHelper(ctx, []string{"extract", "--file=" + path}, nil)
 		if err != nil {
 			return "", err
@@ -1088,29 +1106,36 @@ func (s *Service) defaultRunHelper(ctx context.Context, args []string, stdinData
 	}
 	scriptPath := filepath.Join(s.paths.ScriptsDir, "kb_helper.py")
 
+	cmdCtx, cancel := context.WithTimeout(ctx, helperTimeout)
+	defer cancel()
+
 	cmdArgs := append([]string{scriptPath}, args...)
-	cmd := exec.CommandContext(ctx, pyPath, cmdArgs...)
-	envList, err := s.envSvc.HFEnv()
-	if err != nil {
-		envList = append([]string(nil), os.Environ()...)
+	cmd := exec.CommandContext(cmdCtx, pyPath, cmdArgs...)
+	subcmd := ""
+	if len(args) > 0 {
+		subcmd = args[0]
 	}
-	cmd.Env = ensureEnvKV(envList, map[string]string{
-		"NO_COLOR":         "1",
-		"PYTHONIOENCODING": "utf-8",
-	})
+	cmd.Env = kbHelperEnv(os.Environ(), subcmd)
 	if len(stdinData) > 0 {
 		cmd.Stdin = bytes.NewReader(stdinData)
 	}
 
-	var stdout, stderr bytes.Buffer
+	stdout := limitedBuffer{limit: maxHelperStdout}
+	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if stdout.overflow {
+			return nil, errorsx.New("kb_file_too_large", fmt.Sprintf("文档提取结果超过大小上限（%d MB），请拆分文档后重试。", maxHelperStdout/(1024*1024)), "helper stdout exceeded size limit")
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if line := lastJSONLine(stdout.Bytes()); line != nil {
+		if cmdCtx.Err() != nil {
+			return nil, fmt.Errorf("知识库辅助脚本执行超时: %w", cmdCtx.Err())
+		}
+		if line := lastJSONLine(stdout.buf.Bytes()); line != nil {
 			var errResp helperErrorResp
 			if json.Unmarshal(line, &errResp) == nil && strings.TrimSpace(errResp.Message) != "" {
 				raw := strings.TrimSpace(errResp.Message + "\n" + stderr.String())
@@ -1123,7 +1148,50 @@ func (s *Service) defaultRunHelper(ctx context.Context, args []string, stdinData
 		}
 		return nil, errorsx.Translate(raw)
 	}
-	return stdout.Bytes(), nil
+	return stdout.buf.Bytes(), nil
+}
+
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.limit <= 0 {
+		return l.buf.Write(p)
+	}
+	rem := l.limit - l.buf.Len()
+	if rem <= 0 {
+		l.overflow = true
+		return 0, errors.New("output exceeds size limit")
+	}
+	if len(p) > rem {
+		_, _ = l.buf.Write(p[:rem])
+		l.overflow = true
+		return rem, errors.New("output exceeds size limit")
+	}
+	return l.buf.Write(p)
+}
+
+func kbHelperEnv(base []string, subcmd string) []string {
+	filtered := make([]string, 0, len(base))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && (k == "HF_TOKEN" || k == "HUGGING_FACE_HUB_TOKEN") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	updates := map[string]string{
+		"NO_COLOR":                 "1",
+		"PYTHONIOENCODING":         "utf-8",
+		"HF_HUB_DISABLE_TELEMETRY": "1",
+	}
+	if subcmd == "embed" {
+		updates["HF_HUB_OFFLINE"] = "1"
+	}
+	return ensureEnvKV(filtered, updates)
 }
 
 func ensureEnvKV(base []string, updates map[string]string) []string {

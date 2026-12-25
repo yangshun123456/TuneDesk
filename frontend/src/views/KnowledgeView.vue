@@ -23,19 +23,14 @@ import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import { formatBytes, formatTime } from '@/lib/format'
 import {
-  EVENTS,
   isWailsRuntimeAvailable,
   offFileDrop,
-  onEvent,
   onFileDrop,
   wailsApi,
-  type ActiveTask,
   type ImportDocResult,
   type KBBase,
   type KBDocument,
   type LogLine,
-  type TaskEventPayload,
-  type TaskLogEventPayload,
 } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useAppStore } from '@/stores/app'
@@ -60,12 +55,9 @@ const SUPPORTED_PATTERNS = [
   '*.docx',
 ]
 
-// 环境安装与模型下载真实任务日志跟踪（通过 tasksStore.logsByTask[taskId] 读取）
-const activeKBTaskId = ref('')
-const awaitingKBTask = ref(false)
-const logsExpanded = ref(false)
-let unsubTaskEvent: (() => void) | null = null
-let unsubTaskLog: (() => void) | null = null
+// 环境安装与模型下载真实任务日志跟踪（全局由 tasksStore.lastKBTaskId 持久化维护）
+const activeKBTaskId = computed(() => tasksStore.lastKBTaskId)
+const logsExpanded = ref(envStore.installingKB || envStore.downloadingKBModel)
 
 // 拖拽与导入结果
 const dragOver = ref(false)
@@ -152,26 +144,14 @@ watch(
   },
 )
 
-function bindKBTaskFromStarted(ev: TaskEventPayload): void {
-  if (ev.kind !== 'env_install' || ev.type !== 'task:started' || !ev.task_id) return
-  const payload = ev.payload as Partial<ActiveTask> | undefined
-  const title = typeof payload?.title === 'string' ? payload.title : ''
-  const isKBTask = title.includes('知识库')
-  if (isKBTask || (awaitingKBTask.value && !title)) {
-    activeKBTaskId.value = ev.task_id
-    awaitingKBTask.value = false
-    logsExpanded.value = true
-  }
-}
-
-function bindKBTaskFromLog(ev: TaskLogEventPayload): void {
-  if (ev.kind !== 'env_install' || !ev.task_id) return
-  if (awaitingKBTask.value && !activeKBTaskId.value) {
-    activeKBTaskId.value = ev.task_id
-    awaitingKBTask.value = false
-    logsExpanded.value = true
-  }
-}
+watch(
+  () => tasksStore.lastKBTaskId,
+  (nextId) => {
+    if (nextId) {
+      logsExpanded.value = true
+    }
+  },
+)
 
 function handleGlobalKeydown(ev: KeyboardEvent): void {
   if (ev.key !== 'Escape' || anyModalBusy.value) return
@@ -189,9 +169,6 @@ function handleGlobalKeydown(ev: KeyboardEvent): void {
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown)
 
-  unsubTaskEvent = onEvent<TaskEventPayload>(EVENTS.TASK_EVENT, bindKBTaskFromStarted)
-  unsubTaskLog = onEvent<TaskLogEventPayload>(EVENTS.TASK_LOG, bindKBTaskFromLog)
-
   onFileDrop((_x, _y, paths) => {
     dragOver.value = false
     if (!paths || paths.length === 0) return
@@ -208,26 +185,15 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalKeydown)
   offFileDrop()
-  if (unsubTaskEvent) {
-    unsubTaskEvent()
-    unsubTaskEvent = null
-  }
-  if (unsubTaskLog) {
-    unsubTaskLog()
-    unsubTaskLog = null
-  }
 })
 
 // ---------- 环境安装与向量模型下载 ----------
 
 async function handleInstallKB(): Promise<void> {
   if (kbEnvBusy.value) return
-  activeKBTaskId.value = ''
-  awaitingKBTask.value = true
   logsExpanded.value = true
   const mirror = (appStore.settings?.pypi_mirror || '').trim()
   const ok = await envStore.installKB(mirror)
-  awaitingKBTask.value = false
   if (ok) {
     workbench.notify('知识库组件 (kb-venv) 安装完成', 'ok')
   }
@@ -239,19 +205,16 @@ async function handleDownloadKBModel(): Promise<void> {
     workbench.notify('请先点击「一键安装知识库组件」完成 kb-venv 安装', 'warn')
     return
   }
-  activeKBTaskId.value = ''
-  awaitingKBTask.value = true
   logsExpanded.value = true
   const ok = await envStore.downloadKBModel()
-  awaitingKBTask.value = false
   if (ok) {
     workbench.notify(`语义向量模型 ${kbModelDisplayName.value} 下载完成`, 'ok')
   }
 }
 
 function handleClearKBLogs(): void {
-  if (!activeKBTaskId.value) return
-  tasksStore.clearTaskLogs(activeKBTaskId.value)
+  if (!tasksStore.lastKBTaskId) return
+  tasksStore.clearTaskLogs(tasksStore.lastKBTaskId)
 }
 
 // ---------- 知识库 CRUD ----------

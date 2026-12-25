@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -380,5 +381,180 @@ func TestService_BackfillEmbeddings(t *testing.T) {
 	docs, _ := svc.ListDocuments(b.ID)
 	if !docs[0].IndexedWithVec || docs[0].Status != "ready" {
 		t.Fatalf("expected doc indexed_with_vec=true and status=ready, got %#v", docs[0])
+	}
+}
+
+func TestService_BackfillEmbeddingsPartialStatusOnCancel(t *testing.T) {
+	svc, _, _ := newTestKBService(t)
+	b, err := svc.CreateBase("部分补建库", "", 200, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	const totalDocs = embedBatchSize + 1
+	paths := make([]string, totalDocs)
+	for i := 0; i < totalDocs; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("doc-%02d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("第 %d 篇文档用于测试中途取消状态刷新。", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths[i] = p
+	}
+
+	if _, err := svc.ImportDocuments(context.Background(), b.ID, paths); err != nil {
+		t.Fatalf("ImportDocuments: %v", err)
+	}
+
+	batchCalls := 0
+	svc.runHelperFn = func(ctx context.Context, args []string, stdinData []byte) ([]byte, error) {
+		batchCalls++
+		if batchCalls == 2 {
+			return nil, context.Canceled
+		}
+		var texts []string
+		if err := json.Unmarshal(stdinData, &texts); err != nil {
+			return nil, err
+		}
+		vecs := make([][]float32, len(texts))
+		for i := range texts {
+			vecs[i] = []float32{1, 0, 0, 0}
+		}
+		return json.Marshal(map[string]any{"event": "result", "dim": 4, "vectors": vecs})
+	}
+
+	bf, err := svc.BackfillEmbeddings(context.Background(), b.ID, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if bf.Updated != embedBatchSize {
+		t.Fatalf("expected %d updated in first batch, got %#v", embedBatchSize, bf)
+	}
+
+	docs, err := svc.ListDocuments(b.ID)
+	if err != nil {
+		t.Fatalf("ListDocuments: %v", err)
+	}
+	readyCount, partialCount := 0, 0
+	for _, d := range docs {
+		if d.IndexedWithVec && d.Status == "ready" {
+			readyCount++
+		} else if !d.IndexedWithVec && d.Status == "partial" {
+			partialCount++
+		} else {
+			t.Fatalf("unexpected doc state: %#v", d)
+		}
+	}
+	if readyCount != embedBatchSize || partialCount != 1 {
+		t.Fatalf("expected %d ready and 1 partial after cancel, got ready=%d partial=%d", embedBatchSize, readyCount, partialCount)
+	}
+}
+
+func TestService_SearchPropagatesCancel(t *testing.T) {
+	svc, _, _ := newTestKBService(t)
+	b, err := svc.CreateBase("取消检索库", "", 200, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	docPath := filepath.Join(t.TempDir(), "item.txt")
+	if err := os.WriteFile(docPath, []byte("本地语义向量检索取消测试内容。"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc.runHelperFn = func(ctx context.Context, args []string, stdinData []byte) ([]byte, error) {
+		return json.Marshal(map[string]any{"event": "result", "dim": 4, "vectors": [][]float32{{1, 0, 0, 0}}})
+	}
+	if _, err := svc.ImportDocuments(context.Background(), b.ID, []string{docPath}); err != nil {
+		t.Fatalf("ImportDocuments: %v", err)
+	}
+
+	svc.runHelperFn = func(ctx context.Context, args []string, stdinData []byte) ([]byte, error) {
+		return nil, context.Canceled
+	}
+	if _, err := svc.Search(context.Background(), b.ID, "测试", 4); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Search to propagate context.Canceled, got %v", err)
+	}
+}
+
+func TestService_RejectOversizedPDFBeforeHelper(t *testing.T) {
+	svc, _, _ := newTestKBService(t)
+	b, err := svc.CreateBase("大文件拦截库", "", 200, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pdfPath := filepath.Join(t.TempDir(), "huge.pdf")
+	f, err := os.Create(pdfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxBinaryDocBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	svc.runHelperFn = func(ctx context.Context, args []string, stdinData []byte) ([]byte, error) {
+		called = true
+		return nil, errors.New("helper should not be called for oversized pdf")
+	}
+
+	res, err := svc.ImportDocuments(context.Background(), b.ID, []string{pdfPath})
+	if err != nil {
+		t.Fatalf("ImportDocuments: %v", err)
+	}
+	if called {
+		t.Fatal("expected oversized PDF to be rejected before calling helper")
+	}
+	if len(res.Documents) != 1 || res.Documents[0].Status != "failed" {
+		t.Fatalf("expected 1 failed doc record, got %#v", res)
+	}
+	if !strings.Contains(res.Documents[0].ErrorSummary, "100 MB") {
+		t.Fatalf("expected 100 MB limit hint, got %q", res.Documents[0].ErrorSummary)
+	}
+}
+
+func TestKBHelperEnv(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"HOME=/tmp/home",
+		"HF_TOKEN=secret-token",
+		"HUGGING_FACE_HUB_TOKEN=legacy-secret",
+		"PYTHONIOENCODING=ascii",
+	}
+
+	toMap := func(kvs []string) map[string]string {
+		m := make(map[string]string, len(kvs))
+		for _, kv := range kvs {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+
+	embedEnv := toMap(kbHelperEnv(base, "embed"))
+	if _, exists := embedEnv["HF_TOKEN"]; exists {
+		t.Fatalf("HF_TOKEN should be stripped for embed: %#v", embedEnv)
+	}
+	if _, exists := embedEnv["HUGGING_FACE_HUB_TOKEN"]; exists {
+		t.Fatalf("HUGGING_FACE_HUB_TOKEN should be stripped for embed: %#v", embedEnv)
+	}
+	if embedEnv["HF_HUB_OFFLINE"] != "1" || embedEnv["NO_COLOR"] != "1" || embedEnv["PYTHONIOENCODING"] != "utf-8" || embedEnv["HF_HUB_DISABLE_TELEMETRY"] != "1" {
+		t.Fatalf("unexpected embed env overrides: %#v", embedEnv)
+	}
+	if embedEnv["PATH"] != "/usr/bin" || embedEnv["HOME"] != "/tmp/home" {
+		t.Fatalf("expected runtime env preserved: %#v", embedEnv)
+	}
+
+	extractEnv := toMap(kbHelperEnv(base, "extract"))
+	if _, exists := extractEnv["HF_TOKEN"]; exists {
+		t.Fatalf("HF_TOKEN should be stripped for extract: %#v", extractEnv)
+	}
+	if _, exists := extractEnv["HF_HUB_OFFLINE"]; exists {
+		t.Fatalf("HF_HUB_OFFLINE should not be forced for extract: %#v", extractEnv)
 	}
 }

@@ -185,6 +185,10 @@ def cmd_embed(args: argparse.Namespace) -> None:
         emit({"event": "result", "dim": 0, "vectors": []})
         return
 
+    # 必须在导入 fastembed 前强制离线，避免导入阶段触发联网检查
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["FASTEMBED_CACHE_PATH"] = cache_dir
+
     try:
         from fastembed import TextEmbedding  # type: ignore
     except ImportError:
@@ -192,8 +196,6 @@ def cmd_embed(args: argparse.Namespace) -> None:
 
     try:
         # 强制离线与 CPU 推理，避免查询/导入阶段联网卡顿或抢占 GPU
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["FASTEMBED_CACHE_PATH"] = cache_dir
         model = TextEmbedding(
             model_name=model_name,
             cache_dir=cache_dir,

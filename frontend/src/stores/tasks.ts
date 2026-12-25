@@ -31,6 +31,7 @@ export const useTasksStore = defineStore('tasks', () => {
   const compareStage = ref('')
   const drawerOpen = ref(false)
   const selectedTaskId = ref('')
+  const lastKBTaskId = ref('')
   const error = ref<FrontendError | null>(null)
 
   let unsubs: Array<() => void> = []
@@ -65,6 +66,12 @@ export const useTasksStore = defineStore('tasks', () => {
         if (!selectedTaskId.value) {
           selectedTaskId.value = started.id
         }
+      } else if (
+        ev.kind === 'env_install' &&
+        typeof started.title === 'string' &&
+        started.title.includes('知识库')
+      ) {
+        lastKBTaskId.value = ev.task_id || started.id || ''
       }
       return
     }
@@ -198,6 +205,7 @@ export const useTasksStore = defineStore('tasks', () => {
     compareStage,
     drawerOpen,
     selectedTaskId,
+    lastKBTaskId,
     error,
     init,
     dispose,
