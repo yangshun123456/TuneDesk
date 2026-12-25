@@ -530,9 +530,15 @@ def _make_handler(state: _TorchModelState):
                         streamer, gen_kwargs, stop_event = _prepare_attempt()
                         break
                     except Exception as exc:
-                        if not retried_fp32 and _try_dml_fp32_fallback(state, exc):
-                            retried_fp32 = True
-                            continue
+                        if not retried_fp32:
+                            try:
+                                if _try_dml_fp32_fallback(state, exc):
+                                    retried_fp32 = True
+                                    continue
+                            except Exception as fallback_exc:
+                                sys.stderr.write(f"[torch_server_helper] 流式 FP32 回退失败: {type(fallback_exc).__name__}: {fallback_exc}\n")
+                                self._send_error(500, f"{type(fallback_exc).__name__}: {fallback_exc}", err_type="server_error")
+                                return
                         sys.stderr.write(f"[torch_server_helper] 流式输入准备失败: {type(exc).__name__}: {exc}\n")
                         self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
                         return
@@ -557,15 +563,22 @@ def _make_handler(state: _TorchModelState):
                             stop_event.set()
                             thread.join()
                             thread = None
-                            if not retried_fp32 and _try_dml_fp32_fallback(state, gen_error[0]):
-                                retried_fp32 = True
+                            if not retried_fp32:
                                 try:
-                                    streamer, gen_kwargs, stop_event = _prepare_attempt()
-                                    continue
-                                except Exception as exc:
-                                    sys.stderr.write(f"[torch_server_helper] 流式 FP32 回退准备失败: {type(exc).__name__}: {exc}\n")
-                                    self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
+                                    fell_back = _try_dml_fp32_fallback(state, gen_error[0])
+                                except Exception as fallback_exc:
+                                    sys.stderr.write(f"[torch_server_helper] 流式 FP32 回退失败: {type(fallback_exc).__name__}: {fallback_exc}\n")
+                                    self._send_error(500, f"{type(fallback_exc).__name__}: {fallback_exc}", err_type="server_error")
                                     return
+                                if fell_back:
+                                    retried_fp32 = True
+                                    try:
+                                        streamer, gen_kwargs, stop_event = _prepare_attempt()
+                                        continue
+                                    except Exception as exc:
+                                        sys.stderr.write(f"[torch_server_helper] 流式 FP32 回退准备失败: {type(exc).__name__}: {exc}\n")
+                                        self._send_error(500, f"{type(exc).__name__}: {exc}", err_type="server_error")
+                                        return
                             err = gen_error[0]
                             sys.stderr.write(f"[torch_server_helper] 流式首帧生成失败: {type(err).__name__}: {err}\n")
                             self._send_error(500, f"{type(err).__name__}: {err}", err_type="server_error")
@@ -632,6 +645,12 @@ def _make_handler(state: _TorchModelState):
                     stop_event.set()
                     if thread is not None:
                         thread.join()
+
+            if not headers_sent and gen_error:
+                err = gen_error[0]
+                sys.stderr.write(f"[torch_server_helper] 流式响应头发送前异常: {type(err).__name__}: {err}\n")
+                self._send_error(500, f"{type(err).__name__}: {err}", err_type="server_error")
+                return
 
             if headers_sent and gen_error:
                 err = gen_error[0]

@@ -640,6 +640,50 @@ class TorchServerHelperTests(unittest.TestCase):
         self.assertIn('"content": "ok"', body)
         self.assertTrue(body.endswith(ts.SSE_DONE))
 
+        # 若 DirectML FP32 转换本身抛 OOM，必须返回 HTTP 500 JSON，而非静默空响应。
+        oom_state = _make_state()
+
+        def _oom_to(dtype=None):
+            del dtype
+            raise RuntimeError("DirectML out of memory during float32 cast")
+
+        oom_state.model.to = _oom_to
+        oom_handler = ts._make_handler(oom_state)
+        status, _hdrs, body = _invoke(oom_handler, oom_state, {"messages": [{"role": "user", "content": "hi"}], "stream": True})
+        self.assertEqual(status, 500)
+        self.assertIn("out of memory", json.loads(body)["error"]["message"])
+
+        # 输入准备阶段触发 FP32 转换 OOM 同样必须返回 HTTP 500 JSON。
+        prep_oom_state = _make_state()
+        prep_oom_state.model.to = _oom_to
+        prep_oom_state.prepare_inputs = lambda _msgs: (_ for _ in ()).throw(RuntimeError("float16 unsupported operator"))
+        prep_oom_handler = ts._make_handler(prep_oom_state)
+        status, _hdrs, body = _invoke(prep_oom_handler, prep_oom_state, {"messages": [{"role": "user", "content": "hi"}], "stream": True})
+        self.assertEqual(status, 500)
+        self.assertIn("out of memory", json.loads(body)["error"]["message"])
+
+        # 发送 SSE 响应头时若出现非断连异常（headers_sent 仍为 False），同样返回 HTTP 500 JSON。
+        hdr_err_state = _make_state()
+        hdr_err_state.model.generate = lambda **kwargs: (kwargs["streamer"].push("hi"), kwargs["streamer"].end())
+        hdr_err_handler = ts._make_handler(hdr_err_state)
+        raw_resp = io.BytesIO()
+        inst = hdr_err_handler.__new__(hdr_err_handler)
+        inst.wfile = raw_resp
+        inst._status = None
+        inst._headers = {}
+
+        def _fail_first_200(code):
+            if code == 200:
+                raise RuntimeError("header write boom")
+            inst._status = code
+
+        inst.send_response = _fail_first_200
+        inst.send_header = lambda k, v: inst._headers.__setitem__(k, v)
+        inst.end_headers = lambda: None
+        inst._handle_stream({"messages": [{"role": "user", "content": "hi"}], "stream": True}, [{"role": "user", "content": "hi"}], [], "c1", "demo", 1)
+        self.assertEqual(inst._status, 500)
+        self.assertIn("header write boom", json.loads(raw_resp.getvalue().decode("utf-8"))["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
