@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -185,5 +186,205 @@ func TestTTSSaveWAVCopyPathValidationAndDataURL(t *testing.T) {
 	srtPath := filepath.Join(tmp, "demo.srt")
 	if err := SaveTranscriptFile(srtPath, "1\n00:00:00,000 --> 00:00:01,000\n你好\n"); err != nil {
 		t.Fatalf("SaveTranscriptFile failed: %v", err)
+	}
+}
+
+func TestASRQwenRoutingAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.PathsForHome(tmp)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"asr_helper.py", "qwen_audio_helper.py"} {
+		if err := os.WriteFile(filepath.Join(paths.ScriptsDir, script), []byte("# stub\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	audioPath := filepath.Join(tmp, "clip.wav")
+	if err := os.WriteFile(audioPath, []byte("RIFFdemo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mlxDir := filepath.Join(tmp, "qwen-asr-mlx")
+	hfDir := filepath.Join(tmp, "qwen-asr-hf")
+	for _, d := range []string{mlxDir, hfDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	models := map[string]ModelRef{
+		"m-mlx": {ID: "m-mlx", RepoID: "mlx-community/Qwen3-ASR-0.6B-4bit", LocalPath: mlxDir, ModelType: "qwen3_asr", Format: "mlx", Capability: "asr"},
+		"m-hf":  {ID: "m-hf", RepoID: "Qwen/Qwen3-ASR-0.6B", LocalPath: hfDir, ModelType: "qwen3_asr", Format: "hf", Capability: "asr"},
+		"m-tts": {ID: "m-tts", RepoID: "Qwen/Qwen3-TTS-12Hz-0.6B-Base", LocalPath: hfDir, ModelType: "qwen3_tts", Format: "hf", Capability: "tts", TTSModelType: "base"},
+		"m-gone": {ID: "m-gone", RepoID: "Qwen/gone", LocalPath: filepath.Join(tmp, "missing"), ModelType: "qwen3_asr", Format: "hf", Capability: "asr"},
+	}
+
+	envSvc := env.NewService(paths, nil, config.TokenStore{}, nil)
+	svc := NewService(paths, envSvc, nil)
+	svc.goos = "darwin"
+	svc.asrPythonFn = func() string { return "/fake/asr-py" }
+	svc.mlxAudioPythonFn = func() string { return "/fake/mlx-audio-py" }
+	svc.qwenAudioPythonFn = func() string { return "/fake/qwen-audio-py" }
+	svc.SetModelLookup(func(id string) (ModelRef, error) {
+		m, ok := models[id]
+		if !ok {
+			return ModelRef{}, errors.New("not found")
+		}
+		return m, nil
+	})
+
+	var lastSpec task.ProcessSpec
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		lastSpec = spec
+		if strings.HasSuffix(spec.Args[0], "asr_helper.py") {
+			onLine("stdout", `{"event":"done","text":"hi","language":"en","duration_sec":1.0,"device_used":"cpu","segments":[{"start":0,"end":1,"text":"hi"}]}`)
+			return nil
+		}
+		onLine("stdout", `{"event":"done","text":"无时间戳结果","language":"Chinese","duration_sec":0,"device_used":"mlx","has_timestamps":false,"segments":[{"start":0,"end":0,"text":"无时间戳结果"}]}`)
+		return nil
+	}
+
+	// 1) 默认 faster-whisper 保持 HasTimestamps == true
+	fwRes, err := svc.Transcribe(context.Background(), ASRRequest{AudioPath: audioPath, Model: "small"}, nil)
+	if err != nil {
+		t.Fatalf("faster-whisper failed: %v", err)
+	}
+	if !fwRes.HasTimestamps || fwRes.SRT == "" || lastSpec.Cmd != "/fake/asr-py" {
+		t.Fatalf("unexpected faster-whisper result: %+v spec=%+v", fwRes, lastSpec)
+	}
+
+	// 2) macOS + mlx 模型 -> mlx-audio-venv + HF_HUB_OFFLINE=1 + 无时间戳 SRT 为空
+	mlxRes, err := svc.Transcribe(context.Background(), ASRRequest{Engine: "qwen3-asr", ModelID: "m-mlx", AudioPath: audioPath}, nil)
+	if err != nil {
+		t.Fatalf("qwen mlx asr failed: %v", err)
+	}
+	if lastSpec.Cmd != "/fake/mlx-audio-py" || !slices.Contains(lastSpec.Args, "--backend=mlx") || !slices.Contains(lastSpec.Args, "--model-dir="+mlxDir) {
+		t.Fatalf("unexpected mlx spec: %+v", lastSpec)
+	}
+	if !slices.Contains(lastSpec.Env, "HF_HUB_OFFLINE=1") {
+		t.Fatalf("expected HF_HUB_OFFLINE=1 in env")
+	}
+	if mlxRes.HasTimestamps || mlxRes.SRT != "" {
+		t.Fatalf("expected HasTimestamps=false and empty SRT, got %+v", mlxRes)
+	}
+
+	// 3) macOS + hf 模型 -> qwen-audio-venv
+	if _, err := svc.Transcribe(context.Background(), ASRRequest{Engine: "qwen3-asr", ModelID: "m-hf", AudioPath: audioPath}, nil); err != nil {
+		t.Fatalf("qwen hf asr failed: %v", err)
+	}
+	if lastSpec.Cmd != "/fake/qwen-audio-py" || !slices.Contains(lastSpec.Args, "--backend=torch") {
+		t.Fatalf("unexpected hf spec: %+v", lastSpec)
+	}
+
+	// 4) Windows + mlx 模型 -> 拒绝
+	svc.goos = "windows"
+	if _, err := svc.Transcribe(context.Background(), ASRRequest{Engine: "qwen3-asr", ModelID: "m-mlx", AudioPath: audioPath}, nil); err == nil || !strings.Contains(err.Error(), "macOS") {
+		t.Fatalf("expected Windows mlx rejection, got %v", err)
+	}
+	svc.goos = "darwin"
+
+	// 5) 错配能力 / 目录缺失 / 未知 model_id
+	for _, badID := range []string{"m-tts", "m-gone", "missing-id", ""} {
+		if _, err := svc.Transcribe(context.Background(), ASRRequest{Engine: "qwen3-asr", ModelID: badID, AudioPath: audioPath}, nil); err == nil {
+			t.Fatalf("expected error for invalid ModelID %q", badID)
+		}
+	}
+}
+
+func TestTTSQwenRoutingAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.PathsForHome(tmp)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.ScriptsDir, "qwen_audio_helper.py"), []byte("# stub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modelDir := filepath.Join(tmp, "qwen-tts")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refWav := filepath.Join(tmp, "ref.wav")
+	if err := os.WriteFile(refWav, []byte("RIFFref"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badRef := filepath.Join(tmp, "ref.txt")
+	if err := os.WriteFile(badRef, []byte("txt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	models := map[string]ModelRef{
+		"tts-cv":  {ID: "tts-cv", LocalPath: modelDir, ModelType: "qwen3_tts", Format: "hf", Capability: "tts", TTSModelType: "custom_voice"},
+		"tts-vd":  {ID: "tts-vd", LocalPath: modelDir, ModelType: "qwen3_tts", Format: "hf", Capability: "tts", TTSModelType: "voice_design"},
+		"tts-b":   {ID: "tts-b", LocalPath: modelDir, ModelType: "qwen3_tts", Format: "hf", Capability: "tts", TTSModelType: "base"},
+		"tts-unk": {ID: "tts-unk", LocalPath: modelDir, ModelType: "qwen3_tts", Format: "hf", Capability: "tts", TTSModelType: ""},
+		"asr-1":   {ID: "asr-1", LocalPath: modelDir, ModelType: "qwen3_asr", Format: "hf", Capability: "asr"},
+	}
+
+	envSvc := env.NewService(paths, nil, config.TokenStore{}, nil)
+	svc := NewService(paths, envSvc, nil)
+	svc.goos = "darwin"
+	svc.qwenAudioPythonFn = func() string { return "/fake/qwen-audio-py" }
+	svc.SetModelLookup(func(id string) (ModelRef, error) {
+		m, ok := models[id]
+		if !ok {
+			return ModelRef{}, errors.New("not found")
+		}
+		return m, nil
+	})
+
+	wavBytes := []byte("RIFF\x00\x00\x00\x00WAVEfmt ")
+	var lastSpec task.ProcessSpec
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		lastSpec = spec
+		var outPath string
+		for _, a := range spec.Args {
+			if strings.HasPrefix(a, "--output=") {
+				outPath = strings.TrimPrefix(a, "--output=")
+			}
+		}
+		if err := os.WriteFile(outPath, wavBytes, 0o644); err != nil {
+			return err
+		}
+		onLine("stdout", `{"event":"warning","message":"已回退 CPU 模式"}`)
+		onLine("stdout", `{"event":"done","output_path":"`+strings.ReplaceAll(outPath, `\`, `\\`)+`","sample_rate":24000,"duration_sec":1.0,"samples":24000,"device_used":"cpu"}`)
+		return nil
+	}
+
+	// 变体校验
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Engine: "qwen3-tts", ModelID: "tts-cv", Text: "hi", Voice: ""}); err == nil {
+		t.Fatal("expected custom_voice without Voice to fail")
+	}
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Engine: "qwen3-tts", ModelID: "tts-vd", Text: "hi", Instruct: ""}); err == nil {
+		t.Fatal("expected voice_design without Instruct to fail")
+	}
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Engine: "qwen3-tts", ModelID: "tts-b", Text: "hi", RefAudioPath: badRef}); err == nil {
+		t.Fatal("expected base with invalid ref audio ext to fail")
+	}
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Engine: "qwen3-tts", ModelID: "tts-unk", Text: "hi"}); err == nil {
+		t.Fatal("expected unknown tts_model_type to fail")
+	}
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Engine: "qwen3-tts", ModelID: "asr-1", Text: "hi"}); err == nil {
+		t.Fatal("expected asr model passed to tts to fail")
+	}
+
+	// base 允许空 ref_text，且透传 device / warning / device_used
+	res, err := svc.Synthesize(context.Background(), TTSRequest{
+		Engine:       "qwen3-tts",
+		ModelID:      "tts-b",
+		Text:         "克隆语音",
+		Lang:         "Chinese",
+		RefAudioPath: refWav,
+		RefText:      "",
+		Device:       "auto",
+	})
+	if err != nil {
+		t.Fatalf("qwen tts base failed: %v", err)
+	}
+	if res.DeviceUsed != "cpu" || !strings.Contains(res.Warning, "CPU") {
+		t.Fatalf("expected device_used=cpu and warning, got %+v", res)
+	}
+	if !slices.Contains(lastSpec.Env, "HF_HUB_OFFLINE=1") || !slices.Contains(lastSpec.Args, "--variant=base") || !slices.Contains(lastSpec.Args, "--device=auto") {
+		t.Fatalf("unexpected qwen tts spec: %+v", lastSpec)
 	}
 }

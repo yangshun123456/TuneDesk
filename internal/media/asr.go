@@ -32,6 +32,8 @@ type ASRRequest struct {
 	Model     string `json:"model"`
 	Language  string `json:"language"`
 	Device    string `json:"device"`
+	Engine    string `json:"engine,omitempty"`
+	ModelID   string `json:"model_id,omitempty"`
 }
 
 // ASRSegment 描述单条带起止时间戳（秒）的识别分段。
@@ -54,12 +56,13 @@ type ASREvent struct {
 
 // ASRResult 描述一次转写完成后的汇总结果。
 type ASRResult struct {
-	Text        string       `json:"text"`
-	Language    string       `json:"language"`
-	DurationSec float64      `json:"duration_sec"`
-	DeviceUsed  string       `json:"device_used"`
-	Segments    []ASRSegment `json:"segments"`
-	SRT         string       `json:"srt"`
+	Text          string       `json:"text"`
+	Language      string       `json:"language"`
+	DurationSec   float64      `json:"duration_sec"`
+	DeviceUsed    string       `json:"device_used"`
+	HasTimestamps bool         `json:"has_timestamps"`
+	Segments      []ASRSegment `json:"segments"`
+	SRT           string       `json:"srt"`
 }
 
 // Transcribe 执行本地 ASR 音频转写并通过 onEvent 推送流式分段（同时最多 1 个任务）。
@@ -83,38 +86,100 @@ func (s *Service) Transcribe(ctx context.Context, req ASRRequest, onEvent func(A
 		return ASRResult{}, errorsx.New("invalid_audio", "音频文件超过 500 MiB 上限，请分段后再试。", fmt.Sprintf("size=%d", info.Size()))
 	}
 
-	pythonPath := s.asrPythonPath()
-	if strings.TrimSpace(pythonPath) == "" || (s.asrPythonFn == nil && !isRegularFile(pythonPath)) {
-		return ASRResult{}, errorsx.New(
-			errorsx.CodeMissingDependency,
-			"语音识别环境尚未安装：请先点击「一键安装语音识别环境」。",
-			"asr-venv python not found: "+pythonPath,
-		)
-	}
-	helperScript := filepath.Join(s.paths.ScriptsDir, "asr_helper.py")
-	if !isRegularFile(helperScript) {
-		return ASRResult{}, errorsx.New(
-			errorsx.CodeMissingDependency,
-			"未找到内置脚本 asr_helper.py，请重启应用后重试。",
-			helperScript,
-		)
+	engine := strings.ToLower(strings.TrimSpace(req.Engine))
+	if engine == "" {
+		engine = EngineFasterWhisper
 	}
 
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = "small"
-	}
-	language := strings.TrimSpace(req.Language)
-	if language == "" {
-		language = "auto"
-	}
-	device := strings.TrimSpace(req.Device)
-	if device == "" {
-		device = "cpu"
-	}
+	var (
+		spec      task.ProcessSpec
+		taskTitle string
+		isQwen    bool
+	)
+	switch engine {
+	case EngineFasterWhisper:
+		pythonPath := s.asrPythonPath()
+		if strings.TrimSpace(pythonPath) == "" || (s.asrPythonFn == nil && !isRegularFile(pythonPath)) {
+			return ASRResult{}, errorsx.New(
+				errorsx.CodeMissingDependency,
+				"语音识别环境尚未安装：请先点击「一键安装语音识别环境」。",
+				"asr-venv python not found: "+pythonPath,
+			)
+		}
+		helperScript := filepath.Join(s.paths.ScriptsDir, "asr_helper.py")
+		if !isRegularFile(helperScript) {
+			return ASRResult{}, errorsx.New(
+				errorsx.CodeMissingDependency,
+				"未找到内置脚本 asr_helper.py，请重启应用后重试。",
+				helperScript,
+			)
+		}
 
-	if err := os.MkdirAll(s.paths.ASRModelsDir, 0o755); err != nil {
-		return ASRResult{}, fmt.Errorf("create asr models dir: %w", err)
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
+			model = "small"
+		}
+		language := strings.TrimSpace(req.Language)
+		if language == "" {
+			language = "auto"
+		}
+		device := strings.TrimSpace(req.Device)
+		if device == "" {
+			device = "cpu"
+		}
+		if err := os.MkdirAll(s.paths.ASRModelsDir, 0o755); err != nil {
+			return ASRResult{}, fmt.Errorf("create asr models dir: %w", err)
+		}
+		taskTitle = "本地语音转文字 (" + filepath.Base(audioPath) + ")"
+		spec = task.ProcessSpec{
+			Cmd: pythonPath,
+			Args: []string{
+				helperScript,
+				"transcribe",
+				"--audio=" + audioPath,
+				"--model=" + model,
+				"--language=" + language,
+				"--device=" + device,
+				"--cache-dir=" + s.paths.ASRModelsDir,
+			},
+			Env: s.buildEnv(),
+		}
+
+	case EngineQwen3ASR:
+		ref, err := s.lookupModel(req.ModelID)
+		if err != nil {
+			return ASRResult{}, err
+		}
+		pythonPath, backend, helperScript, err := s.resolveQwenAudioRuntime(ref, "asr")
+		if err != nil {
+			return ASRResult{}, err
+		}
+		language := strings.TrimSpace(req.Language)
+		if language == "" {
+			language = "auto"
+		}
+		device := strings.TrimSpace(req.Device)
+		if device == "" {
+			device = "auto"
+		}
+		isQwen = true
+		taskTitle = "Qwen3-ASR 转写 (" + filepath.Base(audioPath) + ")"
+		spec = task.ProcessSpec{
+			Cmd: pythonPath,
+			Args: []string{
+				helperScript,
+				"asr",
+				"--backend=" + backend,
+				"--model-dir=" + ref.LocalPath,
+				"--audio=" + audioPath,
+				"--language=" + language,
+				"--device=" + device,
+			},
+			Env: s.buildQwenOfflineEnv(),
+		}
+
+	default:
+		return ASRResult{}, errorsx.New("invalid_asr_engine", "不支持的语音识别引擎："+engine, engine)
 	}
 
 	s.mu.Lock()
@@ -137,22 +202,8 @@ func (s *Service) Transcribe(ctx context.Context, req ASRRequest, onEvent func(A
 
 	var taskID string
 	if s.tasks != nil {
-		taskID = s.tasks.StartLight(KindASR, "本地语音转文字 ("+filepath.Base(audioPath)+")")
+		taskID = s.tasks.StartLight(KindASR, taskTitle)
 		defer s.tasks.FinishLight(taskID)
-	}
-
-	spec := task.ProcessSpec{
-		Cmd: pythonPath,
-		Args: []string{
-			helperScript,
-			"transcribe",
-			"--audio=" + audioPath,
-			"--model=" + model,
-			"--language=" + language,
-			"--device=" + device,
-			"--cache-dir=" + s.paths.ASRModelsDir,
-		},
-		Env: s.buildEnv(),
 	}
 
 	var (
@@ -246,7 +297,14 @@ func (s *Service) Transcribe(ctx context.Context, req ASRRequest, onEvent func(A
 	if result.Segments == nil {
 		result.Segments = []ASRSegment{}
 	}
-	result.SRT = FormatSRT(result.Segments)
+	if !isQwen {
+		result.HasTimestamps = true
+	}
+	if result.HasTimestamps {
+		result.SRT = FormatSRT(result.Segments)
+	} else {
+		result.SRT = ""
+	}
 	return result, nil
 }
 

@@ -23,6 +23,7 @@ const (
 	maxTTSTextRunes = 5000
 	minTTSSpeed     = 0.7
 	maxTTSSpeed     = 1.5
+	maxRefAudioSize = 50 * 1024 * 1024
 )
 
 // TTSVoice 描述 Kokoro 内置可选音色。
@@ -34,10 +35,16 @@ type TTSVoice struct {
 
 // TTSRequest 描述一次文字转语音请求。
 type TTSRequest struct {
-	Text  string  `json:"text"`
-	Voice string  `json:"voice"`
-	Lang  string  `json:"lang"`
-	Speed float64 `json:"speed"`
+	Text         string  `json:"text"`
+	Voice        string  `json:"voice"`
+	Lang         string  `json:"lang"`
+	Speed        float64 `json:"speed"`
+	Engine       string  `json:"engine,omitempty"`
+	ModelID      string  `json:"model_id,omitempty"`
+	Instruct     string  `json:"instruct,omitempty"`
+	RefAudioPath string  `json:"ref_audio_path,omitempty"`
+	RefText      string  `json:"ref_text,omitempty"`
+	Device       string  `json:"device,omitempty"`
 }
 
 // TTSResult 描述合成完成后的 WAV 路径、试听 DataURL 与元信息。
@@ -46,6 +53,8 @@ type TTSResult struct {
 	AudioDataURL string  `json:"audio_data_url"`
 	SampleRate   int     `json:"sample_rate"`
 	DurationSec  float64 `json:"duration_sec"`
+	DeviceUsed   string  `json:"device_used,omitempty"`
+	Warning      string  `json:"warning,omitempty"`
 }
 
 // ListVoices 返回首版支持的全部 Kokoro 中英文音色（z / a / b）。
@@ -80,51 +89,156 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 	if len([]rune(text)) > maxTTSTextRunes {
 		return TTSResult{}, errorsx.New("invalid_tts_input", "单次合成文本不能超过 5000 字符，请拆分后重试。", "text too long")
 	}
-	lang := strings.ToLower(strings.TrimSpace(req.Lang))
-	if lang == "" {
-		lang = "z"
-	}
-	if lang != "z" && lang != "a" && lang != "b" {
-		return TTSResult{}, errorsx.New("invalid_tts_input", "首版仅支持中文（z）、美式英语（a）、英式英语（b）。", lang)
-	}
-	voice := strings.TrimSpace(req.Voice)
-	if voice == "" {
-		voice = "zf_xiaobei"
-	}
-	speed := req.Speed
-	if speed == 0 {
-		speed = 1.0
-	}
-	if math.IsNaN(speed) || math.IsInf(speed, 0) || speed < minTTSSpeed || speed > maxTTSSpeed {
-		return TTSResult{}, errorsx.New("invalid_tts_input", "语速必须设置在 0.7 到 1.5 之间。", fmt.Sprintf("speed=%v", speed))
-	}
 
-	pythonPath := s.ttsPythonPath()
-	if strings.TrimSpace(pythonPath) == "" || (s.ttsPythonFn == nil && !isRegularFile(pythonPath)) {
-		return TTSResult{}, errorsx.New(
-			errorsx.CodeMissingDependency,
-			"语音合成环境尚未安装：请先点击「一键安装语音合成环境」。",
-			"tts-venv python not found: "+pythonPath,
-		)
-	}
-	helperScript := filepath.Join(s.paths.ScriptsDir, "tts_helper.py")
-	if !isRegularFile(helperScript) {
-		return TTSResult{}, errorsx.New(
-			errorsx.CodeMissingDependency,
-			"未找到内置脚本 tts_helper.py，请重启应用后重试。",
-			helperScript,
-		)
+	engine := strings.ToLower(strings.TrimSpace(req.Engine))
+	if engine == "" {
+		engine = EngineKokoro
 	}
 
 	if err := os.MkdirAll(s.paths.TTSOutputsDir, 0o755); err != nil {
 		return TTSResult{}, fmt.Errorf("create tts outputs dir: %w", err)
 	}
-	if err := os.MkdirAll(s.paths.TTSModelsDir, 0o755); err != nil {
-		return TTSResult{}, fmt.Errorf("create tts models dir: %w", err)
-	}
-
 	outName := fmt.Sprintf("tts-%d.wav", time.Now().UnixNano())
 	outPath := filepath.Join(s.paths.TTSOutputsDir, outName)
+
+	var (
+		spec      task.ProcessSpec
+		taskTitle string
+	)
+	switch engine {
+	case EngineKokoro:
+		lang := strings.ToLower(strings.TrimSpace(req.Lang))
+		if lang == "" {
+			lang = "z"
+		}
+		if lang != "z" && lang != "a" && lang != "b" {
+			return TTSResult{}, errorsx.New("invalid_tts_input", "首版仅支持中文（z）、美式英语（a）、英式英语（b）。", lang)
+		}
+		voice := strings.TrimSpace(req.Voice)
+		if voice == "" {
+			voice = "zf_xiaobei"
+		}
+		speed := req.Speed
+		if speed == 0 {
+			speed = 1.0
+		}
+		if math.IsNaN(speed) || math.IsInf(speed, 0) || speed < minTTSSpeed || speed > maxTTSSpeed {
+			return TTSResult{}, errorsx.New("invalid_tts_input", "语速必须设置在 0.7 到 1.5 之间。", fmt.Sprintf("speed=%v", speed))
+		}
+
+		pythonPath := s.ttsPythonPath()
+		if strings.TrimSpace(pythonPath) == "" || (s.ttsPythonFn == nil && !isRegularFile(pythonPath)) {
+			return TTSResult{}, errorsx.New(
+				errorsx.CodeMissingDependency,
+				"语音合成环境尚未安装：请先点击「一键安装语音合成环境」。",
+				"tts-venv python not found: "+pythonPath,
+			)
+		}
+		helperScript := filepath.Join(s.paths.ScriptsDir, "tts_helper.py")
+		if !isRegularFile(helperScript) {
+			return TTSResult{}, errorsx.New(
+				errorsx.CodeMissingDependency,
+				"未找到内置脚本 tts_helper.py，请重启应用后重试。",
+				helperScript,
+			)
+		}
+		if err := os.MkdirAll(s.paths.TTSModelsDir, 0o755); err != nil {
+			return TTSResult{}, fmt.Errorf("create tts models dir: %w", err)
+		}
+
+		ttsEnv := append([]string{}, s.buildEnv()...)
+		ttsEnv = append(ttsEnv,
+			"HF_HOME="+s.paths.TTSModelsDir,
+			"HF_HUB_CACHE="+filepath.Join(s.paths.TTSModelsDir, "hub"),
+		)
+		taskTitle = "本地文字转语音 (" + voice + ")"
+		spec = task.ProcessSpec{
+			Cmd: pythonPath,
+			Args: []string{
+				helperScript,
+				"synthesize",
+				"--text=" + text,
+				"--voice=" + voice,
+				"--lang=" + lang,
+				"--speed=" + strconv.FormatFloat(speed, 'f', 2, 64),
+				"--output=" + outPath,
+				"--cache-dir=" + s.paths.TTSModelsDir,
+			},
+			Env: ttsEnv,
+		}
+
+	case EngineQwen3TTS:
+		ref, err := s.lookupModel(req.ModelID)
+		if err != nil {
+			return TTSResult{}, err
+		}
+		pythonPath, backend, helperScript, err := s.resolveQwenAudioRuntime(ref, "tts")
+		if err != nil {
+			return TTSResult{}, err
+		}
+		variant := strings.ToLower(strings.TrimSpace(ref.TTSModelType))
+		switch variant {
+		case "custom_voice":
+			if strings.TrimSpace(req.Voice) == "" {
+				return TTSResult{}, errorsx.New("invalid_tts_input", "CustomVoice 模式请选择或输入音色。", "empty voice")
+			}
+		case "voice_design":
+			if strings.TrimSpace(req.Instruct) == "" {
+				return TTSResult{}, errorsx.New("invalid_tts_input", "VoiceDesign 模式请填写音色描述（instruct）。", "empty instruct")
+			}
+		case "base":
+			if err := validateRefAudioFile(req.RefAudioPath); err != nil {
+				return TTSResult{}, err
+			}
+		default:
+			return TTSResult{}, errorsx.New(
+				"invalid_tts_input",
+				"未识别的 Qwen3-TTS 变体（tts_model_type 必须为 custom_voice / voice_design / base）。",
+				fmt.Sprintf("model=%s tts_model_type=%q", ref.ID, ref.TTSModelType),
+			)
+		}
+
+		lang := strings.TrimSpace(req.Lang)
+		if lang == "" {
+			lang = "Chinese"
+		}
+		device := strings.ToLower(strings.TrimSpace(req.Device))
+		if device == "" {
+			device = "auto"
+		}
+		taskTitle = "Qwen3-TTS 合成 (" + variant + ")"
+		args := []string{
+			helperScript,
+			"tts",
+			"--backend=" + backend,
+			"--model-dir=" + ref.LocalPath,
+			"--text=" + text,
+			"--output=" + outPath,
+			"--language=" + lang,
+			"--variant=" + variant,
+			"--device=" + device,
+		}
+		if v := strings.TrimSpace(req.Voice); v != "" {
+			args = append(args, "--speaker="+v)
+		}
+		if ins := strings.TrimSpace(req.Instruct); ins != "" {
+			args = append(args, "--instruct="+ins)
+		}
+		if ra := strings.TrimSpace(req.RefAudioPath); ra != "" {
+			args = append(args, "--ref-audio="+ra)
+		}
+		if rt := strings.TrimSpace(req.RefText); rt != "" {
+			args = append(args, "--ref-text="+rt)
+		}
+		spec = task.ProcessSpec{
+			Cmd:  pythonPath,
+			Args: args,
+			Env:  s.buildQwenOfflineEnv(),
+		}
+
+	default:
+		return TTSResult{}, errorsx.New("invalid_tts_input", "不支持的语音合成引擎："+engine, engine)
+	}
 
 	s.mu.Lock()
 	if s.ttsActive {
@@ -146,38 +260,19 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 
 	var taskID string
 	if s.tasks != nil {
-		taskID = s.tasks.StartLight(KindTTS, "本地文字转语音 ("+voice+")")
+		taskID = s.tasks.StartLight(KindTTS, taskTitle)
 		defer s.tasks.FinishLight(taskID)
 	}
 
-	ttsEnv := append([]string{}, s.buildEnv()...)
-	ttsEnv = append(ttsEnv,
-		"HF_HOME="+s.paths.TTSModelsDir,
-		"HF_HUB_CACHE="+filepath.Join(s.paths.TTSModelsDir, "hub"),
-	)
-
-	spec := task.ProcessSpec{
-		Cmd: pythonPath,
-		Args: []string{
-			helperScript,
-			"synthesize",
-			"--text=" + text,
-			"--voice=" + voice,
-			"--lang=" + lang,
-			"--speed=" + strconv.FormatFloat(speed, 'f', 2, 64),
-			"--output=" + outPath,
-			"--cache-dir=" + s.paths.TTSModelsDir,
-		},
-		Env: ttsEnv,
-	}
-
 	var (
-		mu      sync.Mutex
-		lines   []string
-		doneRes struct {
+		mu       sync.Mutex
+		lines    []string
+		warnings []string
+		doneRes  struct {
 			OutputPath  string  `json:"output_path"`
 			SampleRate  int     `json:"sample_rate"`
 			DurationSec float64 `json:"duration_sec"`
+			DeviceUsed  string  `json:"device_used"`
 		}
 	)
 
@@ -192,16 +287,28 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 		if stream == "stdout" && strings.HasPrefix(trimmed, "{") {
 			var payload struct {
 				Event       string  `json:"event"`
+				Message     string  `json:"message"`
 				OutputPath  string  `json:"output_path"`
 				SampleRate  int     `json:"sample_rate"`
 				DurationSec float64 `json:"duration_sec"`
+				DeviceUsed  string  `json:"device_used"`
 			}
-			if uerr := json.Unmarshal([]byte(trimmed), &payload); uerr == nil && payload.Event == "done" {
-				mu.Lock()
-				doneRes.OutputPath = payload.OutputPath
-				doneRes.SampleRate = payload.SampleRate
-				doneRes.DurationSec = payload.DurationSec
-				mu.Unlock()
+			if uerr := json.Unmarshal([]byte(trimmed), &payload); uerr == nil {
+				switch payload.Event {
+				case "warning":
+					if msg := strings.TrimSpace(payload.Message); msg != "" {
+						mu.Lock()
+						warnings = append(warnings, msg)
+						mu.Unlock()
+					}
+				case "done":
+					mu.Lock()
+					doneRes.OutputPath = payload.OutputPath
+					doneRes.SampleRate = payload.SampleRate
+					doneRes.DurationSec = payload.DurationSec
+					doneRes.DeviceUsed = payload.DeviceUsed
+					mu.Unlock()
+				}
 			}
 		}
 	})
@@ -232,7 +339,31 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 		AudioDataURL: "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wavBytes),
 		SampleRate:   sampleRate,
 		DurationSec:  doneRes.DurationSec,
+		DeviceUsed:   doneRes.DeviceUsed,
+		Warning:      strings.Join(warnings, "\n"),
 	}, nil
+}
+
+func validateRefAudioFile(refPath string) error {
+	cleaned := strings.TrimSpace(refPath)
+	if cleaned == "" {
+		return errorsx.New("invalid_tts_input", "Base 克隆模式请选择参考音频文件。", "empty ref_audio_path")
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil || !info.Mode().IsRegular() {
+		return errorsx.New("invalid_tts_input", "找不到指定的参考音频文件，请重新选择。", cleaned)
+	}
+	ext := strings.ToLower(filepath.Ext(cleaned))
+	if !allowedAudioExts[ext] {
+		return errorsx.New("invalid_tts_input", "不支持的参考音频格式：仅支持 wav / mp3 / m4a / flac / ogg / webm。", ext)
+	}
+	if info.Size() <= 0 {
+		return errorsx.New("invalid_tts_input", "参考音频文件为空。", cleaned)
+	}
+	if info.Size() > maxRefAudioSize {
+		return errorsx.New("invalid_tts_input", "参考音频文件超过 50 MiB 上限，请裁剪后再试。", fmt.Sprintf("size=%d", info.Size()))
+	}
+	return nil
 }
 
 // StopTTS 取消当前运行中的语音合成任务。
