@@ -124,8 +124,8 @@ function switchModelSourceMode(mode: 'dir' | 'gguf'): void {
     }
   } else {
     serverForm.value.gguf_path = ''
-    if (!serverForm.value.model_id && modelsStore.localModels.length > 0) {
-      serverForm.value.model_id = modelsStore.localModels[0].id
+    if (!serverForm.value.model_id && modelsStore.chatModels.length > 0) {
+      serverForm.value.model_id = modelsStore.chatModels[0].id
     }
   }
 }
@@ -244,8 +244,8 @@ onMounted(async () => {
     chatStore.refreshServerStatus(),
     chatStore.loadSessions(),
   ])
-  if (!serverForm.value.model_id && modelsStore.localModels.length > 0) {
-    serverForm.value.model_id = modelsStore.localModels[0].id
+  if (!serverForm.value.model_id && modelsStore.chatModels.length > 0) {
+    serverForm.value.model_id = modelsStore.chatModels[0].id
   }
   if (appStore.settings?.default_port) {
     serverForm.value.port = appStore.settings.default_port
@@ -609,8 +609,8 @@ async function submitCurate(): Promise<void> {
             <label class="field-label">模型</label>
             <select v-model="serverForm.model_id" class="select select-sm" :disabled="isServerRunning">
               <option value="" disabled>选择本地模型</option>
-              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
-                {{ m.repo_id }}
+              <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.id">
+                {{ m.repo_id }}{{ m.capability === 'vlm' ? '（识图）' : '' }}
               </option>
             </select>
           </div>

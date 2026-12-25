@@ -233,7 +233,7 @@ function syncSelectedAdapter(adapter: AdapterRecord | null): void {
   }
   editName.value = adapter.name
   editNotes.value = adapter.notes || ''
-  compareForm.value.base_model_id = adapter.base_model_id || modelsStore.localModels[0]?.id || ''
+  compareForm.value.base_model_id = adapter.base_model_id || modelsStore.chatModels[0]?.id || ''
   compareForm.value.checkpoint = adapter.best_checkpoint || ''
 }
 
@@ -285,7 +285,7 @@ async function handleReveal(path: string): Promise<void> {
 function openImportModal(): void {
   importForm.value = {
     name: '',
-    base_model_id: modelsStore.localModels[0]?.id || '',
+    base_model_id: modelsStore.chatModels[0]?.id || '',
     dir_path: '',
     notes: '',
   }
@@ -440,7 +440,7 @@ async function copyCompareOutput(side: 'base' | 'adapter', text: string): Promis
 function openFuseModal(checkpoint = ''): void {
   if (!selectedAdapter.value) return
   fuseForm.value = {
-    base_model_id: selectedAdapter.value.base_model_id || modelsStore.localModels[0]?.id || '',
+    base_model_id: selectedAdapter.value.base_model_id || modelsStore.chatModels[0]?.id || '',
     checkpoint: checkpoint || selectedAdapter.value.best_checkpoint || '',
     output_name: `${selectedAdapter.value.name}-fused`,
     output_dir: '',
@@ -792,7 +792,7 @@ async function submitFuse(): Promise<void> {
                 <label class="field-label">基座模型</label>
                 <select v-model="compareForm.base_model_id" class="select">
                   <option value="" disabled>请选择基座模型</option>
-                  <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+                  <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.id">
                     {{ m.repo_id }}
                   </option>
                 </select>
@@ -919,7 +919,7 @@ async function submitFuse(): Promise<void> {
             <label class="field-label">关联基座模型</label>
             <select v-model="importForm.base_model_id" class="select">
               <option value="">暂不绑定</option>
-              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+              <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.id">
                 {{ m.repo_id }}
               </option>
             </select>
@@ -957,7 +957,7 @@ async function submitFuse(): Promise<void> {
             <label class="field-label">基座模型</label>
             <select v-model="fuseForm.base_model_id" class="select">
               <option value="" disabled>请选择基座模型</option>
-              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+              <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.id">
                 {{ m.repo_id }}
               </option>
             </select>

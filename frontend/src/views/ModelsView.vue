@@ -513,6 +513,37 @@ async function submitConvert(): Promise<void> {
               <td>
                 <div class="arch-line">
                   <span class="badge badge-neutral">{{ m.model_type || '未知架构' }}</span>
+                  <span
+                    class="badge"
+                    :class="
+                      m.capability === 'vlm'
+                        ? 'badge-accent'
+                        : m.capability === 'asr' || m.capability === 'tts'
+                          ? 'badge-ok'
+                          : 'badge-neutral'
+                    "
+                  >
+                    {{
+                      m.capability === 'vlm'
+                        ? 'VLM 识图'
+                        : m.capability === 'asr'
+                          ? 'ASR 语音识别'
+                          : m.capability === 'tts'
+                            ? 'TTS 语音合成'
+                            : 'LLM'
+                    }}
+                  </span>
+                  <span v-if="m.capability === 'tts' && m.tts_model_type" class="badge badge-neutral">
+                    {{
+                      m.tts_model_type === 'custom_voice'
+                        ? 'CustomVoice'
+                        : m.tts_model_type === 'voice_design'
+                          ? 'VoiceDesign'
+                          : m.tts_model_type === 'base'
+                            ? 'Base'
+                            : m.tts_model_type
+                    }}
+                  </span>
                   <span class="badge badge-accent tabular-nums">
                     {{ formatQuantLabel(m.quant_bits) }}
                   </span>
@@ -543,8 +574,18 @@ async function submitConvert(): Promise<void> {
                   <button
                     type="button"
                     class="btn btn-sm btn-soft"
-                    :disabled="envStore.isTorch && m.format === 'mlx'"
-                    :title="envStore.isTorch && m.format === 'mlx' ? '仅 macOS MLX 可训练' : undefined"
+                    :disabled="
+                      m.capability === 'asr' ||
+                      m.capability === 'tts' ||
+                      (envStore.isTorch && m.format === 'mlx')
+                    "
+                    :title="
+                      m.capability === 'asr' || m.capability === 'tts'
+                        ? '语音模型暂不支持微调训练'
+                        : envStore.isTorch && m.format === 'mlx'
+                          ? '仅 macOS MLX 可训练'
+                          : undefined
+                    "
                     @click="workbench.openTrainWith({ baseModelId: m.id })"
                   >
                     <Play :size="12" />
@@ -553,6 +594,12 @@ async function submitConvert(): Promise<void> {
                   <button
                     type="button"
                     class="btn btn-sm btn-secondary"
+                    :disabled="m.capability === 'asr' || m.capability === 'tts'"
+                    :title="
+                      m.capability === 'asr' || m.capability === 'tts'
+                        ? '语音模型暂不支持导出'
+                        : undefined
+                    "
                     @click="workbench.openExportWith({ baseModelId: m.id })"
                   >
                     <FileDown :size="12" />
@@ -648,7 +695,7 @@ async function submitConvert(): Promise<void> {
                 留空默认展示 mlx-community 热门语言模型，按下载量排序；体积与内存为估算值
               </template>
               <template v-else>
-                按下载量排序；非语言模型可搜索并下载到缓存目录，当前微调与聊天仅支持语言模型
+                按下载量排序；支持语言模型微调/对话、VLM 识图对话，以及已适配的 Qwen3-ASR / Qwen3-TTS 本地语音推理
               </template>
               <template v-if="searchParamRange !== 'all' || searchSizeRange !== 'all'">
                 · 参数量/体积筛选最多扫描前 500 个热门候选（无元数据的仓库会被跳过）

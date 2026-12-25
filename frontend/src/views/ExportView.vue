@@ -173,8 +173,8 @@ onMounted(async () => {
   if (intent?.adapterId) form.value.adapter_id = intent.adapterId
   if (intent?.checkpoint) form.value.checkpoint = intent.checkpoint
 
-  if (!form.value.base_model_id && modelsStore.localModels.length > 0) {
-    form.value.base_model_id = modelsStore.localModels[0].id
+  if (!form.value.base_model_id && modelsStore.chatModels.length > 0) {
+    form.value.base_model_id = modelsStore.chatModels[0].id
   }
   customLlamaDir.value = appStore.settings?.custom_llama_cpp_dir || ''
   if (form.value.base_model_id) {
@@ -360,7 +360,7 @@ async function handleImportOllama(): Promise<void> {
             <label class="field-label">源基座模型</label>
             <select v-model="form.base_model_id" class="select">
               <option value="" disabled>请选择本地模型</option>
-              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+              <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.id">
                 {{ m.repo_id }}
               </option>
             </select>

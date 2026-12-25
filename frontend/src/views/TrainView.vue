@@ -361,8 +361,8 @@ onMounted(async () => {
     form.value.name = intent.runName || `续训-${Date.now().toString().slice(-4)}`
   }
 
-  if (!form.value.base_model_id && modelsStore.localModels.length > 0) {
-    form.value.base_model_id = modelsStore.localModels[0].id
+  if (!form.value.base_model_id && modelsStore.chatModels.length > 0) {
+    form.value.base_model_id = modelsStore.chatModels[0].id
   }
   if (!form.value.dataset_id && datasetsStore.datasets.length > 0) {
     form.value.dataset_id = datasetsStore.datasets[0].id
@@ -679,7 +679,7 @@ async function confirmDeleteRun(): Promise<void> {
             <label class="field-label">基座模型</label>
             <select v-model="form.base_model_id" class="select">
               <option value="" disabled>请选择本地模型</option>
-              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.id">
+              <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.id">
                 {{ m.repo_id }}{{ envStore.isTorch && m.format === 'mlx' ? '（仅 macOS MLX 可训练）' : '' }}
               </option>
             </select>

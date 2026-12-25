@@ -181,8 +181,8 @@ onMounted(async () => {
   if (!selectedDatasetId.value && datasetsStore.datasets.length > 0) {
     selectedDatasetId.value = datasetsStore.datasets[0].id
   }
-  if (!selectedModelPath.value && modelsStore.localModels.length > 0) {
-    selectedModelPath.value = modelsStore.localModels[0].local_path
+  if (!selectedModelPath.value && modelsStore.chatModels.length > 0) {
+    selectedModelPath.value = modelsStore.chatModels[0].local_path
   }
 })
 
@@ -744,7 +744,7 @@ async function confirmDelete(): Promise<void> {
             <label class="field-label">分词器模型（Tokenizer）</label>
             <select v-model="selectedModelPath" class="select">
               <option value="" disabled>请选择本地模型</option>
-              <option v-for="m in modelsStore.localModels" :key="m.id" :value="m.local_path">
+              <option v-for="m in modelsStore.chatModels" :key="m.id" :value="m.local_path">
                 {{ m.repo_id }}
               </option>
             </select>
