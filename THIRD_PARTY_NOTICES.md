@@ -36,8 +36,12 @@
 | --- | --- | --- | --- |
 | [`uv`](https://github.com/astral-sh/uv) | 打包 `.dmg` 时通过 `scripts/package-dmg.sh` 内置到 `Contents/Resources/bin/uv`（DMG 内显示为 `MLX 工作台.app`） | **Apache-2.0 OR MIT** | Astral 开发的 Python 环境与包管理器；本 Git 仓库不提交其二进制文件，分发 `.dmg` 时请一并保留本声明文件 |
 | [`mlx-lm`](https://github.com/ml-explore/mlx-lm) | **不内置于 `.dmg`**，用户首次配置后由 `uv` 按需安装到 `mlx-venv` | **MIT** | Apple MLX 社区提供的 Apple Silicon 语言模型推理与微调工具库 |
+| [`fastembed`](https://github.com/qdrant/fastembed) | **不内置于 `.dmg`**，用户开启知识库混合检索后由 `uv` 按需安装到 `kb-venv` | **Apache-2.0** | 轻量 CPU ONNX Runtime 文本向量推理库（无 PyTorch 依赖） |
+| [`pypdf`](https://github.com/py-pdf/pypdf) | **不内置于 `.dmg`**，随 `kb-venv` 按需安装 | **BSD-3-Clause** | 纯 Python PDF 文档文本提取库 |
+| [`python-docx`](https://github.com/python-openxml/python-docx) | **不内置于 `.dmg`**，随 `kb-venv` 按需安装 | **MIT** | DOCX 文档文本提取库 |
+| [`BAAI/bge-small-zh-v1.5`](https://huggingface.co/BAAI/bge-small-zh-v1.5) | **不内置于 `.dmg`**，用户点击下载后缓存到 `runtime/kb-models/` | **MIT** | 智源研究院开源中文语义向量模型（512 维，约 95 MB，CPU 离线推理） |
 
-用户在应用运行期间通过 `uv` 或 Homebrew 按需安装的其他第三方组件（例如 `huggingface_hub`、`transformers`、`pyyaml`、以及可选导出链路使用的 `llama.cpp`、`gguf`、`torch`、`sentencepiece`、`protobuf`、`numpy`、`safetensors`）均由各自上游仓库分发并受其自身许可协议约束；如未来制作离线安装包并捆绑上述组件，请另行补充其许可证与 `NOTICE` 原文。
+用户在应用运行期间通过 `uv` 或 Homebrew 按需安装的其他第三方组件（例如 `huggingface_hub`、`transformers`、`pyyaml`、`onnxruntime`、以及可选导出链路使用的 `llama.cpp`、`gguf`、`torch`、`sentencepiece`、`protobuf`、`numpy`、`safetensors`）均由各自上游仓库分发并受其自身许可协议约束；如未来制作离线安装包并捆绑上述组件，请另行补充其许可证与 `NOTICE` 原文。
 
 ---
 

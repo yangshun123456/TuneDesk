@@ -242,7 +242,7 @@ func TestRedactTextSecretsAndIdentifiers(t *testing.T) {
 		}
 	}
 
-	if diagnosticsDetectTimeout != 2*probeTimeout+5*1e9 {
+	if diagnosticsDetectTimeout != 3*probeTimeout+5*1e9 {
 		t.Fatalf("unexpected diagnosticsDetectTimeout: %v", diagnosticsDetectTimeout)
 	}
 }

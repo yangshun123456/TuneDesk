@@ -8,11 +8,12 @@
 
 1. **模型下载与库**：通过镜像下载 Hugging Face 模型、多根目录扫描本地缓存、一键量化/转换并查看模型规格。
 2. **训练数据**：JSONL 格式校验、训练/验证集切分、基于 Tokenizer 的对话模板预览，以及 `pending.jsonl` 聊天回流数据的版本化合并。
-3. **微调训练**：支持 **LoRA / DoRA / QLoRA** 与按统一内存分档的「保守 / 均衡 / 质量」预设、峰值内存风险估算、实时 Loss 曲线、日志追踪及基于历史 Checkpoint 的分叉续训。
-4. **LoRA 管理**：统一管理训练产出的 Adapter，支持底座与 LoRA 顺序对比评测，以及一键 MLX fuse 融合导出权重。
-5. **导出 GGUF**：自动根据模型架构与目标量化格式在 `mlx_lm.fuse --export-gguf` 与 `llama.cpp` 双路径间路由，导出前执行磁盘峰值空间预检，自动清理临时文件并生成 Ollama `Modelfile`。
-6. **API 与聊天**：托管本地 `mlx_lm.server`、带 API Key 鉴权的 SSE 代理、流式对话与 `<think>` 推理折叠展示，并支持将优质对话回流至训练集。
-7. **环境设置**：内置 `uv` 引导与双虚拟环境隔离（`mlx-venv` 与 `gguf-venv`）、国内 `hf-mirror` 与清华 PyPI 源切换、macOS 钥匙串（Keychain）安全存储 Token、自定义目录及 `llama.cpp` 探测。
+3. **知识库（本地 RAG）**：多知识库管理、TXT / MD / CSV / JSON / JSONL 纯 Go 导入切片（可选装轻量 CPU 组件解锁 PDF / DOCX 提取）、纯 Go 中文二元 **BM25** 与 **`fastembed` + `BAAI/bge-small-zh-v1.5` 语义向量 RRF 混合检索**（缺环境时自动降级 BM25，支持一键安装/下载与补建向量）以及在线检索测试。
+4. **微调训练**：支持 **LoRA / DoRA / QLoRA** 与按统一内存分档的「保守 / 均衡 / 质量」预设、峰值内存风险估算、实时 Loss 曲线、日志追踪及基于历史 Checkpoint 的分叉续训。
+5. **LoRA 管理**：统一管理训练产出的 Adapter，支持底座与 LoRA 顺序对比评测，以及一键 MLX fuse 融合导出权重。
+6. **导出 GGUF**：自动根据模型架构与目标量化格式在 `mlx_lm.fuse --export-gguf` 与 `llama.cpp` 双路径间路由，导出前执行磁盘峰值空间预检，自动清理临时文件并生成 Ollama `Modelfile`。
+7. **API 与聊天**：托管本地 `mlx_lm.server`、带 API Key 鉴权的 SSE 代理、流式对话与 `<think>` 推理折叠展示、内置聊天可选挂载知识库并展示可折叠引用来源（不拦截外部 `/v1/chat/completions` 代理），并支持将优质对话回流至训练集。
+8. **环境设置**：内置 `uv` 引导与三虚拟环境隔离（`mlx-venv`、`gguf-venv`、`kb-venv`）、国内 `hf-mirror` 与清华 PyPI 源切换、macOS 钥匙串（Keychain）安全存储 Token、自定义目录及 `llama.cpp` 探测。
 
 ---
 
@@ -139,7 +140,8 @@ wails build -platform darwin/arm64
     - `app.db`（任务、数据集、训练记录、导出与聊天元数据）
     - `settings.json`（应用设置）
     - `scripts/`（随应用同步的辅助 Python 脚本）
-    - `runtime/mlx-venv/` 与 `runtime/gguf-venv/`（双独立虚拟环境）
+    - `runtime/mlx-venv/`、`runtime/gguf-venv/` 与 `runtime/kb-venv/`（三独立虚拟环境，互不干扰）
+    - `runtime/kb-models/`（按需下载的本地语义向量模型 `BAAI/bge-small-zh-v1.5`）
   - 默认产物根目录：`~/Library/Application Support/MLXWorkbench/artifacts/`（含 `datasets/`、`runs/`、`adapters/`、`exports/`，可在「环境设置」修改 `artifacts_root`）
   - 默认 HF 缓存目录：`~/.cache/huggingface/hub`（支持额外添加扫描目录）
   - 升级新版本时直接将新 `.app` 覆盖到 `/Applications/` 即可，上述目录不会被删除或重置。

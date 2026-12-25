@@ -19,7 +19,7 @@ const (
 	redactedHFTokenPlaceholder = "[REDACTED_HF_TOKEN]"
 	redactedBearerReplacement  = "Bearer [REDACTED]"
 	redactedAPIKeyPlaceholder  = "[REDACTED_API_KEY]"
-	diagnosticsDetectTimeout   = 2*probeTimeout + 5*time.Second
+	diagnosticsDetectTimeout   = 3*probeTimeout + 5*time.Second
 )
 
 var (
