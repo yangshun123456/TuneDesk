@@ -191,8 +191,20 @@ func (s *Service) EnsureMLXVenv(ctx context.Context, pypiMirror string, upgrade 
 	return s.runProvisionTask(ctx, "安装 / 升级 MLX 运行环境", s.paths.MLXVenvDir, cmds, onLog)
 }
 
+// EnsureRuntimeVenv 按当前目标平台路由至主力运行时虚拟环境安装逻辑（darwin -> mlx-venv，windows -> torch-venv）。
+func (s *Service) EnsureRuntimeVenv(ctx context.Context, pypiMirror string, upgrade bool, onLog func(string)) error {
+	if s.effectiveGOOS() == "windows" {
+		return s.EnsureTorchVenv(ctx, "", pypiMirror, upgrade, onLog)
+	}
+	return s.EnsureMLXVenv(ctx, pypiMirror, upgrade, onLog)
+}
+
 // EnsureGGUFVenv 使用优先探测到的 uv 创建独立 GGUF 转换虚拟环境，不会触碰 mlx-venv。
+// Windows 平台下复用 torch-venv 安装锁定版本的 GGUF 依赖并下载固定提交的 convert_hf_to_gguf.py。
 func (s *Service) EnsureGGUFVenv(ctx context.Context, pypiMirror string, convertScriptPath string, onLog func(string)) error {
+	if s.effectiveGOOS() == "windows" {
+		return s.ensureWindowsGGUFDeps(ctx, pypiMirror, convertScriptPath, onLog)
+	}
 	if !s.ggufInstallMu.TryLock() {
 		return errorsx.New("env_install_busy", "GGUF 转换环境正在安装中，请等待当前任务完成后重试。", "gguf-venv install already in progress")
 	}

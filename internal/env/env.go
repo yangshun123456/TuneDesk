@@ -102,18 +102,21 @@ type Service struct {
 	tasks    *task.Manager
 
 	// 测试注入钩子，默认使用真实系统实现。
-	goos             string
-	exePathFn        func() (string, error)
-	readSysmonFn     func(diskPath string) (sysmon.Snapshot, error)
-	lookPathFn       func(file string) (string, error)
-	detectGPUsFn     func(ctx context.Context) []GPUInfo
-	probeTorchVenvFn func(ctx context.Context) (runtimeProbePayload, bool, error)
-	brewPrefixes     []string
-	runProcessFn     func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	goos                string
+	exePathFn           func() (string, error)
+	readSysmonFn        func(diskPath string) (sysmon.Snapshot, error)
+	lookPathFn          func(file string) (string, error)
+	detectGPUsFn        func(ctx context.Context) []GPUInfo
+	probeTorchVenvFn    func(ctx context.Context) (runtimeProbePayload, bool, error)
+	convertScriptURL    string
+	convertScriptSHA256 string
+	brewPrefixes        []string
+	runProcessFn        func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
 
-	mlxInstallMu  sync.Mutex
-	ggufInstallMu sync.Mutex
-	kbInstallMu   sync.Mutex
+	mlxInstallMu   sync.Mutex
+	torchInstallMu sync.Mutex
+	ggufInstallMu  sync.Mutex
+	kbInstallMu    sync.Mutex
 
 	lastStatusMu sync.RWMutex
 	lastStatus   *Status
