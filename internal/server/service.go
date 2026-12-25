@@ -45,6 +45,7 @@ const (
 	maxCapturedErrLines  = 80
 	sseScannerInitBuf    = 64 * 1024
 	sseScannerMaxBuf     = 1 << 20
+	defaultKBTopK        = 4
 )
 
 // ServerConfig 描述启动托管 mlx_lm.server 与本地鉴权代理的配置参数。
@@ -81,6 +82,9 @@ type CodeSnippets struct {
 	Python  string `json:"python"`
 }
 
+// KBRetrieverFunc 是注入聊天服务的知识库检索回调函数签名。
+type KBRetrieverFunc func(ctx context.Context, kbID, query string, topK int) ([]Citation, error)
+
 // ChatRequest 描述一次流式聊天请求。
 type ChatRequest struct {
 	SessionID    string   `json:"session_id"`
@@ -89,6 +93,8 @@ type ChatRequest struct {
 	Temperature  *float64 `json:"temperature"`
 	TopP         float64  `json:"top_p"`
 	MaxTokens    int      `json:"max_tokens"`
+	KBID         string   `json:"kb_id,omitempty"`
+	KBTopK       int      `json:"kb_top_k,omitempty"`
 }
 
 // ChatDelta 描述流式输出过程中向前端推送的增量与当前累计文本。
@@ -169,8 +175,9 @@ type Service struct {
 	cleanupFn  func()
 	stopCancel context.CancelFunc
 	runDone    chan struct{}
-	stopping   bool
-	onStatus   func(Status)
+	stopping    bool
+	onStatus    func(Status)
+	kbRetriever KBRetrieverFunc
 
 	chatMu     sync.Mutex
 	chatCancel context.CancelFunc
@@ -204,6 +211,13 @@ func NewService(settings *config.Store, database *db.DB, tasks *task.Manager, en
 func (s *Service) SetOnStatus(fn func(Status)) {
 	s.mu.Lock()
 	s.onStatus = fn
+	s.mu.Unlock()
+}
+
+// SetKBRetriever 注册可选的知识库检索回调，供内置聊天挂载 RAG 使用。
+func (s *Service) SetKBRetriever(fn KBRetrieverFunc) {
+	s.mu.Lock()
+	s.kbRetriever = fn
 	s.mu.Unlock()
 }
 
@@ -527,6 +541,8 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 	s.mu.RLock()
 	st := s.status
 	cfg := s.activeCfg
+	taskID := s.taskID
+	retriever := s.kbRetriever
 	s.mu.RUnlock()
 	if !st.Running || st.State != StateRunning {
 		return ChatMessage{}, errors.New("API 服务未运行，请先启动本地 API 服务后再对话。")
@@ -546,13 +562,58 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 		systemPrompt = sess.SystemPrompt
 	}
 
+	chatCtx, cancel := context.WithCancel(ctx)
+	s.chatMu.Lock()
+	if s.chatCancel != nil {
+		s.chatCancel()
+	}
+	s.chatSeq++
+	mySeq := s.chatSeq
+	s.activeChat = mySeq
+	s.chatCancel = cancel
+	s.chatMu.Unlock()
+	defer func() {
+		cancel()
+		s.chatMu.Lock()
+		if s.activeChat == mySeq {
+			s.chatCancel = nil
+		}
+		s.chatMu.Unlock()
+	}()
+
+	var citations []Citation
+	if kbID := strings.TrimSpace(req.KBID); kbID != "" && retriever != nil {
+		topK := req.KBTopK
+		if topK <= 0 {
+			topK = defaultKBTopK
+		}
+		retrieved, retrieveErr := retriever(chatCtx, kbID, prompt, topK)
+		if retrieveErr != nil {
+			if errors.Is(retrieveErr, context.Canceled) || errors.Is(retrieveErr, context.DeadlineExceeded) {
+				return ChatMessage{}, retrieveErr
+			}
+			if chatCtx.Err() != nil {
+				return ChatMessage{}, chatCtx.Err()
+			}
+			if s.tasks != nil && taskID != "" {
+				s.tasks.AppendLog(taskID, "stderr", fmt.Sprintf("[知识库警告] 检索失败，已降级为无引用对话: %v", retrieveErr))
+			}
+		} else if chatCtx.Err() != nil {
+			return ChatMessage{}, chatCtx.Err()
+		} else if len(retrieved) > 0 {
+			citations = append([]Citation(nil), retrieved...)
+		}
+	}
+
+	effectiveSystemPrompt := buildEffectiveSystemPrompt(systemPrompt, citations)
+
 	type openAIMessage struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	}
 	messages := make([]openAIMessage, 0, len(history)+2)
-	if systemPrompt != "" {
-		messages = append(messages, openAIMessage{Role: "system", Content: systemPrompt})
+	if effectiveSystemPrompt != "" {
+		messages = append(messages, openAIMessage{Role: "system", Content: effectiveSystemPrompt})
 	}
 	for _, m := range history {
 		if m.Role == "user" || m.Role == "assistant" || m.Role == "system" {
@@ -604,25 +665,6 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 	if err != nil {
 		return ChatMessage{}, fmt.Errorf("序列化聊天请求失败: %w", err)
 	}
-
-	chatCtx, cancel := context.WithCancel(ctx)
-	s.chatMu.Lock()
-	if s.chatCancel != nil {
-		s.chatCancel()
-	}
-	s.chatSeq++
-	mySeq := s.chatSeq
-	s.activeChat = mySeq
-	s.chatCancel = cancel
-	s.chatMu.Unlock()
-	defer func() {
-		cancel()
-		s.chatMu.Lock()
-		if s.activeChat == mySeq {
-			s.chatCancel = nil
-		}
-		s.chatMu.Unlock()
-	}()
 
 	if _, err := s.appendMessage(ChatMessage{
 		SessionID:  sessionID,
@@ -760,6 +802,7 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 				TTFTMs:     ttftMs,
 				TokPerSec:  tokPerSec,
 				ModelLabel: st.ModelLabel,
+				Citations:  citations,
 			})
 			if saveErr == nil {
 				return partialMsg, chatCtx.Err()
@@ -779,6 +822,7 @@ func (s *Service) SendChatStream(ctx context.Context, req ChatRequest, onDelta f
 		TTFTMs:     ttftMs,
 		TokPerSec:  tokPerSec,
 		ModelLabel: st.ModelLabel,
+		Citations:  citations,
 	})
 }
 
@@ -1116,6 +1160,26 @@ func shutdownProxy(srv *http.Server, ln net.Listener, proxyDone chan struct{}) {
 		}
 		timer.Stop()
 	}
+}
+
+func formatRAGContext(citations []Citation) string {
+	if len(citations) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("以下是与用户问题相关的知识库参考资料。请优先依据这些资料准确回答，不要编造资料中不存在的事实；若资料不足以回答，请直接说明。\n")
+	for i, c := range citations {
+		docName := strings.TrimSpace(c.DocName)
+		if docName == "" {
+			docName = c.DocID
+		}
+		fmt.Fprintf(&b, "\n[%d] 文档：%s（片段 #%d）\n%s\n", i+1, docName, c.ChunkIndex, strings.TrimSpace(c.Content))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func buildEffectiveSystemPrompt(base string, citations []Citation) string {
+	return joinNonEmpty(strings.TrimSpace(base), formatRAGContext(citations), "\n\n")
 }
 
 func incrementalDelta(prev, cur string) string {

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"database/sql"
+	"reflect"
 	"testing"
 )
 
@@ -124,5 +126,95 @@ func TestChatStore_CRUDAndCascadeDelete(t *testing.T) {
 	}
 	if remain != 0 {
 		t.Fatalf("expected cascade delete to remove all messages, remaining = %d", remain)
+	}
+}
+
+func TestChatStore_CitationsRoundTripAndMalformedJSON(t *testing.T) {
+	database := openTestDB(t)
+	svc := NewService(nil, database, nil, nil)
+
+	sess, err := svc.CreateSession("引用持久化测试", "", "model-a")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// 空引用应存储为 NULL，读取返回空切片。
+	mEmpty, err := svc.appendMessage(ChatMessage{
+		SessionID:  sess.ID,
+		Role:       "assistant",
+		Content:    "无引用回答",
+		ModelLabel: "model-a",
+	})
+	if err != nil {
+		t.Fatalf("appendMessage empty citations: %v", err)
+	}
+	var rawEmpty sql.NullString
+	if err := database.SQL().QueryRow(`SELECT citations_json FROM chat_messages WHERE id = ?`, mEmpty.ID).Scan(&rawEmpty); err != nil {
+		t.Fatalf("query citations_json for empty msg: %v", err)
+	}
+	if rawEmpty.Valid {
+		t.Fatalf("expected NULL citations_json when empty, got %q", rawEmpty.String)
+	}
+
+	// 非空引用应完整往返持久化。
+	want := []Citation{
+		{
+			DocID:      "doc-1",
+			DocName:    "部署手册.md",
+			ChunkID:    "chunk-10",
+			ChunkIndex: 2,
+			Content:    "使用 uv 创建独立 kb-venv 环境。",
+			Score:      0.875,
+			Mode:       "hybrid",
+		},
+		{
+			DocID:      "doc-2",
+			DocName:    "FAQ.txt",
+			ChunkID:    "chunk-21",
+			ChunkIndex: 0,
+			Content:    "无向量模型时自动降级为 BM25。",
+			Score:      0.642,
+			Mode:       "bm25",
+		},
+	}
+	mWithCitations, err := svc.appendMessage(ChatMessage{
+		SessionID:  sess.ID,
+		Role:       "assistant",
+		Content:    "带引用回答",
+		ModelLabel: "model-a",
+		Citations:  want,
+	})
+	if err != nil {
+		t.Fatalf("appendMessage with citations: %v", err)
+	}
+	if !reflect.DeepEqual(mWithCitations.Citations, want) {
+		t.Fatalf("returned citations mismatch: got %+v, want %+v", mWithCitations.Citations, want)
+	}
+
+	// 直接写入非法 JSON，验证 ListMessages 不会报错且忽略损坏引用字段。
+	badID := newID()
+	if _, err := database.SQL().Exec(
+		`INSERT INTO chat_messages (id, session_id, role, content, model_label, citations_json, created_at)
+		 VALUES (?, ?, 'assistant', '损坏引用消息', 'model-a', '{not-valid-json', ?)`,
+		badID, sess.ID, mWithCitations.CreatedAt+1,
+	); err != nil {
+		t.Fatalf("insert malformed citations_json: %v", err)
+	}
+
+	msgs, err := svc.ListMessages(sess.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
+	}
+	if len(msgs[0].Citations) != 0 {
+		t.Fatalf("expected empty citations on first msg, got %+v", msgs[0].Citations)
+	}
+	if !reflect.DeepEqual(msgs[1].Citations, want) {
+		t.Fatalf("round-trip citations mismatch: got %+v, want %+v", msgs[1].Citations, want)
+	}
+	if msgs[2].ID != badID || msgs[2].Content != "损坏引用消息" || len(msgs[2].Citations) != 0 {
+		t.Fatalf("expected malformed citations_json to be ignored cleanly, got %+v", msgs[2])
 	}
 }

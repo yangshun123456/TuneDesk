@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,17 +21,29 @@ type ChatSession struct {
 	UpdatedAt    int64  `json:"updated_at"`
 }
 
+// Citation 描述知识库检索命中的单条引用片段（JSON 字段与 internal/kb.Citation 对齐，避免循环依赖）。
+type Citation struct {
+	DocID      string  `json:"doc_id"`
+	DocName    string  `json:"doc_name"`
+	ChunkID    string  `json:"chunk_id"`
+	ChunkIndex int     `json:"chunk_index"`
+	Content    string  `json:"content"`
+	Score      float64 `json:"score"`
+	Mode       string  `json:"mode"`
+}
+
 // ChatMessage 描述 chat_messages 表中的一条对话消息记录。
 type ChatMessage struct {
-	ID         string  `json:"id"`
-	SessionID  string  `json:"session_id"`
-	Role       string  `json:"role"`
-	Content    string  `json:"content"`
-	Reasoning  string  `json:"reasoning"`
-	TTFTMs     int64   `json:"ttft_ms"`
-	TokPerSec  float64 `json:"tok_per_sec"`
-	ModelLabel string  `json:"model_label"`
-	CreatedAt  int64   `json:"created_at"`
+	ID         string     `json:"id"`
+	SessionID  string     `json:"session_id"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	Reasoning  string     `json:"reasoning"`
+	TTFTMs     int64      `json:"ttft_ms"`
+	TokPerSec  float64    `json:"tok_per_sec"`
+	ModelLabel string     `json:"model_label"`
+	Citations  []Citation `json:"citations,omitempty"`
+	CreatedAt  int64      `json:"created_at"`
 }
 
 // ListSessions 按最近更新时间倒序返回全部聊天会话。
@@ -154,7 +167,7 @@ func (s *Service) ListMessages(sessionID string) ([]ChatMessage, error) {
 		return nil, errors.New("会话 ID 不能为空")
 	}
 	rows, err := s.db.SQL().Query(
-		`SELECT id, session_id, role, content, COALESCE(reasoning, ''), COALESCE(ttft_ms, 0), COALESCE(tok_per_sec, 0), COALESCE(model_label, ''), created_at
+		`SELECT id, session_id, role, content, COALESCE(reasoning, ''), COALESCE(ttft_ms, 0), COALESCE(tok_per_sec, 0), COALESCE(model_label, ''), COALESCE(citations_json, ''), created_at
 		 FROM chat_messages
 		 WHERE session_id = ?
 		 ORDER BY created_at ASC, rowid ASC`,
@@ -168,8 +181,15 @@ func (s *Service) ListMessages(sessionID string) ([]ChatMessage, error) {
 	messages := make([]ChatMessage, 0)
 	for rows.Next() {
 		var m ChatMessage
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.Reasoning, &m.TTFTMs, &m.TokPerSec, &m.ModelLabel, &m.CreatedAt); err != nil {
+		var citationsRaw string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.Reasoning, &m.TTFTMs, &m.TokPerSec, &m.ModelLabel, &citationsRaw, &m.CreatedAt); err != nil {
 			return nil, fmt.Errorf("读取聊天消息失败: %w", err)
+		}
+		if strings.TrimSpace(citationsRaw) != "" {
+			var parsed []Citation
+			if err := json.Unmarshal([]byte(citationsRaw), &parsed); err == nil && len(parsed) > 0 {
+				m.Citations = parsed
+			}
 		}
 		messages = append(messages, m)
 	}
@@ -245,15 +265,23 @@ func (s *Service) appendMessage(msg ChatMessage) (ChatMessage, error) {
 	if msg.CreatedAt == 0 {
 		msg.CreatedAt = time.Now().UnixMilli()
 	}
+	var citationsJSON any
+	if len(msg.Citations) > 0 {
+		raw, err := json.Marshal(msg.Citations)
+		if err != nil {
+			return ChatMessage{}, fmt.Errorf("序列化引用来源失败: %w", err)
+		}
+		citationsJSON = string(raw)
+	}
 	tx, err := s.db.SQL().Begin()
 	if err != nil {
 		return ChatMessage{}, fmt.Errorf("开启消息写入事务失败: %w", err)
 	}
 	_, err = tx.Exec(
-		`INSERT INTO chat_messages (id, session_id, role, content, reasoning, ttft_ms, tok_per_sec, model_label, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO chat_messages (id, session_id, role, content, reasoning, ttft_ms, tok_per_sec, model_label, citations_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.SessionID, msg.Role, msg.Content, nullIfEmpty(msg.Reasoning),
-		nullableInt64(msg.TTFTMs), nullableFloat64(msg.TokPerSec), nullIfEmpty(msg.ModelLabel), msg.CreatedAt,
+		nullableInt64(msg.TTFTMs), nullableFloat64(msg.TokPerSec), nullIfEmpty(msg.ModelLabel), citationsJSON, msg.CreatedAt,
 	)
 	if err != nil {
 		_ = tx.Rollback()
