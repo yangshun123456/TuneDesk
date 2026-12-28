@@ -742,6 +742,185 @@ func seedTestAdapter(t *testing.T, database *db.DB, name, modelID, adapterPath, 
 	return id
 }
 
+func TestNewAuthProxyWithDefaultModel_RewritesChatModel(t *testing.T) {
+	var mu sync.Mutex
+	var seen []struct {
+		path string
+		body string
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen = append(seen, struct {
+			path string
+			body string
+		}{path: r.URL.Path, body: string(raw)})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	proxy := httptest.NewServer(NewAuthProxyWithDefaultModel(upstream.URL, "tok", "default_model"))
+	defer proxy.Close()
+
+	// POST /v1/chat/completions 必须将仓库名 model 改写为 default_model，保留其余字段。
+	chatBody := `{"model":"mlx-community/Qwen2.5-3B-Instruct-4bit","messages":[{"role":"user","content":"你好"}],"stream":true}`
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/chat/completions", strings.NewReader(chatBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat status = %d, want 200", resp.StatusCode)
+	}
+
+	// POST /v1/completions 同样改写。
+	compBody := `{"model":"mlx-community/Qwen2.5-3B-Instruct-4bit","prompt":"hi"}`
+	req2, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/completions", strings.NewReader(compBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Authorization", "Bearer tok")
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+
+	// 非法 JSON 不应 panic，原样透传。
+	req3, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/chat/completions", strings.NewReader(`{not-json`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3.Header.Set("Authorization", "Bearer tok")
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp3.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("seen = %d, want 3", len(seen))
+	}
+	var gotChat map[string]any
+	if err := json.Unmarshal([]byte(seen[0].body), &gotChat); err != nil {
+		t.Fatalf("unmarshal forwarded chat body: %v (%s)", err, seen[0].body)
+	}
+	if gotChat["model"] != "default_model" {
+		t.Fatalf("forwarded chat model = %v, want default_model", gotChat["model"])
+	}
+	if gotChat["stream"] != true {
+		t.Fatalf("forwarded stream field lost: %+v", gotChat)
+	}
+	var gotComp map[string]any
+	if err := json.Unmarshal([]byte(seen[1].body), &gotComp); err != nil {
+		t.Fatalf("unmarshal forwarded completions body: %v (%s)", err, seen[1].body)
+	}
+	if gotComp["model"] != "default_model" {
+		t.Fatalf("forwarded completions model = %v, want default_model", gotComp["model"])
+	}
+	if seen[2].body != `{not-json` {
+		t.Fatalf("invalid json body mutated: %q", seen[2].body)
+	}
+}
+
+func TestWithOfflineEnv_ForcesHFHubOffline(t *testing.T) {
+	got := withOfflineEnv([]string{"HF_ENDPOINT=https://hf-mirror.com", "HF_HUB_OFFLINE=0", "FOO=bar"})
+	var offlineCount int
+	var hasOfflineOne, hasEndpoint bool
+	for _, entry := range got {
+		if entry == "HF_ENDPOINT=https://hf-mirror.com" {
+			hasEndpoint = true
+		}
+		if strings.HasPrefix(entry, "HF_HUB_OFFLINE=") {
+			offlineCount++
+			if entry == "HF_HUB_OFFLINE=1" {
+				hasOfflineOne = true
+			}
+		}
+	}
+	if offlineCount != 1 || !hasOfflineOne || !hasEndpoint {
+		t.Fatalf("unexpected offline env: %v", got)
+	}
+}
+
+func TestServiceStart_MLXBackendRewritesModelAndUsesOfflineEnv(t *testing.T) {
+	database := openTestDB(t)
+	modelDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modelDir, "config.json"), []byte(`{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modelID := seedTestModel(t, database, modelDir, "mlx-community/Qwen2.5-3B-Instruct-4bit")
+
+	var gotModel string
+	var gotMu sync.Mutex
+	fakeBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"default_model"}]}`)
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(raw, &payload)
+			gotMu.Lock()
+			gotModel, _ = payload["model"].(string)
+			gotMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer fakeBackend.Close()
+
+	svc := NewService(nil, database, task.NewManager(nil), nil)
+	svc.startBackendFn = func(ctx context.Context, cfg ServerConfig, modelPath, adapterPath, taskID string, onLog func(string, string)) (*backendHandle, error) {
+		done := make(chan error, 1)
+		bCtx, bCancel := context.WithCancel(ctx)
+		go func() {
+			<-bCtx.Done()
+			done <- bCtx.Err()
+		}()
+		return &backendHandle{
+			baseURL:      fakeBackend.URL,
+			defaultModel: "default_model",
+			done:         done,
+			cancel:       bCancel,
+		}, nil
+	}
+
+	port := pickFreePort(t)
+	if err := svc.Start(context.Background(), ServerConfig{ModelID: modelID, Host: "127.0.0.1", Port: port}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = svc.Stop() }()
+
+	sess, err := svc.CreateSession("offline-test", "", "mlx-community/Qwen2.5-3B-Instruct-4bit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SendChatStream(context.Background(), ChatRequest{SessionID: sess.ID, Prompt: "hi"}, nil); err != nil {
+		t.Fatalf("SendChatStream failed: %v", err)
+	}
+	gotMu.Lock()
+	modelSeen := gotModel
+	gotMu.Unlock()
+	if modelSeen != "default_model" {
+		t.Fatalf("upstream received model=%q, want %q", modelSeen, "default_model")
+	}
+}
+
 func pickFreePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

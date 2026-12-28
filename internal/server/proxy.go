@@ -1,21 +1,31 @@
 package server
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
 const (
-	openAIAuthErrorJSON = `{"error":{"message":"Invalid or missing API key","type":"authentication_error","code":"invalid_api_key"}}`
+	openAIAuthErrorJSON  = `{"error":{"message":"Invalid or missing API key","type":"authentication_error","code":"invalid_api_key"}}`
+	maxProxyRewriteBytes = 32 << 20
 )
 
 // NewAuthProxy 创建一个支持 CORS 预检、可选恒定时间 Bearer Key 校验、
 // 无缓冲 SSE 流式透传（FlushInterval: -1）以及上游连接取消透传的反向代理 Handler。
 func NewAuthProxy(targetURL string, apiKey string) http.Handler {
+	return NewAuthProxyWithDefaultModel(targetURL, apiKey, "")
+}
+
+// NewAuthProxyWithDefaultModel 在 NewAuthProxy 基础上支持为 /v1/chat/completions 与 /v1/completions
+// 统一改写请求体中的 model 字段（如 mlx_lm.server 所需的 "default_model"），避免把仓库名误当作在线模型拉取。
+func NewAuthProxyWithDefaultModel(targetURL string, apiKey string, defaultModel string) http.Handler {
 	parsed, err := url.Parse(strings.TrimSpace(targetURL))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +78,8 @@ func NewAuthProxy(targetURL string, apiKey string) http.Handler {
 
 	expectedKey := []byte(apiKey)
 
+	trimmedDefaultModel := strings.TrimSpace(defaultModel)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 预检请求始终放行，方便本地 OpenWebUI 或调试页面跨域接入。
 		if r.Method == http.MethodOptions {
@@ -84,9 +96,66 @@ func NewAuthProxy(targetURL string, apiKey string) http.Handler {
 			return
 		}
 
+		if trimmedDefaultModel != "" && shouldRewriteModelPath(r) {
+			rewriteRequestModel(r, trimmedDefaultModel)
+		}
+
 		// 正常透传路径的 CORS 头由 ModifyResponse（或失败时的 ErrorHandler）统一 Set，避免 ReverseProxy copyHeader 追加导致重复。
 		proxy.ServeHTTP(w, r)
 	})
+}
+
+func shouldRewriteModelPath(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost || r.Body == nil {
+		return false
+	}
+	p := strings.TrimRight(r.URL.Path, "/")
+	return p == "/v1/chat/completions" || p == "/v1/completions"
+}
+
+func rewriteRequestModel(r *http.Request, targetModel string) {
+	origBody := r.Body
+	buf, err := io.ReadAll(io.LimitReader(origBody, maxProxyRewriteBytes+1))
+	if err != nil {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), origBody))
+		return
+	}
+	if len(buf) > maxProxyRewriteBytes {
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf), origBody))
+		return
+	}
+	_ = origBody.Close()
+
+	resetBody := func(data []byte) {
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
+		r.ContentLength = int64(len(data))
+		r.Header.Set("Content-Length", strconv.Itoa(len(data)))
+	}
+
+	if len(bytes.TrimSpace(buf)) == 0 {
+		resetBody(buf)
+		return
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(buf, &payload); err != nil || payload == nil {
+		resetBody(buf)
+		return
+	}
+	encodedModel, err := json.Marshal(targetModel)
+	if err != nil {
+		resetBody(buf)
+		return
+	}
+	payload["model"] = encodedModel
+	rewritten, err := json.Marshal(payload)
+	if err != nil {
+		resetBody(buf)
+		return
+	}
+	resetBody(rewritten)
 }
 
 func verifyBearerToken(header string, expected []byte) bool {

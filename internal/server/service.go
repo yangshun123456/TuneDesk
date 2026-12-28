@@ -117,11 +117,12 @@ type ChatDelta struct {
 }
 
 type backendHandle struct {
-	baseURL string
-	pid     int
-	done    <-chan error
-	cancel  func()
-	tail    *lineTail
+	baseURL      string
+	defaultModel string
+	pid          int
+	done         <-chan error
+	cancel       func()
+	tail         *lineTail
 }
 
 func (b *backendHandle) errorSummary(exitErr error) errorsx.AppError {
@@ -439,7 +440,7 @@ func (s *Service) Start(ctx context.Context, cfg ServerConfig) error {
 	}
 
 	srv := &http.Server{
-		Handler: NewAuthProxy(backend.baseURL, normalized.APIKey),
+		Handler: NewAuthProxyWithDefaultModel(backend.baseURL, normalized.APIKey, backend.defaultModel),
 	}
 	proxyDone := make(chan struct{})
 	go func() {
@@ -967,7 +968,10 @@ func (s *Service) startBackend(ctx context.Context, cfg ServerConfig, modelPath,
 		return nil, fmt.Errorf("分配内部空闲端口失败: %w", err)
 	}
 
-	var spec task.ProcessSpec
+	var (
+		spec         task.ProcessSpec
+		defaultModel string
+	)
 	isVLM := cfg.GGUFPath == "" && DetectVLMModel(modelPath)
 	switch {
 	case cfg.GGUFPath != "":
@@ -978,6 +982,8 @@ func (s *Service) startBackend(ctx context.Context, cfg ServerConfig, modelPath,
 		spec, err = s.buildVLMServerSpec(modelPath, adapterPath, internalPort)
 	default:
 		spec, err = s.buildMLXServerSpec(modelPath, adapterPath, internalPort)
+		// mlx_lm.server 将 --model 本地目录登记在 _model_map["default_model"]；统一改写为该别名以防误把 repo_id 当在线仓库拉取。
+		defaultModel = "default_model"
 	}
 	if err != nil {
 		return nil, err
@@ -1003,10 +1009,11 @@ func (s *Service) startBackend(ctx context.Context, cfg ServerConfig, modelPath,
 	}()
 
 	return &backendHandle{
-		baseURL: fmt.Sprintf("http://127.0.0.1:%d", internalPort),
-		done:    done,
-		cancel:  bCancel,
-		tail:    tail,
+		baseURL:      fmt.Sprintf("http://127.0.0.1:%d", internalPort),
+		defaultModel: defaultModel,
+		done:         done,
+		cancel:       bCancel,
+		tail:         tail,
 	}, nil
 }
 
@@ -1087,7 +1094,7 @@ func (s *Service) buildTorchServerSpec(ctx context.Context, modelPath, adapterPa
 	return task.ProcessSpec{
 		Cmd:  pyPath,
 		Args: args,
-		Env:  envVars,
+		Env:  withOfflineEnv(envVars),
 	}, nil
 }
 
@@ -1113,7 +1120,7 @@ func (s *Service) buildMLXServerSpec(modelPath, adapterPath string, internalPort
 	return task.ProcessSpec{
 		Cmd:  s.envSvc.MLXPythonPath(),
 		Args: args,
-		Env:  envVars,
+		Env:  withOfflineEnv(envVars),
 	}, nil
 }
 
@@ -1153,8 +1160,19 @@ func (s *Service) buildVLMServerSpec(modelPath, adapterPath string, internalPort
 	return task.ProcessSpec{
 		Cmd:  pyPath,
 		Args: args,
-		Env:  envVars,
+		Env:  withOfflineEnv(envVars),
 	}, nil
+}
+
+func withOfflineEnv(base []string) []string {
+	out := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		if strings.HasPrefix(entry, "HF_HUB_OFFLINE=") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "HF_HUB_OFFLINE=1")
 }
 
 func isRegularFile(path string) bool {
