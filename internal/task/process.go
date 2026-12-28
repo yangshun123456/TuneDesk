@@ -25,6 +25,9 @@ type ProcessSpec struct {
 	Dir  string
 	// Env 为空时继承当前进程环境；非空时按 os/exec 约定替换子进程环境变量。
 	Env []string
+	// OnStdin 可选：非空时由 RunProcess 创建 os.Pipe() 绑定子进程 stdin（避免 io.Pipe 导致的 cmd.Wait 死锁），
+	// 并在 cmd.Start 成功后关闭父进程侧读端后移交写端所有权（由调用方负责 Close）。
+	OnStdin func(stdin io.WriteCloser)
 }
 
 // RunProcess 启动隔离子进程树并实时按 \r / \n 分割输出。
@@ -53,6 +56,38 @@ func RunProcess(ctx context.Context, spec ProcessSpec, onLine func(stream, line 
 	}
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
+
+	var (
+		stdinR         *os.File
+		stdinW         *os.File
+		stdinHandedOff bool
+		closeStdinROnce sync.Once
+	)
+	closeStdinR := func() {
+		if stdinR == nil {
+			return
+		}
+		closeStdinROnce.Do(func() {
+			_ = stdinR.Close()
+		})
+	}
+	if spec.OnStdin != nil {
+		stdinR, stdinW, err = os.Pipe()
+		if err != nil {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stderrR.Close()
+			_ = stderrW.Close()
+			return err
+		}
+		cmd.Stdin = stdinR
+		defer func() {
+			closeStdinR()
+			if !stdinHandedOff && stdinW != nil {
+				_ = stdinW.Close()
+			}
+		}()
+	}
 
 	var closeWritesOnce sync.Once
 	closeWrites := func() {
@@ -110,9 +145,14 @@ func RunProcess(ctx context.Context, spec ProcessSpec, onLine func(stream, line 
 		}
 	}
 
-	// onWait 在子进程成功启动后调用：立即关闭父进程侧写端并启动读取协程，返回 allReadDone。
+	// onWait 在子进程成功启动后调用：立即关闭父进程侧写端（及 stdin 读端）并启动读取协程，返回 allReadDone。
 	onWait := func() <-chan struct{} {
 		closeWrites()
+		if spec.OnStdin != nil {
+			closeStdinR()
+			stdinHandedOff = true
+			spec.OnStdin(stdinW)
+		}
 		scanWG.Add(2)
 		go readStream("stdout", stdoutR)
 		go readStream("stderr", stderrR)
