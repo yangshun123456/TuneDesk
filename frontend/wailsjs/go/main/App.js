@@ -162,6 +162,10 @@ export function DialogPickImageFiles() {
   return window['go']['main']['App']['DialogPickImageFiles']();
 }
 
+export function EnvCleanCache(arg1) {
+  return window['go']['main']['App']['EnvCleanCache'](arg1);
+}
+
 export function EnvDetect() {
   return window['go']['main']['App']['EnvDetect']();
 }
@@ -212,6 +216,10 @@ export function EnvInstallTorchPillow(arg1) {
 
 export function EnvInstallVLM(arg1) {
   return window['go']['main']['App']['EnvInstallVLM'](arg1);
+}
+
+export function EnvScanCache() {
+  return window['go']['main']['App']['EnvScanCache']();
 }
 
 export function ExportImportToOllama(arg1, arg2) {

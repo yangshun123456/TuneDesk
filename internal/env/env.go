@@ -123,6 +123,8 @@ type Service struct {
 	convertScriptSHA256 string
 	brewPrefixes        []string
 	runProcessFn        func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	uvCacheDirFn        func(ctx context.Context) (string, error)
+	uvCacheCleanFn      func(ctx context.Context) error
 
 	mlxInstallMu   sync.Mutex
 	torchInstallMu sync.Mutex

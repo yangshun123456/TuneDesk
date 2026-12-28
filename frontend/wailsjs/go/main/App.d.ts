@@ -93,6 +93,8 @@ export function DialogPickGGUFFile():Promise<string>;
 
 export function DialogPickImageFiles():Promise<Array<string>>;
 
+export function EnvCleanCache(arg1:Array<string>):Promise<env.CacheCleanupResult>;
+
 export function EnvDetect():Promise<env.Status>;
 
 export function EnvDownloadGGUFScript():Promise<string>;
@@ -118,6 +120,8 @@ export function EnvInstallRuntime(arg1:string,arg2:boolean):Promise<void>;
 export function EnvInstallTorchPillow(arg1:string):Promise<void>;
 
 export function EnvInstallVLM(arg1:string):Promise<void>;
+
+export function EnvScanCache():Promise<env.CacheScanReport>;
 
 export function ExportImportToOllama(arg1:string,arg2:string):Promise<void>;
 

@@ -936,6 +936,63 @@ func (a *App) EnvExportDiagnostics(destPath string) error {
 	return rpcError(a.env.ExportDiagnosticsZip(destPath, database))
 }
 
+func (a *App) buildCacheCleanupOptions(ctx context.Context) (env.CacheCleanupOptions, error) {
+	var opts env.CacheCleanupOptions
+	if a.models != nil {
+		dirs := a.models.HFCacheDirs()
+		opts.HFCacheDirs = dirs
+		scanRes := model.ScanHFCacheDirsWithDetails(dirs)
+		for _, sk := range scanRes.Skipped {
+			if strings.TrimSpace(sk.Path) != "" {
+				opts.IncompleteHFDirs = append(opts.IncompleteHFDirs, sk.Path)
+			}
+		}
+		if refPaths, err := a.models.ListModelPaths(ctx); err == nil {
+			opts.ReferencedPaths = refPaths
+		}
+	} else if trimmed := strings.TrimSpace(a.paths.DefaultHFCacheDir); trimmed != "" {
+		opts.HFCacheDirs = []string{trimmed}
+	}
+	return opts, nil
+}
+
+// EnvScanCache 只读扫描可安全清理的缓存与中断下载残留（不触碰共享 blobs/ 与有效模型）。
+func (a *App) EnvScanCache() (env.CacheScanReport, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return env.CacheScanReport{}, err
+	}
+	defer done()
+	opts, err := a.buildCacheCleanupOptions(a.opContext())
+	if err != nil {
+		return env.CacheScanReport{}, rpcError(err)
+	}
+	report, err := a.env.ScanCache(a.opContext(), opts)
+	return report, rpcError(err)
+}
+
+// EnvCleanCache 清理选中的安全缓存项；ids 为空时清理全部安全项。有活跃任务或下载时拒绝清理。
+func (a *App) EnvCleanCache(ids []string) (env.CacheCleanupResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return env.CacheCleanupResult{}, err
+	}
+	defer done()
+	if (a.tasks != nil && a.tasks.Active() != nil) || (a.models != nil && a.models.HasActiveDownloads()) {
+		return env.CacheCleanupResult{}, rpcError(errorsx.New(
+			"cache_cleanup_busy",
+			"当前有任务或模型下载正在进行，请等待完成或先停止后再清理缓存。",
+			"active task or download detected",
+		))
+	}
+	opts, err := a.buildCacheCleanupOptions(a.opContext())
+	if err != nil {
+		return env.CacheCleanupResult{}, rpcError(err)
+	}
+	res, err := a.env.CleanCache(a.opContext(), opts, ids)
+	return res, rpcError(err)
+}
+
 // ---------- 设置与 HF Token ----------
 
 // SettingsGet 读取当前应用设置。

@@ -552,6 +552,33 @@ func (s *Service) CancelDownload(taskID string) error {
 
 // ScanAndList 扫描 settings.HFCacheDirs 多根目录并合并 SQLite 中手动导入/转换/融合模型记录。
 // 重复扫描按规范路径去重，不会产生重复记录。
+// HasActiveDownloads 返回当前是否有正在进行的模型下载任务。
+func (s *Service) HasActiveDownloads() bool {
+	s.dlMu.Lock()
+	defer s.dlMu.Unlock()
+	return len(s.dlCancels) > 0
+}
+
+// HFCacheDirs 返回当前应用扫描使用的全部 Hugging Face 缓存根目录列表。
+func (s *Service) HFCacheDirs() []string {
+	return s.hfCacheDirs()
+}
+
+// ListModelPaths 返回 SQLite models 表中登记的全部本地模型路径（用于保护缓存清理不误删已引用目录）。
+func (s *Service) ListModelPaths(ctx context.Context) ([]string, error) {
+	rows, err := s.listDBModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if trimmed := strings.TrimSpace(r.LocalPath); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	return paths, nil
+}
+
 func (s *Service) ScanAndList(ctx context.Context) ([]ModelRecord, error) {
 	models, _, err := s.scanAndListWithDetails(ctx)
 	return models, err

@@ -51,6 +51,23 @@ const workbench = useWorkbench()
 const activeTab = ref<ModelsTab>('local')
 
 // 搜索与下载
+const skippedCleanupOpen = ref(false)
+
+async function confirmCleanSkippedCaches(): Promise<void> {
+  skippedCleanupOpen.value = false
+  const res = await envStore.cleanCache(['hf_incomplete'])
+  if (!res) {
+    workbench.notify(envStore.error?.userMessage || '清理残缺缓存失败', 'err')
+    return
+  }
+  await modelsStore.scanAndList()
+  if (res.warnings && res.warnings.length > 0) {
+    workbench.notify(`已清理 ${res.removed_count} 项，释放 ${formatBytes(res.freed_bytes)}（提示：${res.warnings[0]}）`, 'warn')
+  } else {
+    workbench.notify(`已清理 ${res.removed_count} 项残缺缓存，释放 ${formatBytes(res.freed_bytes)}`, 'ok')
+  }
+}
+
 const presetCapabilityFilter = ref<'all' | 'llm' | 'asr' | 'tts'>('all')
 const filteredPresets = computed(() => {
   if (presetCapabilityFilter.value === 'all') return modelsStore.presets
@@ -487,14 +504,46 @@ async function submitConvert(): Promise<void> {
       <div v-if="modelsStore.skippedModels.length > 0" class="banner banner-warn scan-skipped-banner">
         <AlertCircle :size="15" class="banner-icon" />
         <div class="banner-content">
-          <div class="scan-skipped-title">
-            扫描时已跳过 {{ modelsStore.skippedModels.length }} 个缓存目录：
+          <div class="scan-skipped-head">
+            <div class="scan-skipped-title">
+              扫描时已跳过 {{ modelsStore.skippedModels.length }} 个缓存目录：
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              :disabled="envStore.cleaningCache"
+              @click="skippedCleanupOpen = true"
+            >
+              <Loader2 v-if="envStore.cleaningCache" :size="12" class="spin" />
+              <Trash2 v-else :size="12" />
+              <span>{{ envStore.cleaningCache ? '清理中…' : '一键清理残缺目录' }}</span>
+            </button>
           </div>
           <ul class="scan-skipped-list">
             <li v-for="sk in modelsStore.skippedModels" :key="sk.path">
               <strong>{{ sk.repo_id }}</strong>：{{ sk.reason }}
             </li>
           </ul>
+        </div>
+      </div>
+
+      <div v-if="skippedCleanupOpen" class="modal-backdrop" @click.self="skippedCleanupOpen = false">
+        <div class="modal-dialog" role="dialog" aria-modal="true">
+          <div class="modal-header">
+            <h3 class="modal-title">清理残缺缓存目录</h3>
+            <button type="button" class="btn btn-ghost btn-icon" @click="skippedCleanupOpen = false">
+              <X :size="15" />
+            </button>
+          </div>
+          <div class="modal-body">
+            <p class="confirm-text">
+              确定删除上述 {{ modelsStore.skippedModels.length }} 个下载中断/残缺的缓存目录及锁残留吗？不会删除任何已下载完的有效模型或共享 blobs/。
+            </p>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" @click="skippedCleanupOpen = false">取消</button>
+            <button type="button" class="btn btn-danger-solid" @click="confirmCleanSkippedCaches">确认清理</button>
+          </div>
         </div>
       </div>
 
@@ -1641,9 +1690,17 @@ async function submitConvert(): Promise<void> {
   margin: 12px 16px 0;
 }
 
+.scan-skipped-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
 .scan-skipped-title {
   font-weight: 600;
-  margin-bottom: 4px;
 }
 
 .scan-skipped-list {

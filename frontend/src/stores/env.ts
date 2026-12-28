@@ -6,6 +6,8 @@ import {
   parseAppError,
   wailsApi,
   type BackendCapabilities,
+  type CacheCleanupResult,
+  type CacheScanReport,
   type EnvStatus,
   type GPUInfo,
 } from '@/lib/wails'
@@ -25,6 +27,9 @@ export const useEnvStore = defineStore('env', () => {
   const installingQwenAudio = ref(false)
   const installingTorchPillow = ref(false)
   const exportingDiagnostics = ref(false)
+  const cacheReport = ref<CacheScanReport | null>(null)
+  const scanningCache = ref(false)
+  const cleaningCache = ref(false)
   const error = ref<FrontendError | null>(null)
 
   const archSupported = computed(() => Boolean(status.value?.arch_supported))
@@ -253,6 +258,37 @@ export const useEnvStore = defineStore('env', () => {
     }
   }
 
+  async function scanCache(): Promise<CacheScanReport | null> {
+    if (!isWailsAvailable()) return null
+    scanningCache.value = true
+    clearError()
+    try {
+      const report = await wailsApi.env.scanCache()
+      cacheReport.value = report
+      return report
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return null
+    } finally {
+      scanningCache.value = false
+    }
+  }
+
+  async function cleanCache(ids: string[] = []): Promise<CacheCleanupResult | null> {
+    cleaningCache.value = true
+    clearError()
+    try {
+      const res = await wailsApi.env.cleanCache(ids)
+      await scanCache()
+      return res
+    } catch (err) {
+      error.value = new FrontendError(parseAppError(err))
+      return null
+    } finally {
+      cleaningCache.value = false
+    }
+  }
+
   return {
     status,
     detecting,
@@ -268,6 +304,9 @@ export const useEnvStore = defineStore('env', () => {
     installingQwenAudio,
     installingTorchPillow,
     exportingDiagnostics,
+    cacheReport,
+    scanningCache,
+    cleaningCache,
     error,
     archSupported,
     backend,
@@ -307,6 +346,8 @@ export const useEnvStore = defineStore('env', () => {
     installQwenAudio,
     installTorchPillow,
     exportDiagnostics,
+    scanCache,
+    cleanCache,
     clearError,
   }
 })

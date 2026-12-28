@@ -17,6 +17,7 @@ import {
 import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import {
+  formatBytes,
   formatMemoryTier,
   formatProviderLabel,
   formatTokenSource,
@@ -100,7 +101,12 @@ onMounted(async () => {
     }
   })
 
-  await Promise.all([appStore.loadSettings(), appStore.refreshTokenStatus(), envStore.detect()])
+  await Promise.all([
+    appStore.loadSettings(),
+    appStore.refreshTokenStatus(),
+    envStore.detect(),
+    handleScanCache(),
+  ])
   syncFromStore()
 })
 
@@ -290,6 +296,53 @@ async function addHFCacheDir(): Promise<void> {
 
 function removeHFCacheDir(idx: number): void {
   form.value.hf_cache_dirs = form.value.hf_cache_dirs.filter((_, i) => i !== idx)
+}
+
+const selectedCacheIDs = ref<string[]>([])
+const cleanCacheOpen = ref(false)
+
+const cacheItems = computed(() => envStore.cacheReport?.items ?? [])
+const selectedCacheBytes = computed(() =>
+  cacheItems.value
+    .filter((item) => selectedCacheIDs.value.includes(item.id))
+    .reduce((sum, item) => sum + (item.size_bytes || 0), 0),
+)
+const hasCleanableCache = computed(() => cacheItems.value.some((item) => item.item_count > 0 || item.size_bytes > 0))
+
+async function handleScanCache(): Promise<void> {
+  const report = await envStore.scanCache()
+  if (report) {
+    selectedCacheIDs.value = report.items
+      .filter((item) => item.safe && (item.item_count > 0 || item.size_bytes > 0))
+      .map((item) => item.id)
+  }
+}
+
+function toggleCacheID(id: string): void {
+  if (selectedCacheIDs.value.includes(id)) {
+    selectedCacheIDs.value = selectedCacheIDs.value.filter((x) => x !== id)
+  } else {
+    selectedCacheIDs.value = [...selectedCacheIDs.value, id]
+  }
+}
+
+async function confirmCleanCache(): Promise<void> {
+  cleanCacheOpen.value = false
+  if (selectedCacheIDs.value.length === 0) return
+  const res = await envStore.cleanCache(selectedCacheIDs.value)
+  if (!res) return
+  selectedCacheIDs.value = (envStore.cacheReport?.items ?? [])
+    .filter((item) => item.safe && (item.item_count > 0 || item.size_bytes > 0))
+    .map((item) => item.id)
+  await envStore.detect()
+  if (res.warnings && res.warnings.length > 0) {
+    workbench.notify(
+      `已释放 ${formatBytes(res.freed_bytes)}（部分项有提示：${res.warnings[0]}）`,
+      'warn',
+    )
+  } else {
+    workbench.notify(`清理完成，共释放 ${formatBytes(res.freed_bytes)}`, 'ok')
+  }
 }
 
 async function handleExportDiagnostics(): Promise<void> {
@@ -1082,6 +1135,67 @@ async function handleExportDiagnostics(): Promise<void> {
       </div>
     </section>
 
+    <!-- 一键清理缓存 -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3 class="section-title">一键清理缓存与中断残留</h3>
+          <p class="section-sub">
+            安全清理废弃环境、HF 下载中断残缺目录与锁残留、uv 缓存及临时 TTS 音频（绝不触碰共享 blobs/、有效模型、数据库或训练产物）
+          </p>
+        </div>
+        <div class="header-actions">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="envStore.scanningCache || envStore.cleaningCache"
+            @click="handleScanCache"
+          >
+            <RefreshCw :size="14" :class="{ spin: envStore.scanningCache }" />
+            <span>{{ envStore.scanningCache ? '扫描中…' : '重新扫描' }}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger-solid"
+            :disabled="envStore.cleaningCache || envStore.scanningCache || selectedCacheIDs.length === 0"
+            @click="cleanCacheOpen = true"
+          >
+            <Loader2 v-if="envStore.cleaningCache" :size="14" class="spin" />
+            <Trash2 v-else :size="14" />
+            <span>
+              {{ envStore.cleaningCache ? '清理中…' : `一键清理 (${formatBytes(selectedCacheBytes)})` }}
+            </span>
+          </button>
+        </div>
+      </div>
+      <div class="panel-body cache-list">
+        <div v-if="!hasCleanableCache && !envStore.scanningCache" class="cache-empty">
+          当前没有发现可清理的废弃缓存或中断下载残留。
+        </div>
+        <label
+          v-for="item in cacheItems"
+          :key="item.id"
+          class="cache-row"
+          :class="{ 'is-empty': item.item_count === 0 && item.size_bytes === 0 }"
+        >
+          <input
+            type="checkbox"
+            :checked="selectedCacheIDs.includes(item.id)"
+            :disabled="envStore.cleaningCache || (item.item_count === 0 && item.size_bytes === 0)"
+            @change="toggleCacheID(item.id)"
+          />
+          <div class="cache-row-info">
+            <div class="cache-row-title">
+              <span>{{ item.label }}</span>
+              <span v-if="item.item_count > 0" class="badge badge-neutral tabular-nums">{{ item.item_count }} 项</span>
+            </div>
+            <div class="cache-row-desc">{{ item.description }}</div>
+          </div>
+          <div class="cache-row-size tabular-nums">{{ formatBytes(item.size_bytes) }}</div>
+        </label>
+      </div>
+    </section>
+
     <!-- 诊断包导出 -->
     <section class="panel">
       <div class="panel-header">
@@ -1101,6 +1215,27 @@ async function handleExportDiagnostics(): Promise<void> {
         </button>
       </div>
     </section>
+
+    <!-- 清理缓存确认弹窗 -->
+    <div v-if="cleanCacheOpen" class="modal-backdrop" @click.self="cleanCacheOpen = false">
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <div class="modal-header">
+          <h3 class="modal-title">确认清理所选缓存</h3>
+          <button type="button" class="btn btn-ghost btn-icon" @click="cleanCacheOpen = false">
+            <X :size="15" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-text">
+            将清理已勾选的 {{ selectedCacheIDs.length }} 类缓存（预计释放约 <strong>{{ formatBytes(selectedCacheBytes) }}</strong>）。有效模型权重、共享 blobs/、数据库与训练集均不受影响。
+          </p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" @click="cleanCacheOpen = false">取消</button>
+          <button type="button" class="btn btn-danger-solid" @click="confirmCleanCache">确认清理</button>
+        </div>
+      </div>
+    </div>
 
     <!-- 删除 Token 确认弹窗 -->
     <div v-if="deleteTokenOpen" class="modal-backdrop" @click.self="deleteTokenOpen = false">
@@ -1124,6 +1259,73 @@ async function handleExportDiagnostics(): Promise<void> {
 </template>
 
 <style scoped>
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cache-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cache-empty {
+  font-size: 13px;
+  color: var(--text-secondary);
+  padding: 4px 0;
+}
+
+.cache-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.cache-row.is-empty {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cache-row input[type='checkbox'] {
+  margin-top: 3px;
+}
+
+.cache-row-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.cache-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cache-row-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.cache-row-size {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
 .form-stack {
   display: flex;
   flex-direction: column;

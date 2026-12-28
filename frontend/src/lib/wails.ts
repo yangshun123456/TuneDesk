@@ -230,6 +230,9 @@ export type TokenStatus = main.TokenStatus
 export type CleanCopyResult = main.CleanCopyResult
 export type SysSnapshot = sysmon.Snapshot
 export type EnvStatus = env.Status
+export type CacheItem = env.CacheItem
+export type CacheScanReport = env.CacheScanReport
+export type CacheCleanupResult = env.CacheCleanupResult
 export type GPUInfo = env.GPUInfo
 export type BackendCapabilities = env.BackendCapabilities
 export type ActiveTask = task.ActiveTask
@@ -383,6 +386,10 @@ export const wailsApi = {
       call(() => WailsApp.EnvInstallTorchPillow(pypiMirror)),
     exportDiagnostics: (destPath: string): Promise<void> =>
       call(() => WailsApp.EnvExportDiagnostics(destPath)),
+    scanCache: (): Promise<CacheScanReport> =>
+      call(() => WailsApp.EnvScanCache()),
+    cleanCache: (ids: string[] = []): Promise<CacheCleanupResult> =>
+      call(() => WailsApp.EnvCleanCache(ids)),
   },
 
   settings: {
