@@ -25,6 +25,7 @@ import {
 } from 'lucide-vue-next'
 import ErrorCard from '@/components/ErrorCard.vue'
 import { basenamePath, copyToClipboard, formatServerState } from '@/lib/format'
+import { renderMarkdown } from '@/lib/markdown'
 import { parseTaskConflict, wailsApi, type ChatMessage, type ChatTurn } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useAppStore } from '@/stores/app'
@@ -917,7 +918,12 @@ async function submitCurate(): Promise<void> {
                   <span v-else class="msg-img-loading">加载图片…</span>
                 </button>
               </div>
-              <div class="msg-content">{{ msg.content }}</div>
+              <div
+                v-if="msg.role === 'assistant'"
+                class="msg-content md-body"
+                v-html="renderMarkdown(msg.content)"
+              />
+              <div v-else class="msg-content">{{ msg.content }}</div>
               <div
                 v-if="msg.role === 'assistant' && msg.citations && msg.citations.length > 0"
                 class="citations-wrap"
@@ -990,8 +996,12 @@ async function submitCurate(): Promise<void> {
                 <summary>正在深度思考…</summary>
                 <pre class="think-pre">{{ chatStore.streamingReasoning }}</pre>
               </details>
-              <div class="msg-content">
-                {{ chatStore.streamingContent || '正在等待首字响应…' }}<span class="stream-cursor" />
+              <div v-if="chatStore.streamingContent" class="msg-content md-body streaming-md">
+                <div v-html="renderMarkdown(chatStore.streamingContent)" />
+                <span class="stream-cursor" />
+              </div>
+              <div v-else class="msg-content">
+                正在等待首字响应…<span class="stream-cursor" />
               </div>
             </div>
           </div>
@@ -1521,6 +1531,134 @@ async function submitCurate(): Promise<void> {
 .msg-content {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.msg-content.md-body {
+  white-space: normal;
+  line-height: 1.65;
+}
+
+.md-body :deep(> :first-child) {
+  margin-top: 0;
+}
+
+.md-body :deep(> :last-child) {
+  margin-bottom: 0;
+}
+
+.md-body :deep(p) {
+  margin: 0 0 8px;
+}
+
+.md-body :deep(h1),
+.md-body :deep(h2),
+.md-body :deep(h3),
+.md-body :deep(h4),
+.md-body :deep(h5),
+.md-body :deep(h6) {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.md-body :deep(h1) { font-size: 16px; }
+.md-body :deep(h2) { font-size: 15px; }
+.md-body :deep(h3) { font-size: 14px; }
+.md-body :deep(h4),
+.md-body :deep(h5),
+.md-body :deep(h6) { font-size: 13.5px; }
+
+.md-body :deep(ul),
+.md-body :deep(ol) {
+  margin: 4px 0 8px;
+  padding-left: 20px;
+}
+
+.md-body :deep(li) {
+  margin: 3px 0;
+}
+
+.md-body :deep(strong) {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.md-body :deep(code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #e9eef6;
+  color: #1c232d;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.md-body :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: #f0f4fa;
+  overflow-x: auto;
+}
+
+.md-body :deep(pre code) {
+  padding: 0;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+}
+
+.md-body :deep(blockquote) {
+  margin: 8px 0;
+  padding: 4px 10px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 0 4px 4px 0;
+  color: var(--text-secondary);
+}
+
+.md-body :deep(hr) {
+  margin: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--border-default);
+}
+
+.md-body :deep(a) {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+
+.md-body :deep(.md-table-wrap) {
+  margin: 8px 0;
+  overflow-x: auto;
+}
+
+.md-body :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.md-body :deep(th),
+.md-body :deep(td) {
+  padding: 5px 8px;
+  border: 1px solid var(--border-default);
+  text-align: left;
+}
+
+.md-body :deep(th) {
+  background: var(--bg-surface);
+  font-weight: 600;
+}
+
+.streaming-md {
+  display: block;
+}
+
+.streaming-md > div {
+  display: inline;
 }
 
 .msg-footer {
