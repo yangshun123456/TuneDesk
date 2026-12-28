@@ -446,6 +446,126 @@ def run_asr(
         raise RuntimeError(translate_runtime_error(last_exc or RuntimeError("未知 ASR 错误")))
 
 
+def _load_stream_core():
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import asr_stream_core  # type: ignore
+
+    return asr_stream_core
+
+
+def run_asr_stream(
+    backend: str,
+    model_dir: str,
+    language: str = "auto",
+    device: str = "auto",
+    vad_threshold: float = 0.012,
+    partial_interval_ms: int = 1200,
+    mlx_stt_loader: Optional[Callable[[str], Any]] = None,
+    torch_mod: Optional[Any] = None,
+    qwen_asr_cls: Optional[Any] = None,
+    stdin_iter: Optional[Any] = None,
+    emit_fn: Callable[[Dict[str, Any]], None] = emit,
+) -> Dict[str, Any]:
+    """常驻加载一次 Qwen3-ASR 模型（mlx / torch），直接对 16kHz Int16 PCM 分片做流式转写（不经 av）。"""
+    backend_key = (backend or "").strip().lower()
+    if backend_key not in ALLOWED_BACKENDS:
+        raise ValueError(f"不支持的后端类型：{backend}")
+    dev_key = (device or "auto").strip().lower()
+    if dev_key not in ALLOWED_DEVICES:
+        raise ValueError(f"不支持的计算设备：{device}")
+
+    mpath = validate_model_dir(model_dir)
+    lang_arg = _normalize_lang_arg(language)
+    core = _load_stream_core()
+
+    device_used = "mlx"
+    model: Any = None
+    if backend_key == "mlx":
+        if mlx_stt_loader is None:
+            try:
+                from mlx_audio.stt import load as _mlx_stt_load  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError(
+                    "未安装 mlx-audio：请先在「语音工具」或「环境设置」中一键安装 mlx-audio-venv。"
+                ) from exc
+            mlx_stt_loader = _mlx_stt_load
+        emit_fn({"event": "progress", "message": "正在加载本地 Qwen3-ASR 模型（MLX / Metal）..."})
+        model = mlx_stt_loader(str(mpath))
+        device_used = "mlx"
+
+        def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+            with core.write_pcm16_wav(pcm_bytes, sample_rate=core.SAMPLE_RATE) as wav_path:
+                gen_kwargs: Dict[str, Any] = {}
+                if lang_arg:
+                    gen_kwargs["language"] = lang_arg
+                raw_res = model.generate(wav_path, **gen_kwargs)
+                text = str(getattr(raw_res, "text", "") or "").strip()
+                detected = str(getattr(raw_res, "language", "") or (lang_arg or "")).strip()
+                return text, detected
+    else:
+        if torch_mod is None:
+            import torch as _torch  # type: ignore
+
+            torch_mod = _torch
+        if qwen_asr_cls is None:
+            try:
+                from qwen_asr import Qwen3ASRModel as _Qwen3ASRModel  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError(
+                    "未安装 qwen-asr：请先在「语音工具」或「环境设置」中一键安装 qwen-audio-venv。"
+                ) from exc
+            qwen_asr_cls = _Qwen3ASRModel
+
+        device_order = _resolve_torch_device_order(dev_key, torch_mod)
+        if dev_key == "auto" and device_order == ["cpu"]:
+            emit_fn({
+                "event": "warning",
+                "message": "当前环境未检测到可用 GPU（CUDA/MPS），已使用 CPU 模式运行 Qwen3-ASR 实时转写。",
+            })
+        last_exc: Optional[Exception] = None
+        for idx, cand_dev in enumerate(device_order):
+            try:
+                emit_fn({"event": "progress", "message": f"正在加载本地 Qwen3-ASR 模型（{cand_dev}）..."})
+                load_kwargs: Dict[str, Any] = {"device_map": cand_dev}
+                dt = _torch_dtype(torch_mod, cand_dev)
+                if dt is not None:
+                    load_kwargs["dtype"] = dt
+                model = qwen_asr_cls.from_pretrained(str(mpath), **load_kwargs)
+                device_used = cand_dev
+                break
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(device_order):
+                    emit_fn({
+                        "event": "warning",
+                        "message": f"{cand_dev.upper()} 模式加载失败（{translate_runtime_error(exc)}），已自动回退到 CPU 模式。",
+                    })
+                    continue
+                raise RuntimeError(translate_runtime_error(exc)) from exc
+        if model is None:
+            raise RuntimeError(translate_runtime_error(last_exc or RuntimeError("未知 ASR 加载错误")))
+
+        def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+            with core.write_pcm16_wav(pcm_bytes, sample_rate=core.SAMPLE_RATE) as wav_path:
+                raw_out = model.transcribe(audio=wav_path, language=lang_arg)
+                item = raw_out[0] if isinstance(raw_out, (list, tuple)) and raw_out else raw_out
+                text = str(getattr(item, "text", "") or "").strip()
+                detected = str(getattr(item, "language", "") or (lang_arg or "")).strip()
+                return text, detected
+
+    emit_fn({"event": "ready", "device_used": device_used})
+    return core.run_stream_loop(
+        stdin_iter if stdin_iter is not None else sys.stdin,
+        _transcribe_pcm,
+        emit_fn,
+        device_used=device_used,
+        partial_interval_ms=int(partial_interval_ms),
+        rms_threshold=float(vad_threshold),
+    )
+
+
 def _collect_mlx_tts_output(raw_res: Any) -> Tuple[Any, int]:
     items = list(raw_res) if hasattr(raw_res, "__iter__") and not isinstance(raw_res, (bytes, str, dict)) else [raw_res]
     chunks: List[Any] = []
@@ -723,6 +843,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     p_asr.add_argument("--language", default="auto")
     p_asr.add_argument("--device", default="auto")
 
+    p_stream = sub.add_parser("stream")
+    p_stream.add_argument("--backend", required=True, choices=["mlx", "torch"])
+    p_stream.add_argument("--model-dir", required=True)
+    p_stream.add_argument("--language", default="auto")
+    p_stream.add_argument("--device", default="auto")
+    p_stream.add_argument("--vad-threshold", type=float, default=0.012)
+    p_stream.add_argument("--partial-interval-ms", type=int, default=1200)
+
     p_tts = sub.add_parser("tts")
     p_tts.add_argument("--backend", required=True, choices=["mlx", "torch"])
     p_tts.add_argument("--model-dir", required=True)
@@ -750,6 +878,16 @@ def main(argv: Optional[List[str]] = None) -> None:
                 device=args.device,
             )
             return
+        if args.command == "stream":
+            run_asr_stream(
+                backend=args.backend,
+                model_dir=args.model_dir,
+                language=args.language,
+                device=args.device,
+                vad_threshold=args.vad_threshold,
+                partial_interval_ms=args.partial_interval_ms,
+            )
+            return
         if args.command == "tts":
             run_tts(
                 backend=args.backend,
@@ -765,7 +903,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 device=args.device,
             )
             return
-        fail("缺少子命令：仅支持 probe / asr / tts。", code=2)
+        fail("缺少子命令：仅支持 probe / asr / stream / tts。", code=2)
     except Exception as exc:
         fail(translate_runtime_error(exc))
 

@@ -271,5 +271,174 @@ class TestASRStreamCore(unittest.TestCase):
         self.assertFalse(os.path.exists(captured_path))
 
 
+class TestASRStreamHelpers(unittest.TestCase):
+    def test_asr_helper_stream_ready_partial_segment_done(self) -> None:
+        asr_mod = _load_module("asr_helper_stream_test_mod", "asr_helper.py")
+        events: list[dict] = []
+        created: list[tuple[str, str]] = []
+        seen_wavs: list[str] = []
+
+        class FakeSeg:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        class FakeInfo:
+            language = "zh"
+
+        class FakeWhisperModel:
+            def __init__(self, model_name, device="cpu", compute_type="int8", download_root=None, **kwargs):
+                created.append((device, compute_type))
+                if device == "cuda":
+                    raise RuntimeError("Could not locate cudnn_ops64_9.dll")
+
+            def transcribe(self, audio_path, language=None, vad_filter=False, **kwargs):
+                seen_wavs.append(audio_path)
+                self.last_vad = vad_filter
+                if not os.path.exists(audio_path):
+                    raise AssertionError("temp wav missing during transcribe")
+                return [FakeSeg("实时"), FakeSeg("转写")], FakeInfo()
+
+        lines = [
+            _audio_cmd(_pcm_chunk(400, 6000)),
+            _audio_cmd(_pcm_chunk(1000, 0)),
+            _stop_cmd(),
+        ]
+        res = asr_mod.run_stream(
+            model_name="small",
+            language="auto",
+            device="auto",
+            cache_dir="",
+            model_cls=FakeWhisperModel,
+            stdin_iter=iter(lines),
+            emit_fn=events.append,
+        )
+        self.assertEqual(created, [("cuda", "float16"), ("cpu", "int8")])
+        self.assertEqual(len(seen_wavs), 1)
+        self.assertFalse(os.path.exists(seen_wavs[0]))
+        event_names = [e["event"] for e in events]
+        self.assertIn("warning", event_names)
+        self.assertLess(event_names.index("ready"), event_names.index("segment"))
+        self.assertEqual(event_names[-1], "done")
+        self.assertTrue(res["has_timestamps"])
+        self.assertEqual(res["device_used"], "cpu")
+        self.assertEqual(res["text"], "实时 转写")
+
+    def test_qwen_audio_helper_stream_mlx_and_torch(self) -> None:
+        qwen_mod = _load_module("qwen_audio_stream_test_mod", "qwen_audio_helper.py")
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text('{"model_type":"qwen3_asr"}', encoding="utf-8")
+            # 1) MLX 分支：只加载一次模型、不调 av、临时 wav 清理
+            events_mlx: list[dict] = []
+            mlx_loads = 0
+            mlx_wavs: list[str] = []
+
+            class FakeMLXRes:
+                text = "你好MLX"
+                language = "Chinese"
+
+            class FakeMLXModel:
+                def generate(self, wav_path, **kwargs):
+                    mlx_wavs.append(wav_path)
+                    if not os.path.exists(wav_path):
+                        raise AssertionError("temp wav missing in mlx generate")
+                    return FakeMLXRes()
+
+            def fake_mlx_loader(path: str):
+                nonlocal mlx_loads
+                mlx_loads += 1
+                return FakeMLXModel()
+
+            lines = [
+                _audio_cmd(_pcm_chunk(400, 6000)),
+                _audio_cmd(_pcm_chunk(1000, 0)),
+                _stop_cmd(),
+            ]
+            from unittest import mock
+
+            with mock.patch.object(qwen_mod, "prepared_audio_wav", side_effect=AssertionError("stream must not use av")):
+                res_mlx = qwen_mod.run_asr_stream(
+                    backend="mlx",
+                    model_dir=tmp,
+                    language="auto",
+                    device="auto",
+                    mlx_stt_loader=fake_mlx_loader,
+                    stdin_iter=iter(lines),
+                    emit_fn=events_mlx.append,
+                )
+            self.assertEqual(mlx_loads, 1)
+            self.assertEqual(len(mlx_wavs), 1)
+            self.assertFalse(os.path.exists(mlx_wavs[0]))
+            mlx_names = [e["event"] for e in events_mlx]
+            self.assertLess(mlx_names.index("ready"), mlx_names.index("segment"))
+            self.assertEqual(mlx_names[-1], "done")
+            self.assertTrue(res_mlx["has_timestamps"])
+            self.assertEqual(res_mlx["device_used"], "mlx")
+            self.assertEqual(res_mlx["text"], "你好MLX")
+
+            # 2) Torch 分支：只加载一次模型、异常后临时 wav 也删除
+            events_torch: list[dict] = []
+            torch_loads = 0
+            torch_wavs: list[str] = []
+
+            class FakeTorchItem:
+                text = "你好Torch"
+                language = "Chinese"
+
+            class FakeTorchModel:
+                def transcribe(self, audio="", language=None):
+                    torch_wavs.append(audio)
+                    if not os.path.exists(audio):
+                        raise AssertionError("temp wav missing in torch transcribe")
+                    return [FakeTorchItem()]
+
+            class FakeQwenASRCls:
+                @staticmethod
+                def from_pretrained(model_dir: str, **kwargs):
+                    nonlocal torch_loads
+                    torch_loads += 1
+                    return FakeTorchModel()
+
+            class FakeCUDA:
+                @staticmethod
+                def is_available() -> bool:
+                    return False
+
+            class FakeMPS:
+                @staticmethod
+                def is_available() -> bool:
+                    return False
+
+            class FakeBackends:
+                mps = FakeMPS()
+
+            class FakeTorch:
+                cuda = FakeCUDA()
+                backends = FakeBackends()
+                float32 = "float32"
+                bfloat16 = "bfloat16"
+
+            with mock.patch.object(qwen_mod, "prepared_audio_wav", side_effect=AssertionError("stream must not use av")):
+                res_torch = qwen_mod.run_asr_stream(
+                    backend="torch",
+                    model_dir=tmp,
+                    language="auto",
+                    device="auto",
+                    torch_mod=FakeTorch(),
+                    qwen_asr_cls=FakeQwenASRCls,
+                    stdin_iter=iter(lines),
+                    emit_fn=events_torch.append,
+                )
+            self.assertEqual(torch_loads, 1)
+            self.assertEqual(len(torch_wavs), 1)
+            self.assertFalse(os.path.exists(torch_wavs[0]))
+            t_names = [e["event"] for e in events_torch]
+            self.assertLess(t_names.index("ready"), t_names.index("segment"))
+            self.assertEqual(t_names[-1], "done")
+            self.assertEqual(res_torch["device_used"], "cpu")
+            self.assertEqual(res_torch["text"], "你好Torch")
+
+
 if __name__ == "__main__":
     unittest.main()

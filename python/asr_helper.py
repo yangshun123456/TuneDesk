@@ -12,7 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_XET"] = "1"
@@ -201,6 +201,107 @@ def run_transcribe(
     return result
 
 
+def _load_stream_core():
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import asr_stream_core  # type: ignore
+
+    return asr_stream_core
+
+
+def run_stream(
+    model_name: str,
+    language: str = "auto",
+    device: str = "cpu",
+    cache_dir: str = "",
+    vad_threshold: float = 0.012,
+    partial_interval_ms: int = 800,
+    model_cls: Optional[Any] = None,
+    stdin_iter: Optional[Iterable[str]] = None,
+    emit_fn: Callable[[Dict[str, Any]], None] = emit,
+) -> Dict[str, Any]:
+    """常驻加载一次 WhisperModel，进入 stdin/stdout JSONL 流式转写循环。"""
+    model_key = (model_name or "small").strip()
+    if model_key not in ALLOWED_MODELS:
+        raise ValueError(f"不支持的 ASR 模型规格：{model_key}")
+    lang_key = (language or "auto").strip().lower()
+    if lang_key not in ALLOWED_LANGUAGES:
+        raise ValueError(f"不支持的语言选项：{lang_key}")
+    dev_key = (device or "cpu").strip().lower()
+    if dev_key not in ALLOWED_DEVICES:
+        raise ValueError(f"不支持的计算设备：{dev_key}")
+
+    cache_path = (cache_dir or "").strip()
+    if cache_path:
+        os.makedirs(cache_path, exist_ok=True)
+
+    using_default_cls = model_cls is None
+    if model_cls is None:
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "未安装 faster-whisper：请先在「语音工具」或「环境设置」中一键安装语音识别环境。"
+            ) from exc
+        model_cls = WhisperModel
+
+    target_device = dev_key
+    if dev_key == "auto":
+        target_device = "cpu" if (using_default_cls and sys.platform == "darwin") else "cuda"
+
+    device_used = target_device
+    compute_type = _compute_type_for(device_used)
+
+    def _load(dev: str, ctype: str):
+        emit_fn({
+            "event": "progress",
+            "message": f"正在加载 Whisper 模型 {model_key}（{dev}/{ctype}），首次使用将自动下载权重...",
+        })
+        kwargs: Dict[str, Any] = {"device": dev, "compute_type": ctype}
+        if cache_path:
+            kwargs["download_root"] = cache_path
+        return model_cls(model_key, **kwargs)
+
+    try:
+        model = _load(device_used, compute_type)
+    except Exception as exc:
+        if dev_key == "auto" and device_used == "cuda" and _is_cuda_error(exc):
+            emit_fn({
+                "event": "warning",
+                "message": f"CUDA 不可用或缺少 cudnn/cublas 动态库（{exc}），已自动回退到 CPU (int8) 模式继续实时转写。",
+            })
+            device_used = "cpu"
+            compute_type = "int8"
+            model = _load(device_used, compute_type)
+        else:
+            raise
+
+    core = _load_stream_core()
+    lang_arg = None if lang_key == "auto" else lang_key
+
+    def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+        with core.write_pcm16_wav(pcm_bytes, sample_rate=core.SAMPLE_RATE) as wav_path:
+            seg_iter, info = model.transcribe(wav_path, language=lang_arg, vad_filter=False)
+            parts: List[str] = []
+            for seg in seg_iter:
+                t = (getattr(seg, "text", "") or "").strip()
+                if t:
+                    parts.append(t)
+            detected = str(getattr(info, "language", "") or (lang_key if lang_key != "auto" else "")).strip()
+            return " ".join(parts).strip(), detected
+
+    emit_fn({"event": "ready", "device_used": device_used})
+    return core.run_stream_loop(
+        stdin_iter if stdin_iter is not None else sys.stdin,
+        _transcribe_pcm,
+        emit_fn,
+        device_used=device_used,
+        partial_interval_ms=int(partial_interval_ms),
+        rms_threshold=float(vad_threshold),
+    )
+
+
 def cmd_probe() -> None:
     has_fw = importlib.util.find_spec("faster_whisper") is not None
     emit({"event": "probe", "faster_whisper": has_fw})
@@ -222,6 +323,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     tr.add_argument("--device", default="cpu")
     tr.add_argument("--cache-dir", default="")
 
+    st = sub.add_parser("stream")
+    st.add_argument("--model", default="small")
+    st.add_argument("--language", default="auto")
+    st.add_argument("--device", default="cpu")
+    st.add_argument("--cache-dir", default="")
+    st.add_argument("--vad-threshold", type=float, default=0.012)
+    st.add_argument("--partial-interval-ms", type=int, default=800)
+
     args = parser.parse_args(argv)
     if args.command == "probe":
         cmd_probe()
@@ -238,7 +347,20 @@ def main(argv: Optional[List[str]] = None) -> None:
         except Exception as exc:
             fail(str(exc))
         return
-    fail("缺少子命令：仅支持 probe / transcribe。", code=2)
+    if args.command == "stream":
+        try:
+            run_stream(
+                model_name=args.model,
+                language=args.language,
+                device=args.device,
+                cache_dir=args.cache_dir,
+                vad_threshold=args.vad_threshold,
+                partial_interval_ms=args.partial_interval_ms,
+            )
+        except Exception as exc:
+            fail(str(exc))
+        return
+    fail("缺少子命令：仅支持 probe / transcribe / stream。", code=2)
 
 
 if __name__ == "__main__":
