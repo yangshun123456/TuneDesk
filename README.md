@@ -237,4 +237,4 @@ wails build -platform darwin/arm64
 
 ## 许可证与第三方声明
 
-项目使用的开源组件与许可证详情请参阅 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+本项目源码基于 [MIT License](./LICENSE) 开源。项目使用的第三方开源组件与许可证详情请参阅 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。

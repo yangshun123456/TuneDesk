@@ -49,7 +49,7 @@
 
 ### 已确认的开发环境（本机）
 - 硬件：`Apple M1 Pro`，`16 GB` 统一内存，`arm64`
-- 已安装：`go1.27.4 darwin/arm64`、`node v23.11.1`、`pnpm 10.12.1`、`wails v2.17.1`（`/Users/yangshun/go/bin/wails`）、`python3`、`uv`
+- 已安装：`go1.27.4 darwin/arm64`、`node v23.11.1`、`pnpm 10.12.1`、`wails v2.17.1`（`~/go/bin/wails`）、`python3`、`uv`
 - 未安装：`mlx-lm`、`llama-quantize`（刚好用于验证客户端「缺失依赖引导安装」流程）
 
 ### `mlx-lm` 与生态硬约束

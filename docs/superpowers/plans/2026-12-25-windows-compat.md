@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go 1.27 (`CGO_ENABLED=0`, `modernc.org/sqlite`), Wails v2.17.1, NSIS (`makensis v3.13`), Python 3.12 (`uv` / `uv.exe`), PyTorch (`cuda` / `xpu` / `rocm` / `torch-directml` / `cpu`), `transformers`, `peft`, `trl`, `accelerate`, `bitsandbytes`, `llama.cpp` (`llama-quantize.exe`, `llama-server.exe`, `convert_hf_to_gguf.py`), Vue 3 + TypeScript + Pinia + Vite.
 
-**Spec:** [2026-12-25-windows-compat-design.md](file:///Users/yangshun/WebstormProjects/xianyu-ruanjian/mlx-lm客户端/docs/superpowers/specs/2026-12-25-windows-compat-design.md)
+**Spec:** [2026-12-25-windows-compat-design.md](../specs/2026-12-25-windows-compat-design.md)
 
 ## Global Constraints
 

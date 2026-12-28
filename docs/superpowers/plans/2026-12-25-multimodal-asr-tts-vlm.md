@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go 1.27 (`CGO_ENABLED=0`, `modernc.org/sqlite`), Wails v2.17.1, Vue 3 + Pinia + TypeScript, Python 3.12 (`uv`), `faster-whisper`, `kokoro>=0.9.4` + `misaki[zh]` + `soundfile`, `mlx-vlm` (macOS), `transformers` + `pillow` (Windows).
 
-**Spec:** [2026-12-25-multimodal-asr-tts-vlm-design.md](file:///Users/yangshun/WebstormProjects/xianyu-ruanjian/mlx-lm客户端/docs/superpowers/specs/2026-12-25-multimodal-asr-tts-vlm-design.md)
+**Spec:** [2026-12-25-multimodal-asr-tts-vlm-design.md](../specs/2026-12-25-multimodal-asr-tts-vlm-design.md)
 
 ## Global Constraints
 
