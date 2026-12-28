@@ -107,8 +107,13 @@ if [[ -n "${CODESIGN_IDENTITY}" ]]; then
     exit 1
   fi
   echo "使用签名身份：${CODESIGN_IDENTITY}"
+  ENTITLEMENTS_PLIST="${ROOT_DIR}/build/darwin/entitlements.plist"
+  if [[ ! -f "${ENTITLEMENTS_PLIST}" ]]; then
+    echo "错误：未找到 macOS entitlements 文件：${ENTITLEMENTS_PLIST}" >&2
+    exit 1
+  fi
   codesign --force --options runtime --timestamp --sign "${CODESIGN_IDENTITY}" "${RESOURCES_DIR}/bin/uv"
-  codesign --force --options runtime --timestamp --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
+  codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS_PLIST}" --sign "${CODESIGN_IDENTITY}" "${APP_BUNDLE}"
   codesign --verify --strict --verbose=2 "${APP_BUNDLE}"
 else
   echo "未设置 CODESIGN_IDENTITY，跳过 Developer ID 签名，改为刷新本地 ad-hoc 签名以密封新增资源（仍为未公证包；首次打开步骤见 README.md）。"
