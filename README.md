@@ -1,6 +1,36 @@
-# TuneDesk
+<p align="center">
+  <img src="./build/appicon.png" alt="TuneDesk" width="88" />
+</p>
+
+<h1 align="center">TuneDesk</h1>
 
 面向 **Apple Silicon（`darwin/arm64`）** 与 **Windows 64 位（`windows/amd64`）** 的桌面级微调工作台（macOS 使用 `mlx-lm`，Windows 使用按显卡分档的 PyTorch 后端与 `llama-server.exe` 推理路由），基于 **Wails v2 + Go + Vue 3** 构建，开箱支持国内镜像与独立 Python 环境隔离，覆盖从模型下载、数据准备、LoRA / QLoRA / DoRA 微调到 GGUF 导出与本地 OpenAI 兼容服务测试的完整流程。
+
+---
+
+## 界面预览
+
+> 以下截图基于虚构演示数据在 `1280×800` Retina 视口下截取。
+
+### 模型下载与库
+自动识别本地 LLM / ASR / TTS 能力与原生 F16 GGUF 兼容状态，支持国内镜像下载与量化转换。
+![模型下载与库](./docs/images/models.png)
+
+### 微调训练与 Loss 曲线
+提供内存安全档位预设、峰值内存估算、实时训练/验证双 Loss 曲线与 Checkpoint 续训。
+![微调训练与 Loss 曲线](./docs/images/train.png)
+
+### 知识库（本地 RAG）
+纯 Go 中文二元 BM25 与 `fastembed` + `BAAI/bge-small-zh-v1.5` 语义向量 RRF 混合检索。
+![知识库](./docs/images/kb.png)
+
+### 语音工具（本地 ASR / TTS 与实时麦克风）
+独立虚拟环境隔离运行 `faster-whisper`、本地 **Qwen3-ASR / Qwen3-TTS** 与纯本地实时麦克风流式转写。
+![语音工具](./docs/images/voice.png)
+
+### API 与聊天
+托管本地 OpenAI 兼容推理服务，支持流式对话、深度思考折叠与知识库引用来源展示。
+![API 与聊天](./docs/images/chat.png)
 
 ---
 
