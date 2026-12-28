@@ -224,6 +224,33 @@ def _is_auth_or_gated_error(exc: Exception) -> bool:
 
 _RE_QUANT_BITS = re.compile(r"(?:^|[-_./\s])([234568])\s*-?\s*bit(?:$|[-_./\s])", re.I)
 _RE_PARAMS_TOKEN = re.compile(r"(?:^|[-_./\s])(\d+(?:\.\d+)?)\s*([bBmM])(?:$|[-_./\s])")
+_RE_UNSUPPORTED_FORMAT = re.compile(r"(?:^|[-_./])(gguf|onnx|tflite|coreml|openvino|tensorrt)(?:$|[-_./])", re.I)
+_UNSUPPORTED_FORMAT_TAGS = {"gguf", "onnx", "tflite", "coreml", "openvino", "tensorrt"}
+_RE_QWEN3_ASR = re.compile(r"qwen3[-_]?asr", re.I)
+_RE_QWEN3_TTS = re.compile(r"qwen3[-_]?tts", re.I)
+
+
+def is_hf_model_usable(repo_id: str, pipeline_tag: str, tags: List[str], backend: str = "mlx") -> bool:
+    """判断 Hugging Face 模型是否可在当前 TuneDesk 后端直接扫描入库并运行。"""
+    repo = (repo_id or "").strip().lower()
+    ptag = (pipeline_tag or "").strip().lower()
+    tag_set = {str(t).strip().lower() for t in (tags or []) if t}
+    is_torch = (backend or "").strip().lower() == "torch"
+
+    if _RE_UNSUPPORTED_FORMAT.search(repo):
+        return False
+    if (tag_set & _UNSUPPORTED_FORMAT_TAGS) and "safetensors" not in tag_set:
+        return False
+    if is_torch and (repo.startswith("mlx-community/") or ("mlx" in tag_set and "transformers" not in tag_set)):
+        return False
+
+    if ptag in ("text-generation", "image-text-to-text"):
+        return True
+    if ptag == "automatic-speech-recognition":
+        return bool(_RE_QWEN3_ASR.search(repo) or any(_RE_QWEN3_ASR.search(t) for t in tag_set))
+    if ptag == "text-to-speech":
+        return bool(_RE_QWEN3_TTS.search(repo) or any(_RE_QWEN3_TTS.search(t) for t in tag_set))
+    return False
 
 
 def _detect_quant_bits(repo_id: str, tags: List[str]) -> int:
@@ -327,11 +354,66 @@ def _estimate_model_size(repo_id: str, tags: List[str], st_info: Any) -> tuple[i
     return int(params_total), int(quant_bits), int(round(est_bytes))
 
 
+def _configure_hf_http_timeout(connect_timeout: float = 6.0, read_timeout: float = 12.0) -> None:
+    """为元信息与搜索请求设置 HTTP 超时，避免镜像站不可达时无限挂起。"""
+    try:
+        from huggingface_hub.utils import _http as hf_http  # type: ignore
+
+        base_factory = getattr(hf_http, "default_client_factory", None)
+        set_factory = getattr(hf_http, "set_client_factory", None)
+        httpx_mod = getattr(hf_http, "httpx2", None)
+        if base_factory is None or set_factory is None or httpx_mod is None:
+            return
+        timeout = httpx_mod.Timeout(read_timeout, connect=connect_timeout)
+
+        def _timeout_factory():
+            client = base_factory()
+            client.timeout = timeout
+            return client
+
+        set_factory(_timeout_factory)
+    except Exception:
+        # 兼容较旧版本 huggingface_hub；外层 Go searchTimeout 仍提供硬超时兜底。
+        return
+
+
+def _resolve_usable_query(query: Optional[str], filters: List[str], only_usable: bool) -> Optional[str]:
+    """启用可用模型筛选且未填关键词时，为 ASR/TTS 默认补充 Qwen3 搜索词以快速命中可用模型。"""
+    q = (query or "").strip() or None
+    if q is not None or not only_usable or len(filters) != 1:
+        return q
+    only_filter = filters[0].strip().lower()
+    if only_filter == "automatic-speech-recognition":
+        return "Qwen3-ASR"
+    if only_filter == "text-to-speech":
+        return "Qwen3-TTS"
+    return q
+
+
+def _compute_fetch_cap(
+    offset: int,
+    limit: int,
+    has_size_filter: bool,
+    only_usable: bool,
+    has_filters: bool,
+) -> int:
+    """计算 list_models 候选扫描上限，避免默认可用筛选一次性请求 500 条扩展元信息。"""
+    target_count = offset + limit + 1
+    if has_size_filter:
+        return min(max(500, target_count), 1000)
+    if only_usable:
+        multiplier = 3 if has_filters else 4
+        floor = 60 if has_filters else 80
+        cap = 200 if has_filters else 240
+        return min(max(target_count * multiplier, floor), cap)
+    return min(target_count, 520)
+
+
 def cmd_search(args: argparse.Namespace) -> None:
     HfApi, _ = import_hf_hub()
+    _configure_hf_http_timeout()
     endpoint, token = read_hf_config()
     api = HfApi(endpoint=endpoint, token=token)
-    query = (args.query or "").strip() or None
     author = (getattr(args, "author", "") or "").strip() or None
     filters = [f.strip() for f in (getattr(args, "filter", None) or []) if f and f.strip()]
     offset = max(0, int(getattr(args, "offset", 0) or 0))
@@ -340,9 +422,11 @@ def cmd_search(args: argparse.Namespace) -> None:
     max_params = max(0, int(getattr(args, "max_params", 0) or 0))
     min_bytes = max(0, int(getattr(args, "min_bytes", 0) or 0))
     max_bytes = max(0, int(getattr(args, "max_bytes", 0) or 0))
+    only_usable = bool(getattr(args, "only_usable", False))
+    backend = (getattr(args, "backend", "mlx") or "mlx").strip().lower()
+    query = _resolve_usable_query(args.query, filters, only_usable)
     has_size_filter = min_params > 0 or max_params > 0 or min_bytes > 0 or max_bytes > 0
-    # 启用参数量筛选时扩大单次扫描候选集，以便过滤后尽量填满当前页
-    fetch_cap = min(max(500, offset + limit + 1), 1000) if has_size_filter else min(offset + limit + 1, 520)
+    fetch_cap = _compute_fetch_cap(offset, limit, has_size_filter, only_usable, bool(filters))
 
     list_kwargs: Dict[str, Any] = {
         "search": query,
@@ -375,6 +459,9 @@ def cmd_search(args: argparse.Namespace) -> None:
     for m in models_iter:
         repo_id = getattr(m, "id", "") or ""
         tags = list(getattr(m, "tags", None) or [])
+        pipeline_tag = getattr(m, "pipeline_tag", None) or ""
+        if only_usable and not is_hf_model_usable(repo_id, pipeline_tag, tags, backend):
+            continue
         params_total, quant_bits, est_size_bytes = _estimate_model_size(
             repo_id, tags, getattr(m, "safetensors", None)
         )
@@ -407,7 +494,7 @@ def cmd_search(args: argparse.Namespace) -> None:
                 "author": m_author,
                 "downloads": int(getattr(m, "downloads", 0) or 0),
                 "likes": int(getattr(m, "likes", 0) or 0),
-                "pipeline_tag": getattr(m, "pipeline_tag", None) or "",
+                "pipeline_tag": pipeline_tag,
                 "tags": tags,
                 "last_modified": last_mod_str,
                 "gated": bool(getattr(m, "gated", False)),
@@ -427,6 +514,7 @@ def cmd_search(args: argparse.Namespace) -> None:
 
 def cmd_info(args: argparse.Namespace) -> None:
     HfApi, _ = import_hf_hub()
+    _configure_hf_http_timeout()
     endpoint, token = read_hf_config()
     api = HfApi(endpoint=endpoint, token=token)
     info = api.model_info(repo_id=args.repo_id, files_metadata=True)
@@ -498,6 +586,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--max-params", type=int, default=0, help="最大参数量（0 表示不限）")
     p_search.add_argument("--min-bytes", type=int, default=0, help="最小估算下载字节数（0 表示不限）")
     p_search.add_argument("--max-bytes", type=int, default=0, help="最大估算下载字节数（0 表示不限）")
+    p_search.add_argument("--only-usable", action="store_true", help="仅返回 TuneDesk 当前后端可直用模型")
+    p_search.add_argument("--backend", default="mlx", help="当前运行后端（mlx / torch）")
     p_search.set_defaults(func=cmd_search)
 
     p_info = sub.add_parser("info", help="查询模型元信息与大小")

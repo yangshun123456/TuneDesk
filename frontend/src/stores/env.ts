@@ -20,7 +20,6 @@ export const useEnvStore = defineStore('env', () => {
   const installingKB = ref(false)
   const downloadingKBModel = ref(false)
   const installingASR = ref(false)
-  const installingTTS = ref(false)
   const installingVLM = ref(false)
   const installingMLXAudio = ref(false)
   const installingQwenAudio = ref(false)
@@ -52,8 +51,6 @@ export const useEnvStore = defineStore('env', () => {
   const kbReady = computed(() => Boolean(status.value?.kb_venv_ready))
   const kbModelReady = computed(() => Boolean(status.value?.kb_model_ready))
   const asrReady = computed(() => Boolean(status.value?.asr_venv_ready))
-  const ttsReady = computed(() => Boolean(status.value?.tts_venv_ready))
-  const espeakFound = computed(() => Boolean(status.value?.espeak_found))
   const vlmReady = computed(() => Boolean(status.value?.vlm_venv_ready))
   const mlxAudioReady = computed(() => Boolean(status.value?.mlx_audio_venv_ready))
   const mlxAudioVersion = computed(() => status.value?.mlx_audio_version || '')
@@ -182,21 +179,6 @@ export const useEnvStore = defineStore('env', () => {
     }
   }
 
-  async function installTTS(pypiMirror = ''): Promise<boolean> {
-    installingTTS.value = true
-    clearError()
-    try {
-      await wailsApi.env.installTTS(pypiMirror)
-      await detect()
-      return true
-    } catch (err) {
-      error.value = new FrontendError(parseAppError(err))
-      return false
-    } finally {
-      installingTTS.value = false
-    }
-  }
-
   async function installVLM(pypiMirror = ''): Promise<boolean> {
     installingVLM.value = true
     clearError()
@@ -281,7 +263,6 @@ export const useEnvStore = defineStore('env', () => {
     installingKB,
     downloadingKBModel,
     installingASR,
-    installingTTS,
     installingVLM,
     installingMLXAudio,
     installingQwenAudio,
@@ -304,8 +285,6 @@ export const useEnvStore = defineStore('env', () => {
     kbReady,
     kbModelReady,
     asrReady,
-    ttsReady,
-    espeakFound,
     vlmReady,
     mlxAudioReady,
     mlxAudioVersion,
@@ -323,7 +302,6 @@ export const useEnvStore = defineStore('env', () => {
     installKB,
     downloadKBModel,
     installASR,
-    installTTS,
     installVLM,
     installMLXAudio,
     installQwenAudio,

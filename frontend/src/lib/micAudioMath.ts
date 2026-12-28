@@ -23,6 +23,64 @@ export function resampleTo16k(input: Float32Array, inputRate: number): Float32Ar
 }
 
 /**
+ * 创建带相位状态的 16kHz 线性流式重采样器，避免 Worklet 128 样本分片跨块漂移与跳变。
+ */
+export function createStreamingResampler16k(inputRate: number): {
+  push: (input: Float32Array) => Float32Array
+  flush: () => Float32Array
+} {
+  const ratio = inputRate > 0 ? inputRate / TARGET_SAMPLE_RATE : 1
+  let buf: Float32Array = new Float32Array(0)
+  let srcPos = 0
+
+  function push(input: Float32Array): Float32Array {
+    if (input.length === 0) return new Float32Array(0)
+    if (inputRate <= 0 || inputRate === TARGET_SAMPLE_RATE) {
+      return new Float32Array(input)
+    }
+    const merged = new Float32Array(buf.length + input.length)
+    merged.set(buf, 0)
+    merged.set(input, buf.length)
+    buf = merged
+
+    const out: number[] = []
+    while (Math.floor(srcPos) + 1 < buf.length) {
+      const left = Math.floor(srcPos)
+      const frac = srcPos - left
+      out.push(buf[left] * (1 - frac) + buf[left + 1] * frac)
+      srcPos += ratio
+    }
+    const drop = Math.min(Math.floor(srcPos), Math.max(0, buf.length - 1))
+    if (drop > 0) {
+      buf = buf.slice(drop)
+      srcPos -= drop
+    }
+    return Float32Array.from(out)
+  }
+
+  function flush(): Float32Array {
+    if (buf.length === 0 || inputRate <= 0 || inputRate === TARGET_SAMPLE_RATE) {
+      buf = new Float32Array(0)
+      srcPos = 0
+      return new Float32Array(0)
+    }
+    const out: number[] = []
+    while (srcPos < buf.length) {
+      const left = Math.floor(srcPos)
+      const right = Math.min(buf.length - 1, left + 1)
+      const frac = srcPos - left
+      out.push(buf[left] * (1 - frac) + buf[right] * frac)
+      srcPos += ratio
+    }
+    buf = new Float32Array(0)
+    srcPos = 0
+    return Float32Array.from(out)
+  }
+
+  return { push, flush }
+}
+
+/**
  * 将 [-1, 1] Float32 样本限幅并编码为小端 Int16 PCM 字节数组。
  */
 export function float32ToPCM16Bytes(samples: Float32Array): Uint8Array {

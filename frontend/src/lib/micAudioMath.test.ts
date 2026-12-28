@@ -6,6 +6,7 @@ import {
   bytesToBase64,
   calcRMS,
   createPCMChunker,
+  createStreamingResampler16k,
   float32ToPCM16Bytes,
   resampleTo16k,
 } from './micAudioMath.ts'
@@ -74,4 +75,41 @@ test('bytesToBase64 round-trips and calcRMS handles silence and square wave', ()
   assert.equal(calcRMS(new Float32Array(0)), 0)
   assert.equal(calcRMS(new Float32Array(128)), 0)
   assert.ok(Math.abs(calcRMS(new Float32Array([1, -1, 1, -1])) - 1) < 1e-6)
+})
+
+test('createStreamingResampler16k keeps exact length and continuity across 128-sample chunks', () => {
+  for (const rate of [48000, 44100]) {
+    const resampler = createStreamingResampler16k(rate)
+    const parts: Float32Array[] = []
+    for (let offset = 0; offset < rate; offset += 128) {
+      const len = Math.min(128, rate - offset)
+      const frame = new Float32Array(len)
+      for (let i = 0; i < len; i++) {
+        frame[i] = Math.sin((2 * Math.PI * 220 * (offset + i)) / rate)
+      }
+      parts.push(resampler.push(frame))
+    }
+    const tail = resampler.flush()
+    if (tail.length > 0) parts.push(tail)
+
+    const total = parts.reduce((acc, p) => acc + p.length, 0)
+    assert.ok(
+      Math.abs(total - 16000) <= 2,
+      `rate=${rate}: expected ~16000 samples over 1s, got ${total}`,
+    )
+
+    const merged = new Float32Array(total)
+    let pos = 0
+    for (const p of parts) {
+      merged.set(p, pos)
+      pos += p.length
+    }
+    const maxStep = (2 * Math.PI * 220) / 16000 * 1.15
+    for (let i = 1; i < merged.length; i++) {
+      assert.ok(
+        Math.abs(merged[i] - merged[i - 1]) <= maxStep,
+        `rate=${rate}: discontinuity at sample ${i}: ${merged[i - 1]} -> ${merged[i]}`,
+      )
+    }
+  }
 })

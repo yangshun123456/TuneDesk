@@ -382,3 +382,16 @@ func TestInspectModelDirQwenAudioWithoutRootTokenizer(t *testing.T) {
 		t.Fatalf("expected qwen2 manual import without root tokenizer to fail")
 	}
 }
+
+func TestInspectModelDirRejectsSubdirOnlySafetensors(t *testing.T) {
+	tmp := t.TempDir()
+
+	incompleteTTS := filepath.Join(tmp, "qwen3-tts-incomplete")
+	mustMkdirAll(t, filepath.Join(incompleteTTS, "speech_tokenizer"))
+	mustWriteFile(t, filepath.Join(incompleteTTS, "config.json"), []byte(`{"model_type":"qwen3_tts","tts_model_type":"base"}`))
+	mustWriteFile(t, filepath.Join(incompleteTTS, "speech_tokenizer", "model.safetensors"), make([]byte, 128))
+
+	if _, err := inspectModelDir(incompleteTTS, false); err == nil {
+		t.Fatal("expected incomplete qwen3_tts snapshot with only speech_tokenizer/model.safetensors to fail")
+	}
+}

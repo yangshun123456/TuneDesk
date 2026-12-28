@@ -821,6 +821,40 @@ func TestSearchHFPageFiltered_CategoryAndParamRange(t *testing.T) {
 			t.Errorf("expected args %q to contain %q", joined, want)
 		}
 	}
+
+	// 5. OnlyUsable 透传 --only-usable 与当前 backend
+	svc.backendFn = func() string { return "torch" }
+	_, err = svc.SearchHFPageFiltered(context.Background(), HFSearchOptions{
+		Category:   "automatic-speech-recognition",
+		OnlyUsable: true,
+		Page:       1,
+		PageSize:   20,
+	})
+	if err != nil {
+		t.Fatalf("SearchHFPageFiltered only_usable failed: %v", err)
+	}
+	joined = strings.Join(capturedArgs, " ")
+	for _, want := range []string{"--only-usable", "--backend torch"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected args %q to contain %q", joined, want)
+		}
+	}
+
+	// 6. 推荐预设包含 ASR 与 TTS 可直用模型
+	for _, b := range []string{"mlx", "torch"} {
+		var hasASR, hasTTS bool
+		for _, p := range PresetsForBackend(b) {
+			if p.Capability == CapabilityASR {
+				hasASR = true
+			}
+			if p.Capability == CapabilityTTS {
+				hasTTS = true
+			}
+		}
+		if !hasASR || !hasTTS {
+			t.Errorf("backend=%s presets should include ASR and TTS (hasASR=%v hasTTS=%v)", b, hasASR, hasTTS)
+		}
+	}
 }
 
 func TestStartDownload_CapsProgressAt99AndShowsVerifyHintBeforeFinalize(t *testing.T) {
@@ -1047,5 +1081,51 @@ func TestStartDownload_SurfacesSkippedReasonWhenModelUnrecognized(t *testing.T) 
 	}
 	if !strings.Contains(joinedLogs.String(), "GGUF") || !strings.Contains(joinedLogs.String(), "扫描跳过") {
 		t.Fatalf("expected task logs to include skip reason, got:\n%s", joinedLogs.String())
+	}
+}
+
+func TestSearchHFPageFiltered_TimesOutWithActionableError(t *testing.T) {
+	svc, paths, settings, _, _, _ := newTestFixture(t)
+	cfg, err := settings.Load()
+	if err != nil {
+		t.Fatalf("settings.Load: %v", err)
+	}
+	cfg.HFEndpoint = "https://hf-mirror.com"
+	if err := settings.Save(cfg); err != nil {
+		t.Fatalf("settings.Save: %v", err)
+	}
+
+	pyPath := filepath.Join(paths.MLXVenvDir, "bin", "python")
+	mustMkdirAll(t, filepath.Dir(pyPath))
+	mustWriteFile(t, pyPath, []byte("#!/bin/sh\n"))
+	if err := os.Chmod(pyPath, 0o755); err != nil {
+		t.Fatalf("chmod python: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(paths.ScriptsDir, "hf_helper.py"), []byte("# stub\n"))
+
+	svc.searchTimeout = 80 * time.Millisecond
+	svc.runProcessFn = func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	_, err = svc.SearchHFPageFiltered(context.Background(), HFSearchOptions{
+		Category:   "text-generation",
+		OnlyUsable: true,
+		Page:       1,
+		PageSize:   20,
+	})
+	if err == nil {
+		t.Fatal("expected timeout error, got nil")
+	}
+	var appErr errorsx.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected errorsx.AppError, got %T: %v", err, err)
+	}
+	if appErr.Code != errorsx.CodeNetworkTimeout {
+		t.Fatalf("code = %q, want %q (msg=%q)", appErr.Code, errorsx.CodeNetworkTimeout, appErr.UserMessage)
+	}
+	if !strings.Contains(appErr.UserMessage, "hf-mirror.com") {
+		t.Fatalf("expected endpoint in timeout message, got %q", appErr.UserMessage)
 	}
 }

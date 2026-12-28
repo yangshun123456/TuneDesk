@@ -89,20 +89,65 @@ func TestASRConcurrencyConflictAndCancel(t *testing.T) {
 	}
 }
 
+func TestTTSQwenOnlyRequiresLocalModel(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.PathsForHome(tmp)
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	envSvc := env.NewService(paths, nil, config.TokenStore{}, nil)
+	svc := NewService(paths, envSvc, nil)
+	svc.SetModelLookup(func(id string) (ModelRef, error) {
+		return ModelRef{}, errors.New("not found")
+	})
+
+	// 1) 未传 engine 且未传 model_id 时应默认走 qwen3-tts 并提示先下载选择本地 TTS 模型
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Text: "你好"}); err == nil || !strings.Contains(err.Error(), "Qwen3-TTS") {
+		t.Fatalf("expected empty model_id error mentioning Qwen3-TTS, got %v", err)
+	}
+
+	// 2) 显式传入 kokoro 引擎应被拒绝
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{Engine: "kokoro", Text: "你好"}); err == nil || !strings.Contains(err.Error(), "Kokoro") {
+		t.Fatalf("expected kokoro engine rejection, got %v", err)
+	}
+
+	// 3) 传入不存在的 model_id 应明确报错
+	if _, err := svc.Synthesize(context.Background(), TTSRequest{ModelID: "missing-tts", Text: "你好"}); err == nil || !strings.Contains(err.Error(), "未找到") {
+		t.Fatalf("expected missing model_id error, got %v", err)
+	}
+}
+
 func TestTTSSaveWAVCopyPathValidationAndDataURL(t *testing.T) {
 	tmp := t.TempDir()
 	paths := config.PathsForHome(tmp)
 	if err := config.EnsureDirs(paths); err != nil {
 		t.Fatal(err)
 	}
-	helperPath := filepath.Join(paths.ScriptsDir, "tts_helper.py")
-	if err := os.WriteFile(helperPath, []byte("# stub\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(paths.ScriptsDir, "qwen_audio_helper.py"), []byte("# stub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modelDir := filepath.Join(tmp, "qwen-tts-cv")
+	if err := os.MkdirAll(modelDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	envSvc := env.NewService(paths, nil, config.TokenStore{}, nil)
 	svc := NewService(paths, envSvc, nil)
-	svc.ttsPythonFn = func() string { return "/fake/python" }
+	svc.goos = "darwin"
+	svc.qwenAudioPythonFn = func() string { return "/fake/qwen-audio-py" }
+	svc.SetModelLookup(func(id string) (ModelRef, error) {
+		if id == "tts-cv" {
+			return ModelRef{
+				ID:           "tts-cv",
+				LocalPath:    modelDir,
+				ModelType:    "qwen3_tts",
+				Format:       "hf",
+				Capability:   "tts",
+				TTSModelType: "custom_voice",
+			}, nil
+		}
+		return ModelRef{}, errors.New("not found")
+	})
 	wavBytes := []byte("RIFF\x00\x00\x00\x00WAVEfmt ")
 	var capturedArgs []string
 	var capturedEnv []string
@@ -123,15 +168,15 @@ func TestTTSSaveWAVCopyPathValidationAndDataURL(t *testing.T) {
 		if err := os.WriteFile(outPath, wavBytes, 0o644); err != nil {
 			return err
 		}
-		onLine("stdout", `{"event":"done","output_path":"`+strings.ReplaceAll(outPath, `\`, `\\`)+`","sample_rate":24000,"duration_sec":1.2,"samples":28800}`)
+		onLine("stdout", `{"event":"done","output_path":"`+strings.ReplaceAll(outPath, `\`, `\\`)+`","sample_rate":24000,"duration_sec":1.2,"device_used":"cpu"}`)
 		return nil
 	}
 
 	res, err := svc.Synthesize(context.Background(), TTSRequest{
-		Text:  "-10度也要播报",
-		Voice: "zf_xiaobei",
-		Lang:  "z",
-		Speed: 1.0,
+		ModelID: "tts-cv",
+		Text:    "-10度也要播报",
+		Voice:   "Vivian",
+		Lang:    "Chinese",
 	})
 	if err != nil {
 		t.Fatalf("Synthesize failed: %v", err)
@@ -145,14 +190,8 @@ func TestTTSSaveWAVCopyPathValidationAndDataURL(t *testing.T) {
 	if !foundTextFlag {
 		t.Fatalf("expected --text=<val> to protect leading dash, got args=%v", capturedArgs)
 	}
-	foundHFHome := false
-	for _, e := range capturedEnv {
-		if e == "HF_HOME="+paths.TTSModelsDir {
-			foundHFHome = true
-		}
-	}
-	if !foundHFHome {
-		t.Fatalf("expected HF_HOME=%s in TTS env", paths.TTSModelsDir)
+	if !slices.Contains(capturedEnv, "HF_HUB_OFFLINE=1") {
+		t.Fatalf("expected HF_HUB_OFFLINE=1 in Qwen TTS env, got %v", capturedEnv)
 	}
 	wantPrefix := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wavBytes)
 	if res.AudioDataURL != wantPrefix {

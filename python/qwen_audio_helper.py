@@ -547,7 +547,9 @@ def run_asr_stream(
         if model is None:
             raise RuntimeError(translate_runtime_error(last_exc or RuntimeError("未知 ASR 加载错误")))
 
-        def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+        first_infer_done = False
+
+        def _run_torch(pcm_bytes: bytes) -> Tuple[str, str]:
             with core.write_pcm16_wav(pcm_bytes, sample_rate=core.SAMPLE_RATE) as wav_path:
                 raw_out = model.transcribe(audio=wav_path, language=lang_arg)
                 item = raw_out[0] if isinstance(raw_out, (list, tuple)) and raw_out else raw_out
@@ -555,12 +557,36 @@ def run_asr_stream(
                 detected = str(getattr(item, "language", "") or (lang_arg or "")).strip()
                 return text, detected
 
+        def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+            nonlocal model, device_used, first_infer_done
+            try:
+                res = _run_torch(pcm_bytes)
+                first_infer_done = True
+                return res
+            except Exception as exc:
+                if not first_infer_done and dev_key == "auto" and device_used != "cpu":
+                    emit_fn({
+                        "event": "warning",
+                        "message": f"{device_used.upper()} 首次推理失败（{translate_runtime_error(exc)}），已自动回退到 CPU 模式继续实时转写。",
+                    })
+                    load_kwargs: Dict[str, Any] = {"device_map": "cpu"}
+                    dt = _torch_dtype(torch_mod, "cpu")
+                    if dt is not None:
+                        load_kwargs["dtype"] = dt
+                    model = qwen_asr_cls.from_pretrained(str(mpath), **load_kwargs)
+                    device_used = "cpu"
+                    res = _run_torch(pcm_bytes)
+                    first_infer_done = True
+                    return res
+                raise
+
     emit_fn({"event": "ready", "device_used": device_used})
     return core.run_stream_loop(
         stdin_iter if stdin_iter is not None else sys.stdin,
         _transcribe_pcm,
         emit_fn,
         device_used=device_used,
+        device_used_fn=lambda: device_used,
         partial_interval_ms=int(partial_interval_ms),
         rms_threshold=float(vad_threshold),
     )

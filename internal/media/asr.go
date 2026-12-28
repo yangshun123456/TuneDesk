@@ -43,15 +43,17 @@ type ASRSegment struct {
 	Text  string  `json:"text"`
 }
 
-// ASREvent 描述实时推送给前端的转写进度、告警与分段事件。
+// ASREvent 描述实时推送给前端的转写进度、告警、草稿与分段事件。
 type ASREvent struct {
-	Event      string  `json:"event"`
-	Message    string  `json:"message,omitempty"`
-	Start      float64 `json:"start,omitempty"`
-	End        float64 `json:"end,omitempty"`
-	Text       string  `json:"text,omitempty"`
-	Language   string  `json:"language,omitempty"`
-	DeviceUsed string  `json:"device_used,omitempty"`
+	Event         string  `json:"event"`
+	Message       string  `json:"message,omitempty"`
+	Start         float64 `json:"start,omitempty"`
+	End           float64 `json:"end,omitempty"`
+	Text          string  `json:"text,omitempty"`
+	Language      string  `json:"language,omitempty"`
+	DeviceUsed    string  `json:"device_used,omitempty"`
+	IsFinal       bool    `json:"is_final,omitempty"`
+	HasTimestamps bool    `json:"has_timestamps,omitempty"`
 }
 
 // ASRResult 描述一次转写完成后的汇总结果。
@@ -308,11 +310,15 @@ func (s *Service) Transcribe(ctx context.Context, req ASRRequest, onEvent func(A
 	return result, nil
 }
 
-// StopASR 取消当前运行中的语音转写任务。
+// StopASR 取消当前运行中的语音转写任务（含实时麦克风流式会话）。
 func (s *Service) StopASR() {
 	s.mu.Lock()
 	cancel := s.asrCancel
+	stream := s.asrStream
 	s.mu.Unlock()
+	if stream != nil {
+		stream.forceCloseStdin()
+	}
 	if cancel != nil {
 		cancel()
 	}

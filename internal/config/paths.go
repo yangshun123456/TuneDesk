@@ -28,8 +28,6 @@ type Paths struct {
 	GGUFToolsDir        string `json:"gguf_tools_dir"`
 	ASRVenvDir          string `json:"asr_venv_dir"`
 	ASRModelsDir        string `json:"asr_models_dir"`
-	TTSVenvDir          string `json:"tts_venv_dir"`
-	TTSModelsDir        string `json:"tts_models_dir"`
 	TTSOutputsDir       string `json:"tts_outputs_dir"`
 	VLMVenvDir          string `json:"vlm_venv_dir"`
 	MLXAudioVenvDir     string `json:"mlx_audio_venv_dir"`
@@ -86,8 +84,6 @@ func PathsForPlatform(goos, home, localAppData, hfHome string) Paths {
 		GGUFToolsDir:        joinForOS(goos, runtimeDir, "gguf-tools"),
 		ASRVenvDir:          joinForOS(goos, runtimeDir, "asr-venv"),
 		ASRModelsDir:        joinForOS(goos, runtimeDir, "asr-models"),
-		TTSVenvDir:          joinForOS(goos, runtimeDir, "tts-venv"),
-		TTSModelsDir:        joinForOS(goos, runtimeDir, "tts-models"),
 		TTSOutputsDir:       joinForOS(goos, defaultArtifactsDir, "tts"),
 		VLMVenvDir:          joinForOS(goos, runtimeDir, "vlm-venv"),
 		MLXAudioVenvDir:     joinForOS(goos, runtimeDir, "mlx-audio-venv"),
@@ -245,8 +241,8 @@ func IsSameOrAncestorForOS(goos, candidate, target string) bool {
 }
 
 // EnsureDirs 创建应用运行所需的基础目录。
-// 不预先创建 mlx-venv、gguf-venv、kb-venv、torch-venv、asr-venv、tts-venv、vlm-venv、mlx-audio-venv、qwen-audio-venv 与 gguf-tools 空目录，避免干扰 uv venv 创建与就绪检测；
-// KBModelsDir / ASRModelsDir / TTSModelsDir 的父目录 runtime 由本函数确保存在，模型目录在下载时按需创建。
+// 不预先创建 mlx-venv、gguf-venv、kb-venv、torch-venv、asr-venv、vlm-venv、mlx-audio-venv、qwen-audio-venv 与 gguf-tools 空目录，避免干扰 uv venv 创建与就绪检测；
+// KBModelsDir / ASRModelsDir 的父目录 runtime 由本函数确保存在，模型目录在下载时按需创建。
 func EnsureDirs(p Paths) error {
 	dirs := []string{
 		p.AppSupportDir,

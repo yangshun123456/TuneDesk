@@ -270,8 +270,161 @@ class TestASRStreamCore(unittest.TestCase):
         self.assertTrue(captured_path)
         self.assertFalse(os.path.exists(captured_path))
 
+    def test_stream_core_first_warning_not_suppressed_at_low_monotonic(self) -> None:
+        from unittest import mock
+
+        events: list[dict] = []
+        lines = [_audio_cmd(_pcm_chunk(300, 6000)), _audio_cmd(_pcm_chunk(1000, 0)), _stop_cmd()]
+        with mock.patch.object(self.core.time, "monotonic", return_value=0.5):
+            def fail_tx(pcm: bytes):
+                raise RuntimeError("boom")
+
+            self.core.run_stream_loop(iter(lines), fail_tx, events.append, partial_interval_ms=5000)
+        self.assertTrue(any(e.get("event") == "warning" for e in events))
+
+    def test_stream_core_skips_stale_partial_when_stopping(self) -> None:
+        events: list[dict] = []
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        calls = 0
+        q: queue.Queue[str | None] = queue.Queue()
+
+        def line_iter() -> Iterator[str]:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                yield item
+
+        def fake_tx(pcm: bytes):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_entered.set()
+                release_first.wait(timeout=3.0)
+                return ("草稿1", "zh")
+            return ("不应执行的过期草稿", "zh")
+
+        t = threading.Thread(
+            target=lambda: self.core.run_stream_loop(line_iter(), fake_tx, events.append, partial_interval_ms=200),
+            daemon=True,
+        )
+        t.start()
+        q.put(_audio_cmd(_pcm_chunk(300, 6000)))
+        self.assertTrue(first_entered.wait(timeout=2.0))
+        # 再推入 partial 触发音频，但紧接着 send stop 且 finalize_queue 为空时（假设短于 min_speech 或已被清空）
+        # 这里用 300ms 语音触发 partial，再直接用 150ms 短静音 + stop 会让整句进 finalize；
+        # 因此先用 900ms 静音结束前句，再只 push 一段 100ms 噪声？改用 min_speech_ms=500：
+        q.put(_audio_cmd(_pcm_chunk(300, 6000)))
+        q.put(_stop_cmd())
+        q.put(None)
+        threading.Event().wait(0.08)
+        release_first.set()
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        # 应只跑 first partial + final segment（2 次）；不能在 stopping=True 后多跑过期 partial（3 次）
+        self.assertEqual(calls, 2)
+
 
 class TestASRStreamHelpers(unittest.TestCase):
+    def test_asr_helper_stream_first_infer_cuda_fallback(self) -> None:
+        asr_mod = _load_module("asr_helper_stream_fallback_mod", "asr_helper.py")
+        events: list[dict] = []
+        created: list[str] = []
+
+        class FakeSeg:
+            text = "回退成功"
+
+        class FakeInfo:
+            language = "zh"
+
+        class FakeWhisperModel:
+            def __init__(self, model_name, device="cpu", compute_type="int8", **kwargs):
+                self.device = device
+                created.append(device)
+
+            def transcribe(self, audio_path, language=None, vad_filter=False, **kwargs):
+                if self.device == "cuda":
+                    raise RuntimeError("Could not locate cudnn_ops64_9.dll")
+                return [FakeSeg()], FakeInfo()
+
+        lines = [_audio_cmd(_pcm_chunk(400, 6000)), _audio_cmd(_pcm_chunk(1000, 0)), _stop_cmd()]
+        res = asr_mod.run_stream(
+            model_name="small",
+            language="auto",
+            device="auto",
+            cache_dir="",
+            model_cls=FakeWhisperModel,
+            stdin_iter=iter(lines),
+            emit_fn=events.append,
+        )
+        self.assertEqual(created, ["cuda", "cpu"])
+        self.assertTrue(any(e["event"] == "warning" and "CPU" in e["message"] for e in events))
+        self.assertEqual(res["device_used"], "cpu")
+        self.assertEqual(res["text"], "回退成功")
+
+    def test_qwen_audio_helper_stream_torch_first_infer_fallback(self) -> None:
+        qwen_mod = _load_module("qwen_audio_stream_fallback_mod", "qwen_audio_helper.py")
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text('{"model_type":"qwen3_asr"}', encoding="utf-8")
+            events: list[dict] = []
+            loaded_devs: list[str] = []
+
+            class FakeItem:
+                text = "Qwen回退成功"
+                language = "Chinese"
+
+            class FakeTorchModel:
+                def __init__(self, dev: str) -> None:
+                    self.dev = dev
+
+                def transcribe(self, audio="", language=None):
+                    if self.dev == "cuda":
+                        raise RuntimeError("CUDA error: no kernel image is available")
+                    return [FakeItem()]
+
+            class FakeQwenASRCls:
+                @staticmethod
+                def from_pretrained(model_dir: str, device_map="cpu", **kwargs):
+                    loaded_devs.append(device_map)
+                    return FakeTorchModel(device_map)
+
+            class FakeCUDA:
+                @staticmethod
+                def is_available() -> bool:
+                    return True
+
+            class FakeMPS:
+                @staticmethod
+                def is_available() -> bool:
+                    return False
+
+            class FakeBackends:
+                mps = FakeMPS()
+
+            class FakeTorch:
+                cuda = FakeCUDA()
+                backends = FakeBackends()
+                float32 = "float32"
+                bfloat16 = "bfloat16"
+
+            lines = [_audio_cmd(_pcm_chunk(400, 6000)), _audio_cmd(_pcm_chunk(1000, 0)), _stop_cmd()]
+            res = qwen_mod.run_asr_stream(
+                backend="torch",
+                model_dir=tmp,
+                language="auto",
+                device="auto",
+                torch_mod=FakeTorch(),
+                qwen_asr_cls=FakeQwenASRCls,
+                stdin_iter=iter(lines),
+                emit_fn=events.append,
+            )
+            self.assertEqual(loaded_devs, ["cuda", "cpu"])
+            self.assertTrue(any(e["event"] == "warning" and "CPU" in e["message"] for e in events))
+            self.assertEqual(res["device_used"], "cpu")
+            self.assertEqual(res["text"], "Qwen回退成功")
     def test_asr_helper_stream_ready_partial_segment_done(self) -> None:
         asr_mod = _load_module("asr_helper_stream_test_mod", "asr_helper.py")
         events: list[dict] = []

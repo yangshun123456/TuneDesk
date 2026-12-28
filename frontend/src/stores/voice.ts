@@ -3,7 +3,6 @@ import { ref } from 'vue'
 import {
   EVENTS,
   FrontendError,
-  isWailsAvailable,
   onEvent,
   parseAppError,
   wailsApi,
@@ -11,50 +10,64 @@ import {
   type ASRRequest,
   type ASRResult,
   type ASRSegment,
+  type ASRStreamRequest,
   type TTSRequest,
   type TTSResult,
-  type TTSVoice,
 } from '@/lib/wails'
 
-const DEFAULT_VOICES: TTSVoice[] = [
-  { id: 'zf_xiaobei', label: '晓贝（中文女声）', lang: 'z' },
-  { id: 'zf_xiaoni', label: '晓妮（中文女声）', lang: 'z' },
-  { id: 'zm_yunjian', label: '云健（中文男声）', lang: 'z' },
-  { id: 'zm_yunxi', label: '云希（中文男声）', lang: 'z' },
-  { id: 'af_heart', label: 'Heart（美式女声）', lang: 'a' },
-  { id: 'am_adam', label: 'Adam（美式男声）', lang: 'a' },
-  { id: 'bf_emma', label: 'Emma（英式女声）', lang: 'b' },
-  { id: 'bm_george', label: 'George（英式男声）', lang: 'b' },
-]
+export type ASRStreamState = 'idle' | 'loading' | 'listening' | 'stopping'
 
 export const useVoiceStore = defineStore('voice', () => {
   // ASR 状态
   const asrRunning = ref(false)
+  const asrStreamState = ref<ASRStreamState>('idle')
   const asrProgress = ref('')
   const asrWarning = ref('')
   const asrSegments = ref<ASRSegment[]>([])
+  const asrPartialText = ref('')
+  const asrMicLevel = ref(0)
   const asrResult = ref<ASRResult | null>(null)
   const asrHasTimestamps = ref(true)
   const asrError = ref<FrontendError | null>(null)
 
   // TTS 状态
-  const voices = ref<TTSVoice[]>(DEFAULT_VOICES)
   const ttsRunning = ref(false)
   const ttsResult = ref<TTSResult | null>(null)
   const ttsWarning = ref('')
   const ttsError = ref<FrontendError | null>(null)
 
   let unsubASR: (() => void) | null = null
+  let streamCanceledByUser = false
+  let streamSeq = 0
+  let activeStreamSeq = 0
+
+  function resetStreamState(): void {
+    asrStreamState.value = 'idle'
+    asrRunning.value = false
+    asrPartialText.value = ''
+    asrMicLevel.value = 0
+    asrProgress.value = ''
+  }
 
   function init(): void {
     if (!unsubASR) {
       unsubASR = onEvent<ASREventPayload>(EVENTS.MEDIA_ASR_EVENT, (ev) => {
         if (!ev) return
-        if (ev.event === 'progress') {
+        if (ev.event === 'ready') {
+          if (asrStreamState.value === 'loading' && !streamCanceledByUser) {
+            asrStreamState.value = 'listening'
+            asrProgress.value = ''
+          }
+        } else if (ev.event === 'progress') {
           asrProgress.value = ev.message || ''
         } else if (ev.event === 'warning') {
           asrWarning.value = ev.message || ''
+        } else if (ev.event === 'partial') {
+          if (asrStreamState.value === 'listening' || asrStreamState.value === 'stopping') {
+            asrPartialText.value = ev.text || ''
+          }
         } else if (ev.event === 'segment') {
+          asrPartialText.value = ''
           asrSegments.value = [
             ...asrSegments.value,
             {
@@ -63,11 +76,17 @@ export const useVoiceStore = defineStore('voice', () => {
               text: ev.text || '',
             },
           ]
+        } else if (ev.event === 'error') {
+          if (!streamCanceledByUser && ev.message) {
+            asrError.value = new FrontendError({
+              code: 'asr_stream_error',
+              user_message: ev.message,
+              raw_detail: ev.message,
+            })
+          }
+          resetStreamState()
         }
       })
-    }
-    if (isWailsAvailable()) {
-      void loadVoices()
     }
   }
 
@@ -78,24 +97,13 @@ export const useVoiceStore = defineStore('voice', () => {
     }
   }
 
-  async function loadVoices(): Promise<void> {
-    if (!isWailsAvailable()) return
-    try {
-      const list = await wailsApi.media.listVoices()
-      if (Array.isArray(list) && list.length > 0) {
-        voices.value = list
-      }
-    } catch {
-      // 回退默认内置音色列表
-    }
-  }
-
   async function transcribe(req: ASRRequest): Promise<ASRResult | null> {
     asrRunning.value = true
     asrError.value = null
     asrWarning.value = ''
     asrProgress.value = '正在准备转写任务...'
     asrSegments.value = []
+    asrPartialText.value = ''
     asrResult.value = null
     asrHasTimestamps.value = true
     try {
@@ -116,6 +124,111 @@ export const useVoiceStore = defineStore('voice', () => {
       return null
     } finally {
       asrRunning.value = false
+    }
+  }
+
+  async function startASRStream(req: ASRStreamRequest): Promise<boolean> {
+    const seq = ++streamSeq
+    activeStreamSeq = seq
+    streamCanceledByUser = false
+    asrRunning.value = true
+    asrStreamState.value = 'loading'
+    asrError.value = null
+    asrWarning.value = ''
+    asrProgress.value = '模型加载中，就绪后自动开始收音…'
+    asrSegments.value = []
+    asrPartialText.value = ''
+    asrMicLevel.value = 0
+    asrResult.value = null
+    asrHasTimestamps.value = true
+    try {
+      await wailsApi.media.startASRStream(req)
+      if (seq !== activeStreamSeq || streamCanceledByUser) {
+        try {
+          await wailsApi.media.stopASR()
+        } catch {
+          // 忽略竞态取消异常
+        }
+        return false
+      }
+      return true
+    } catch (err) {
+      if (seq !== activeStreamSeq) return false
+      const fe = new FrontendError(parseAppError(err))
+      if (!streamCanceledByUser && fe.code !== 'canceled') {
+        asrError.value = fe
+      }
+      resetStreamState()
+      return false
+    }
+  }
+
+  async function pushASRChunk(pcmBase64: string): Promise<void> {
+    if (asrStreamState.value !== 'listening') return
+    try {
+      await wailsApi.media.pushASRChunk(pcmBase64)
+    } catch (err) {
+      const fe = new FrontendError(parseAppError(err))
+      if (fe.code === 'asr_stream_stopping' || fe.code === 'asr_stream_closed') {
+        return
+      }
+      if (!streamCanceledByUser) {
+        asrError.value = fe
+      }
+    }
+  }
+
+  async function stopASRStream(): Promise<ASRResult | null> {
+    activeStreamSeq = 0
+    if (asrStreamState.value === 'idle') return null
+    if (asrStreamState.value === 'loading') {
+      streamCanceledByUser = true
+      asrStreamState.value = 'stopping'
+      try {
+        await wailsApi.media.stopASR()
+      } catch {
+        // 忽略加载期取消异常
+      } finally {
+        resetStreamState()
+      }
+      return null
+    }
+
+    asrStreamState.value = 'stopping'
+    asrProgress.value = '正在排空尾句并生成字幕…'
+    try {
+      const res = await wailsApi.media.stopASRStream()
+      asrResult.value = res
+      asrHasTimestamps.value = true
+      if (Array.isArray(res.segments) && res.segments.length > 0) {
+        asrSegments.value = res.segments
+      }
+      return res
+    } catch (err) {
+      const fe = new FrontendError(parseAppError(err))
+      if (
+        !streamCanceledByUser &&
+        fe.code !== 'canceled' &&
+        fe.code !== 'asr_stream_closed' &&
+        fe.code !== 'asr_stream_stopping'
+      ) {
+        asrError.value = fe
+      }
+      return null
+    } finally {
+      resetStreamState()
+    }
+  }
+
+  async function cancelASRStreamImmediate(): Promise<void> {
+    activeStreamSeq = 0
+    streamCanceledByUser = true
+    try {
+      await wailsApi.media.stopASR()
+    } catch {
+      // 忽略快速取消异常
+    } finally {
+      resetStreamState()
     }
   }
 
@@ -167,21 +280,26 @@ export const useVoiceStore = defineStore('voice', () => {
 
   return {
     asrRunning,
+    asrStreamState,
     asrProgress,
     asrWarning,
     asrSegments,
+    asrPartialText,
+    asrMicLevel,
     asrResult,
     asrHasTimestamps,
     asrError,
-    voices,
     ttsRunning,
     ttsResult,
     ttsWarning,
     ttsError,
     init,
     dispose,
-    loadVoices,
     transcribe,
+    startASRStream,
+    pushASRChunk,
+    stopASRStream,
+    cancelASRStreamImmediate,
     stopASR,
     synthesize,
     stopTTS,

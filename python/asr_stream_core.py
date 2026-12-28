@@ -116,6 +116,7 @@ def run_stream_loop(
     emit_fn: Callable[[Dict[str, Any]], None],
     *,
     device_used: str = "cpu",
+    device_used_fn: Optional[Callable[[], str]] = None,
     partial_interval_ms: int = 800,
     rms_threshold: float = DEFAULT_RMS_THRESHOLD,
     min_speech_ms: int = DEFAULT_MIN_SPEECH_MS,
@@ -133,7 +134,9 @@ def run_stream_loop(
     queue_limit = max(1, int(max_finalize_queue))
 
     emit_lock = threading.Lock()
+    warn_lock = threading.Lock()
     warn_times: Dict[str, float] = {}
+    stats_lock = threading.Lock()
 
     def safe_emit(payload: Dict[str, Any]) -> None:
         with emit_lock:
@@ -141,10 +144,12 @@ def run_stream_loop(
 
     def emit_throttled_warning(key: str, message: str) -> None:
         now = time.monotonic()
-        last = warn_times.get(key, 0.0)
-        if now - last >= _WARNING_THROTTLE_S:
+        with warn_lock:
+            last = warn_times.get(key)
+            if last is not None and now - last < _WARNING_THROTTLE_S:
+                return
             warn_times[key] = now
-            safe_emit({"event": "warning", "message": message})
+        safe_emit({"event": "warning", "message": message})
 
     cond = threading.Condition()
     finalize_queue: Deque[_Utterance] = collections.deque()
@@ -201,7 +206,8 @@ def run_stream_loop(
             for raw_line in stdin_iter:
                 cmd, pcm, err_msg = _decode_audio_frame(raw_line)
                 if err_msg:
-                    safe_emit({"event": "warning", "message": err_msg})
+                    warn_key = "invalid:" + err_msg.split("（", 1)[0].split("：", 1)[0]
+                    emit_throttled_warning(warn_key, err_msg)
                     continue
                 if cmd == "noop":
                     continue
@@ -210,8 +216,9 @@ def run_stream_loop(
 
                 assert pcm is not None
                 n_samples = len(pcm) // BYTES_PER_SAMPLE
-                chunk_start = total_samples
-                total_samples += n_samples
+                with stats_lock:
+                    chunk_start = total_samples
+                    total_samples += n_samples
                 is_speech = calc_pcm16_rms(pcm) >= rms_threshold
 
                 if not in_speech:
@@ -273,7 +280,7 @@ def run_stream_loop(
             if finalize_queue:
                 task_kind = "final"
                 task_item = finalize_queue.popleft()
-            elif latest_partial is not None:
+            elif latest_partial is not None and not stopping:
                 task_kind = "partial"
                 task_item = latest_partial
                 latest_partial = None
@@ -309,13 +316,14 @@ def run_stream_loop(
                 safe_emit({"event": "partial", "start": start_sec, "end": end_sec, "text": cleaned})
 
     reader_thread.join(timeout=2.0)
-    duration_sec = round(total_samples / SAMPLE_RATE, 3)
+    with stats_lock:
+        duration_sec = round(total_samples / SAMPLE_RATE, 3)
     result = {
         "event": "done",
         "text": " ".join(text_parts).strip(),
         "language": detected_lang,
         "duration_sec": duration_sec,
-        "device_used": device_used,
+        "device_used": device_used_fn() if device_used_fn is not None else device_used,
         "has_timestamps": True,
         "segments": segments,
     }

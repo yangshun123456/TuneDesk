@@ -744,16 +744,6 @@ func (a *App) EnvInstallASR(pypiMirror string) error {
 	return rpcError(a.env.EnsureASRVenv(a.opContext(), pypiMirror, nil))
 }
 
-// EnvInstallTTS 创建独立语音合成虚拟环境（Kokoro 中英文）。
-func (a *App) EnvInstallTTS(pypiMirror string) error {
-	done, err := a.beginOp()
-	if err != nil {
-		return err
-	}
-	defer done()
-	return rpcError(a.env.EnsureTTSVenv(a.opContext(), pypiMirror, nil))
-}
-
 // EnvInstallVLM 在 macOS 创建独立识图虚拟环境（mlx-vlm）。
 func (a *App) EnvInstallVLM(pypiMirror string) error {
 	done, err := a.beginOp()
@@ -827,6 +817,39 @@ func (a *App) ASRStop() {
 	}
 }
 
+// ASRStartStream 启动本地实时麦克风流式转写会话，通过 media:asr_event 推送 ready / partial / segment / done / error。
+func (a *App) ASRStartStream(req media.ASRStreamRequest) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.media.StartASRStream(a.opContext(), req, func(ev media.ASREvent) {
+		a.emit(eventMediaASREvent, ev)
+	}))
+}
+
+// ASRPushAudioChunk 向活跃的实时流式转写会话推送一帧 16kHz 单声道 PCM16 base64 音频。
+func (a *App) ASRPushAudioChunk(pcmBase64 string) error {
+	done, err := a.beginOp()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return rpcError(a.media.PushASRStreamChunk(pcmBase64))
+}
+
+// ASRStopStream 停止当前实时流式转写会话，排空尾句后返回汇总转写结果与 SRT 字幕。
+func (a *App) ASRStopStream() (media.ASRResult, error) {
+	done, err := a.beginOp()
+	if err != nil {
+		return media.ASRResult{}, err
+	}
+	defer done()
+	res, err := a.media.StopASRStream()
+	return res, rpcError(err)
+}
+
 // TTSSynthesize 执行本地文字转语音并返回 WAV 路径与试听 Data URL。
 func (a *App) TTSSynthesize(req media.TTSRequest) (media.TTSResult, error) {
 	done, err := a.beginOp()
@@ -863,11 +886,6 @@ func (a *App) ASRSaveText(destPath string, content string) error {
 	}
 	defer done()
 	return rpcError(media.SaveTranscriptFile(destPath, content))
-}
-
-// TTSListVoices 返回支持的全部 Kokoro 中英文音色列表。
-func (a *App) TTSListVoices() []media.TTSVoice {
-	return media.ListVoices()
 }
 
 // DialogPickAudioFile 打开原生文件选择框并筛选常见音频文件。

@@ -549,7 +549,7 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 				hasConfig = true
 				configPath = resolved
 			}
-			if strings.HasSuffix(lowerName, ".safetensors") && stat.Size() > 0 {
+			if isRoot && strings.HasSuffix(lowerName, ".safetensors") && stat.Size() > 0 {
 				hasSafetensors = true
 			}
 			if strings.HasSuffix(lowerName, ".gguf") && stat.Size() > 0 {
@@ -597,7 +597,7 @@ func inspectModelDir(dirPath string, requireTokenizer bool) (modelInspection, er
 		return modelInspection{}, err
 	}
 	if !hasSafetensors {
-		return modelInspection{}, errors.New("缺少非空的 *.safetensors 权重文件" + formatHint())
+		return modelInspection{}, errors.New("根目录缺少非空的 *.safetensors 权重文件" + formatHint())
 	}
 	if requireTokenizer && !hasTokenizer && !isQwenAudioModelType(parsedCfg.ModelType) {
 		return modelInspection{}, errors.New("缺少 tokenizer 文件（tokenizer.json / tokenizer.model / tokenizer_config.json / vocab.json）")

@@ -49,12 +49,6 @@ func TestPathsForPlatformWindows(t *testing.T) {
 	if p.ASRModelsDir != wantSupport+`\runtime\asr-models` {
 		t.Fatalf("ASRModelsDir = %q", p.ASRModelsDir)
 	}
-	if p.TTSVenvDir != wantSupport+`\runtime\tts-venv` {
-		t.Fatalf("TTSVenvDir = %q", p.TTSVenvDir)
-	}
-	if p.TTSModelsDir != wantSupport+`\runtime\tts-models` {
-		t.Fatalf("TTSModelsDir = %q", p.TTSModelsDir)
-	}
 	if p.TTSOutputsDir != wantSupport+`\artifacts\tts` {
 		t.Fatalf("TTSOutputsDir = %q", p.TTSOutputsDir)
 	}
@@ -129,7 +123,7 @@ func TestPathsForPlatformDarwin(t *testing.T) {
 	if err := EnsureDirs(tp); err != nil {
 		t.Fatalf("EnsureDirs failed: %v", err)
 	}
-	for _, dir := range []string{tp.TorchVenvDir, tp.GGUFToolsDir, tp.ASRVenvDir, tp.TTSVenvDir, tp.VLMVenvDir, tp.MLXAudioVenvDir, tp.QwenAudioVenvDir} {
+	for _, dir := range []string{tp.TorchVenvDir, tp.GGUFToolsDir, tp.ASRVenvDir, tp.VLMVenvDir, tp.MLXAudioVenvDir, tp.QwenAudioVenvDir} {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected dir %q not to be pre-created, err=%v", dir, err)
 		}

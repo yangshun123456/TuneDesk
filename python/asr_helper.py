@@ -279,8 +279,9 @@ def run_stream(
 
     core = _load_stream_core()
     lang_arg = None if lang_key == "auto" else lang_key
+    first_infer_done = False
 
-    def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+    def _run_model(pcm_bytes: bytes) -> Tuple[str, str]:
         with core.write_pcm16_wav(pcm_bytes, sample_rate=core.SAMPLE_RATE) as wav_path:
             seg_iter, info = model.transcribe(wav_path, language=lang_arg, vad_filter=False)
             parts: List[str] = []
@@ -291,12 +292,33 @@ def run_stream(
             detected = str(getattr(info, "language", "") or (lang_key if lang_key != "auto" else "")).strip()
             return " ".join(parts).strip(), detected
 
+    def _transcribe_pcm(pcm_bytes: bytes) -> Tuple[str, str]:
+        nonlocal model, device_used, compute_type, first_infer_done
+        try:
+            res = _run_model(pcm_bytes)
+            first_infer_done = True
+            return res
+        except Exception as exc:
+            if not first_infer_done and dev_key == "auto" and device_used == "cuda" and _is_cuda_error(exc):
+                emit_fn({
+                    "event": "warning",
+                    "message": f"CUDA 首次推理不可用或缺少 cudnn/cublas 动态库（{exc}），已自动回退到 CPU (int8) 模式继续实时转写。",
+                })
+                device_used = "cpu"
+                compute_type = "int8"
+                model = _load(device_used, compute_type)
+                res = _run_model(pcm_bytes)
+                first_infer_done = True
+                return res
+            raise
+
     emit_fn({"event": "ready", "device_used": device_used})
     return core.run_stream_loop(
         stdin_iter if stdin_iter is not None else sys.stdin,
         _transcribe_pcm,
         emit_fn,
         device_used=device_used,
+        device_used_fn=lambda: device_used,
         partial_interval_ms=int(partial_interval_ms),
         rms_threshold=float(vad_threshold),
     )

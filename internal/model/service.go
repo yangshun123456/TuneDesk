@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	defaultSearchLimit  = 20
-	maxSearchLimit      = 100
-	maxCapturedErrLines = 80
-	gibBytes            = 1024.0 * 1024.0 * 1024.0
+	defaultSearchLimit   = 20
+	maxSearchLimit       = 100
+	defaultSearchTimeout = 25 * time.Second
+	maxCapturedErrLines  = 80
+	gibBytes             = 1024.0 * 1024.0 * 1024.0
 )
 
 // HFModelItem 描述 Hugging Face Hub 搜索返回的模型摘要。
@@ -54,9 +55,10 @@ type HFSearchOptions struct {
 	Category  string `json:"category"` // "" 保持旧默认；"all" 不限类别；其他为 HF pipeline_tag
 	MinParams int64  `json:"min_params"`
 	MaxParams int64  `json:"max_params"`
-	MinBytes  int64  `json:"min_bytes"`
-	MaxBytes  int64  `json:"max_bytes"`
-	Page      int    `json:"page"`
+	MinBytes   int64  `json:"min_bytes"`
+	MaxBytes   int64  `json:"max_bytes"`
+	OnlyUsable bool   `json:"only_usable"`
+	Page       int    `json:"page"`
 	PageSize  int    `json:"page_size"`
 }
 
@@ -110,6 +112,7 @@ type Service struct {
 	runtimePythonFn func() string
 	readSysmonFn    func(diskPath string) (sysmon.Snapshot, error)
 	runProcessFn    func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error
+	searchTimeout   time.Duration
 }
 
 // NewService 创建模型库服务实例。
@@ -248,6 +251,9 @@ func (s *Service) SearchHFPageFiltered(ctx context.Context, opts HFSearchOptions
 	if opts.MaxBytes > 0 {
 		args = append(args, "--max-bytes", strconv.FormatInt(opts.MaxBytes, 10))
 	}
+	if opts.OnlyUsable {
+		args = append(args, "--only-usable", "--backend", s.backend())
+	}
 
 	spec := task.ProcessSpec{
 		Cmd:  pythonPath,
@@ -263,8 +269,12 @@ func (s *Service) SearchHFPageFiltered(ctx context.Context, opts HFSearchOptions
 		jsonErr  string
 		captured []string
 	)
+	searchTimeout := s.effectiveSearchTimeout()
+	searchCtx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel()
+
 	runFn := s.processRunner()
-	runErr := runFn(ctx, spec, func(stream, line string) {
+	runErr := runFn(searchCtx, spec, func(stream, line string) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			return
@@ -290,6 +300,15 @@ func (s *Service) SearchHFPageFiltered(ctx context.Context, opts HFSearchOptions
 		mu.Unlock()
 	})
 
+	if errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil {
+		endpoint := hfEndpointFromEnv(hfEnv)
+		timeoutLabel := formatSearchTimeout(searchTimeout)
+		return HFSearchPage{}, errorsx.New(
+			errorsx.CodeNetworkTimeout,
+			fmt.Sprintf("搜索模型超时（当前地址 %s 超过 %s 未响应）：请检查网络或代理连接，或在「环境设置」中切换 Hugging Face 源后重试。", endpoint, timeoutLabel),
+			fmt.Sprintf("hf_helper search timed out after %s (endpoint=%s): %v", searchTimeout, endpoint, runErr),
+		)
+	}
 	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 		return HFSearchPage{}, runErr
 	}
@@ -1149,6 +1168,31 @@ func (s *Service) primaryHFCacheDir() (string, error) {
 		return "", errors.New("未配置 HF 模型缓存目录")
 	}
 	return filepath.Clean(strings.TrimSpace(dirs[0])), nil
+}
+
+func (s *Service) effectiveSearchTimeout() time.Duration {
+	if s.searchTimeout > 0 {
+		return s.searchTimeout
+	}
+	return defaultSearchTimeout
+}
+
+func hfEndpointFromEnv(envList []string) string {
+	for _, entry := range envList {
+		if strings.HasPrefix(entry, "HF_ENDPOINT=") {
+			if val := strings.TrimSpace(strings.TrimPrefix(entry, "HF_ENDPOINT=")); val != "" {
+				return val
+			}
+		}
+	}
+	return config.DefaultHFEndpoint
+}
+
+func formatSearchTimeout(d time.Duration) string {
+	if d >= time.Second {
+		return fmt.Sprintf("%d 秒", int(d/time.Second))
+	}
+	return d.String()
 }
 
 func (s *Service) processRunner() func(ctx context.Context, spec task.ProcessSpec, onLine func(stream, line string)) error {

@@ -3,19 +3,18 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
   AudioLines,
-  CheckCircle2,
   Copy,
   Download,
   FileAudio,
   Loader2,
   Mic,
   Play,
-  RefreshCw,
   Square,
   Volume2,
 } from 'lucide-vue-next'
 import ErrorCard from '@/components/ErrorCard.vue'
-import { wailsApi } from '@/lib/wails'
+import { createMicRecorder } from '@/lib/micRecorder'
+import { FrontendError, wailsApi } from '@/lib/wails'
 import { useWorkbench } from '@/lib/workbench'
 import { useAppStore } from '@/stores/app'
 import { useEnvStore } from '@/stores/env'
@@ -31,6 +30,7 @@ const workbench = useWorkbench()
 const activeTab = ref<'asr' | 'tts'>('asr')
 
 // ASR 状态
+const asrMode = ref<'file' | 'mic'>('file')
 const asrEngine = ref<'faster-whisper' | 'qwen3-asr'>('faster-whisper')
 const asrModelID = ref('')
 const audioPath = ref('')
@@ -38,13 +38,47 @@ const asrModel = ref('small')
 const asrLanguage = ref('auto')
 const asrDevice = ref('cpu')
 
-// TTS 状态
-const ttsEngine = ref<'kokoro' | 'qwen3-tts'>('kokoro')
+const showQwenCPULagHint = computed(
+  () =>
+    asrMode.value === 'mic' &&
+    asrEngine.value === 'qwen3-asr' &&
+    envStore.qwenAudioProvider.toLowerCase().includes('cpu'),
+)
+
+const asrStreamStatusLabel = computed(() => {
+  switch (voiceStore.asrStreamState) {
+    case 'loading':
+      return '模型加载中…'
+    case 'listening':
+      return '正在聆听'
+    case 'stopping':
+      return '正在收尾定稿…'
+    default:
+      return '待机'
+  }
+})
+
+const stoppingMic = ref(false)
+
+const micRecorder = createMicRecorder({
+  isWindows: () => envStore.isTorch,
+  onChunk: (pcmBase64) => voiceStore.pushASRChunk(pcmBase64),
+  onLevel: (level) => {
+    voiceStore.asrMicLevel = level
+  },
+  onError: (message) => {
+    voiceStore.asrError = new FrontendError({
+      code: 'mic_error',
+      user_message: message,
+      raw_detail: message,
+    })
+    void stopMicASR({ silent: true })
+  },
+})
+
+// TTS 状态（仅支持本地下载的 Qwen3-TTS 模型）
 const ttsModelID = ref('')
 const ttsText = ref('你好，欢迎使用 TuneDesk 本地语音合成工作台。')
-const ttsLang = ref<'z' | 'a' | 'b'>('z')
-const ttsVoice = ref('zf_xiaobei')
-const ttsSpeed = ref(1.0)
 const qwenTTSLang = ref('Chinese')
 const qwenTTSSpeaker = ref('Vivian')
 const qwenTTSInstruct = ref('')
@@ -53,10 +87,6 @@ const qwenTTSRefText = ref('')
 const qwenTTSDevice = ref('auto')
 
 const FALLBACK_QWEN_SPEAKERS = ['Vivian', 'Serena', 'Ryan']
-
-const filteredVoices = computed(() =>
-  voiceStore.voices.filter((v) => v.lang === ttsLang.value),
-)
 
 const selectedASRModel = computed(
   () => modelsStore.asrModels.find((m) => m.id === asrModelID.value) ?? null,
@@ -75,7 +105,7 @@ const asrIsMLXOnWindows = computed(
   () => asrEngine.value === 'qwen3-asr' && envStore.isTorch && selectedASRModel.value?.format === 'mlx',
 )
 const ttsIsMLXOnWindows = computed(
-  () => ttsEngine.value === 'qwen3-tts' && envStore.isTorch && selectedTTSModel.value?.format === 'mlx',
+  () => envStore.isTorch && selectedTTSModel.value?.format === 'mlx',
 )
 
 const asrRequiredEnv = computed<'mlx-audio' | 'qwen-audio' | 'none'>(() => {
@@ -85,7 +115,7 @@ const asrRequiredEnv = computed<'mlx-audio' | 'qwen-audio' | 'none'>(() => {
 })
 
 const ttsRequiredEnv = computed<'mlx-audio' | 'qwen-audio' | 'none'>(() => {
-  if (ttsEngine.value !== 'qwen3-tts' || !selectedTTSModel.value) return 'none'
+  if (!selectedTTSModel.value) return 'none'
   if (selectedTTSModel.value.format === 'mlx') return 'mlx-audio'
   return 'qwen-audio'
 })
@@ -98,7 +128,6 @@ const asrQwenEnvReady = computed(() => {
 })
 
 const ttsQwenEnvReady = computed(() => {
-  if (ttsEngine.value !== 'qwen3-tts') return envStore.ttsReady && envStore.espeakFound
   if (!selectedTTSModel.value || ttsIsMLXOnWindows.value) return false
   if (ttsRequiredEnv.value === 'mlx-audio') return envStore.mlxAudioReady
   return envStore.qwenAudioReady
@@ -106,9 +135,6 @@ const ttsQwenEnvReady = computed(() => {
 
 const canStartTTS = computed(() => {
   if (!ttsText.value.trim()) return false
-  if (ttsEngine.value === 'kokoro') {
-    return envStore.ttsReady && envStore.espeakFound
-  }
   if (!selectedTTSModel.value || !ttsQwenEnvReady.value) return false
   const variant = selectedTTSModel.value.tts_model_type
   if (variant === 'custom_voice') return Boolean(qwenTTSSpeaker.value.trim())
@@ -116,12 +142,6 @@ const canStartTTS = computed(() => {
   if (variant === 'base') return Boolean(qwenTTSRefAudio.value.trim())
   return false
 })
-
-const espeakGuide = computed(() =>
-  envStore.isTorch
-    ? '请前往 espeak-ng 官方 GitHub Releases 下载并安装 Windows .msi 安装包，重启应用后再点击「重新检测」。'
-    : '请在终端执行 `brew install espeak-ng` 安装后，点击右侧「重新检测」。',
-)
 
 const asrFullText = computed(() => {
   if (voiceStore.asrResult?.text) return voiceStore.asrResult.text
@@ -179,13 +199,6 @@ function formatTS(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
 }
 
-function handleLangChange(): void {
-  const first = filteredVoices.value[0]
-  if (first) {
-    ttsVoice.value = first.id
-  }
-}
-
 function ttsVariantLabel(variant: string): string {
   switch (variant) {
     case 'custom_voice':
@@ -202,11 +215,6 @@ function ttsVariantLabel(variant: string): string {
 async function handleInstallASR(): Promise<void> {
   const ok = await envStore.installASR(appStore.settings?.pypi_mirror || 'tsinghua')
   if (ok) workbench.notify('语音识别环境（asr-venv）安装完成', 'ok')
-}
-
-async function handleInstallTTS(): Promise<void> {
-  const ok = await envStore.installTTS(appStore.settings?.pypi_mirror || 'tsinghua')
-  if (ok) workbench.notify('语音合成环境（tts-venv）安装完成', 'ok')
 }
 
 async function handleInstallMLXAudio(): Promise<void> {
@@ -262,6 +270,66 @@ async function startASR(): Promise<void> {
   }
 }
 
+async function startMicASR(): Promise<void> {
+  if (asrEngine.value === 'qwen3-asr' && !asrModelID.value) {
+    workbench.notify('请先选择本地 Qwen3-ASR 模型', 'warn')
+    return
+  }
+  await voiceStore.startASRStream({
+    engine: asrEngine.value,
+    model: asrModel.value,
+    model_id: asrEngine.value === 'qwen3-asr' ? asrModelID.value : undefined,
+    language: asrLanguage.value,
+    device: asrEngine.value === 'qwen3-asr' && selectedASRModel.value?.format === 'mlx' ? 'auto' : asrDevice.value,
+  })
+}
+
+async function stopMicASR(opts?: { silent?: boolean }): Promise<void> {
+  if (stoppingMic.value) return
+  stoppingMic.value = true
+  try {
+    const wasActive = voiceStore.asrStreamState === 'listening' || voiceStore.asrStreamState === 'stopping'
+    await micRecorder.stop()
+    const res = await voiceStore.stopASRStream()
+    if (res && wasActive && !opts?.silent) {
+      workbench.notify(`实时转写已定稿（共 ${res.segments.length} 段）`, 'ok')
+    }
+  } finally {
+    stoppingMic.value = false
+  }
+}
+
+watch(
+  () => voiceStore.asrStreamState,
+  (state) => {
+    if (state === 'listening' && !micRecorder.isActive()) {
+      void micRecorder.start().catch((err) => {
+        const msg = err instanceof Error ? err.message : '麦克风启动失败，请检查权限与设备状态。'
+        voiceStore.asrError = new FrontendError({
+          code: 'mic_permission',
+          user_message: msg,
+          raw_detail: msg,
+        })
+        void stopMicASR({ silent: true })
+      })
+    } else if (state === 'idle' && micRecorder.isActive()) {
+      void micRecorder.stop()
+    }
+  },
+)
+
+watch(asrMode, (mode, prev) => {
+  if (prev === 'mic' && mode !== 'mic' && voiceStore.asrStreamState !== 'idle') {
+    void stopMicASR()
+  }
+})
+
+watch(activeTab, (tab, prev) => {
+  if (prev === 'asr' && tab !== 'asr' && voiceStore.asrStreamState !== 'idle') {
+    void stopMicASR()
+  }
+})
+
 async function copyText(content: string, label: string): Promise<void> {
   if (!content) return
   try {
@@ -293,27 +361,22 @@ async function startTTS(): Promise<void> {
     workbench.notify('请输入要合成的文本内容', 'warn')
     return
   }
-  const res =
-    ttsEngine.value === 'kokoro'
-      ? await voiceStore.synthesize({
-          text: ttsText.value.trim(),
-          voice: ttsVoice.value,
-          lang: ttsLang.value,
-          speed: ttsSpeed.value,
-          engine: 'kokoro',
-        })
-      : await voiceStore.synthesize({
-          text: ttsText.value.trim(),
-          voice: qwenTTSSpeaker.value.trim(),
-          lang: qwenTTSLang.value,
-          speed: 1.0,
-          engine: 'qwen3-tts',
-          model_id: ttsModelID.value,
-          instruct: qwenTTSInstruct.value.trim(),
-          ref_audio_path: qwenTTSRefAudio.value.trim(),
-          ref_text: qwenTTSRefText.value.trim(),
-          device: selectedTTSModel.value?.format === 'mlx' ? 'auto' : qwenTTSDevice.value,
-        })
+  if (!selectedTTSModel.value) {
+    workbench.notify('请先在「模型下载与库」下载并选择本地 Qwen3-TTS 模型', 'warn')
+    return
+  }
+  const res = await voiceStore.synthesize({
+    text: ttsText.value.trim(),
+    voice: qwenTTSSpeaker.value.trim(),
+    lang: qwenTTSLang.value,
+    speed: 1.0,
+    engine: 'qwen3-tts',
+    model_id: ttsModelID.value,
+    instruct: qwenTTSInstruct.value.trim(),
+    ref_audio_path: qwenTTSRefAudio.value.trim(),
+    ref_text: qwenTTSRefText.value.trim(),
+    device: selectedTTSModel.value.format === 'mlx' ? 'auto' : qwenTTSDevice.value,
+  })
   if (res) workbench.notify(`语音合成完成（${res.duration_sec.toFixed(1)} 秒）`, 'ok')
 }
 
@@ -340,6 +403,10 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  void micRecorder.stop()
+  if (voiceStore.asrStreamState !== 'idle') {
+    void voiceStore.cancelASRStreamImmediate()
+  }
   voiceStore.dispose()
 })
 </script>
@@ -472,32 +539,67 @@ onUnmounted(() => {
       <section class="panel">
         <div class="panel-header">
           <div>
-            <h3 class="section-title">导入本地音频文件</h3>
-            <p class="section-sub">支持 wav / mp3 / m4a / flac / ogg / webm，单文件上限 500 MiB（纯本地推理）</p>
+            <h3 class="section-title">{{ asrMode === 'mic' ? '实时麦克风转写' : '导入本地音频文件' }}</h3>
+            <p class="section-sub">
+              {{
+                asrMode === 'mic'
+                  ? '边说话边出字（纯本地采集与推理，录音不落盘；停顿约 0.9 秒自动定稿）'
+                  : '支持 wav / mp3 / m4a / flac / ogg / webm，单文件上限 500 MiB（纯本地推理）'
+              }}
+            </p>
           </div>
-          <span class="badge" :class="asrQwenEnvReady ? 'badge-ok' : 'badge-neutral'">
-            {{
-              asrEngine === 'faster-whisper'
-                ? envStore.asrReady
-                  ? 'asr-venv 已就绪'
-                  : '待安装'
-                : asrRequiredEnv === 'mlx-audio'
-                  ? envStore.mlxAudioReady
-                    ? 'mlx-audio 已就绪'
+          <div class="btn-group">
+            <div class="mode-switch">
+              <button
+                type="button"
+                class="mode-btn"
+                :class="{ active: asrMode === 'file' }"
+                :disabled="voiceStore.asrRunning"
+                @click="asrMode = 'file'"
+              >
+                文件转写
+              </button>
+              <button
+                type="button"
+                class="mode-btn"
+                :class="{ active: asrMode === 'mic' }"
+                :disabled="voiceStore.asrRunning"
+                @click="asrMode = 'mic'"
+              >
+                实时麦克风
+              </button>
+            </div>
+            <span class="badge" :class="asrQwenEnvReady ? 'badge-ok' : 'badge-neutral'">
+              {{
+                asrEngine === 'faster-whisper'
+                  ? envStore.asrReady
+                    ? 'asr-venv 已就绪'
                     : '待安装'
-                  : asrRequiredEnv === 'qwen-audio'
-                    ? envStore.qwenAudioReady
-                      ? `qwen-audio 就绪${envStore.qwenAudioProvider ? ` · ${envStore.qwenAudioProvider.toUpperCase()}` : ''}`
+                  : asrRequiredEnv === 'mlx-audio'
+                    ? envStore.mlxAudioReady
+                      ? 'mlx-audio 已就绪'
                       : '待安装'
-                    : '请选择模型'
-            }}
-          </span>
+                    : asrRequiredEnv === 'qwen-audio'
+                      ? envStore.qwenAudioReady
+                        ? `qwen-audio 就绪${envStore.qwenAudioProvider ? ` · ${envStore.qwenAudioProvider.toUpperCase()}` : ''}`
+                        : '待安装'
+                      : '请选择模型'
+              }}
+            </span>
+          </div>
         </div>
         <div class="panel-body form-stack">
+          <div v-if="showQwenCPULagHint" class="banner banner-warn">
+            <AlertTriangle :size="14" class="banner-icon" />
+            <div class="banner-content">
+              当前为 CPU 模式，Qwen3-ASR 实时识别可能明显滞后，建议优先选择 faster-whisper tiny / base。
+            </div>
+          </div>
+
           <div class="form-grid-2">
             <div class="form-field">
               <label class="field-label">识别引擎</label>
-              <select v-model="asrEngine" class="select">
+              <select v-model="asrEngine" class="select" :disabled="voiceStore.asrRunning">
                 <option value="faster-whisper">faster-whisper（内置规格）</option>
                 <option value="qwen3-asr">Qwen3-ASR（本地已下载模型）</option>
               </select>
@@ -505,7 +607,7 @@ onUnmounted(() => {
             <div v-if="asrEngine === 'qwen3-asr'" class="form-field">
               <label class="field-label">本地 Qwen3-ASR 模型</label>
               <div class="input-row">
-                <select v-model="asrModelID" class="select">
+                <select v-model="asrModelID" class="select" :disabled="voiceStore.asrRunning">
                   <option value="" disabled>
                     {{ modelsStore.asrModels.length > 0 ? '请选择本地 ASR 模型' : '暂无已下载的 Qwen3-ASR 模型' }}
                   </option>
@@ -525,7 +627,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="input-row">
+          <div v-if="asrMode === 'file'" class="input-row">
             <input
               v-model="audioPath"
               type="text"
@@ -537,6 +639,29 @@ onUnmounted(() => {
               <FileAudio :size="13" />
               <span>选择音频</span>
             </button>
+          </div>
+
+          <div v-else class="mic-panel">
+            <div class="mic-status-row">
+              <span
+                class="badge"
+                :class="
+                  voiceStore.asrStreamState === 'listening'
+                    ? 'badge-ok'
+                    : voiceStore.asrStreamState === 'loading' || voiceStore.asrStreamState === 'stopping'
+                      ? 'badge-accent'
+                      : 'badge-neutral'
+                "
+              >
+                {{ asrStreamStatusLabel }}
+              </span>
+              <div class="mic-meter" aria-label="麦克风音量电平">
+                <div
+                  class="mic-meter-fill"
+                  :style="{ width: `${Math.min(100, Math.round(voiceStore.asrMicLevel * 300))}%` }"
+                />
+              </div>
+            </div>
           </div>
 
           <div class="form-grid-3">
@@ -582,25 +707,49 @@ onUnmounted(() => {
           </div>
 
           <div class="action-row">
-            <button
-              v-if="!voiceStore.asrRunning"
-              type="button"
-              class="btn btn-primary"
-              :disabled="!asrQwenEnvReady || !audioPath || (asrEngine === 'qwen3-asr' && !asrModelID)"
-              @click="startASR"
-            >
-              <Play :size="13" />
-              <span>开始转写</span>
-            </button>
-            <button
-              v-else
-              type="button"
-              class="btn btn-danger"
-              @click="voiceStore.stopASR()"
-            >
-              <Square :size="13" />
-              <span>停止转写</span>
-            </button>
+            <template v-if="asrMode === 'file'">
+              <button
+                v-if="!voiceStore.asrRunning"
+                type="button"
+                class="btn btn-primary"
+                :disabled="!asrQwenEnvReady || !audioPath || (asrEngine === 'qwen3-asr' && !asrModelID)"
+                @click="startASR"
+              >
+                <Play :size="13" />
+                <span>开始转写</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn btn-danger"
+                @click="voiceStore.stopASR()"
+              >
+                <Square :size="13" />
+                <span>停止转写</span>
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-if="voiceStore.asrStreamState === 'idle'"
+                type="button"
+                class="btn btn-primary"
+                :disabled="!asrQwenEnvReady || (asrEngine === 'qwen3-asr' && !asrModelID)"
+                @click="startMicASR"
+              >
+                <Mic :size="13" />
+                <span>开始说话</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn btn-danger"
+                :disabled="stoppingMic || voiceStore.asrStreamState === 'stopping'"
+                @click="stopMicASR()"
+              >
+                <Square :size="13" />
+                <span>{{ voiceStore.asrStreamState === 'loading' ? '取消加载' : '停止并定稿' }}</span>
+              </button>
+            </template>
             <span v-if="voiceStore.asrProgress" class="progress-hint">
               <Loader2 v-if="voiceStore.asrRunning" :size="12" class="spin" />
               <span>{{ voiceStore.asrProgress }}</span>
@@ -662,8 +811,12 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="panel-body">
-          <div v-if="voiceStore.asrSegments.length === 0" class="empty-hint">
-            尚未产生转写结果，选择音频并点击「开始转写」后将实时展示分段字幕。
+          <div v-if="voiceStore.asrSegments.length === 0 && !voiceStore.asrPartialText" class="empty-hint">
+            {{
+              asrMode === 'mic'
+                ? '点击「开始说话」并在提示「正在聆听」后对着麦克风讲话，文字将实时出现。'
+                : '尚未产生转写结果，选择音频并点击「开始转写」后将实时展示分段字幕。'
+            }}
           </div>
           <div v-else class="segment-list">
             <div v-for="(seg, idx) in voiceStore.asrSegments" :key="idx" class="segment-row">
@@ -672,48 +825,17 @@ onUnmounted(() => {
               </span>
               <span class="seg-text">{{ seg.text }}</span>
             </div>
+            <div v-if="voiceStore.asrPartialText" class="segment-row segment-draft">
+              <span class="badge badge-neutral">识别中</span>
+              <span class="seg-text">{{ voiceStore.asrPartialText }}</span>
+            </div>
           </div>
         </div>
       </section>
     </template>
 
-    <!-- Tab 2: TTS 文字转语音 -->
+    <!-- Tab 2: TTS 文字转语音（仅本地 Qwen3-TTS） -->
     <template v-else>
-      <section v-if="ttsEngine === 'kokoro' && !envStore.ttsReady" class="banner banner-warn">
-        <AlertTriangle :size="15" class="banner-icon" />
-        <div class="banner-content">
-          <strong>尚未安装语音合成环境（tts-venv）</strong>
-          <span>将使用独立虚拟环境安装 <code>kokoro</code> 与 <code>misaki[zh]</code>（仅支持中/英，不含日语）。</span>
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm btn-primary"
-          :disabled="envStore.installingTTS"
-          @click="handleInstallTTS"
-        >
-          <Loader2 v-if="envStore.installingTTS" :size="12" class="spin" />
-          <Download v-else :size="12" />
-          <span>{{ envStore.installingTTS ? '安装中…' : '一键安装 tts-venv' }}</span>
-        </button>
-      </section>
-
-      <section v-if="ttsEngine === 'kokoro' && !envStore.espeakFound" class="banner banner-warn">
-        <AlertTriangle :size="15" class="banner-icon" />
-        <div class="banner-content">
-          <strong>未检测到系统依赖 espeak-ng</strong>
-          <span>{{ espeakGuide }}</span>
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm btn-secondary"
-          :disabled="envStore.detecting"
-          @click="envStore.detect()"
-        >
-          <RefreshCw :size="12" :class="{ spin: envStore.detecting }" />
-          <span>重新检测</span>
-        </button>
-      </section>
-
       <section v-if="ttsIsMLXOnWindows" class="banner banner-warn">
         <AlertTriangle :size="15" class="banner-icon" />
         <div class="banner-content">
@@ -729,7 +851,7 @@ onUnmounted(() => {
         <AlertTriangle :size="15" class="banner-icon" />
         <div class="banner-content">
           <strong>尚未安装 Qwen MLX 语音环境（mlx-audio-venv）</strong>
-          <span>将在独立虚拟环境中安装 <code>mlx-audio</code>、<code>soundfile</code> 与 <code>av</code>，无需系统 <code>espeak-ng</code>。</span>
+          <span>将在独立虚拟环境中安装 <code>mlx-audio</code>、<code>soundfile</code> 与 <code>av</code>，走 Metal 加速。</span>
         </div>
         <button
           type="button"
@@ -760,7 +882,7 @@ onUnmounted(() => {
             {{
               envStore.isTorch
                 ? '独立隔离安装 qwen-asr / qwen-tts / av（检测到 NVIDIA 显卡时自动安装 CUDA 版 torch + torchaudio）。'
-                : '用于直接运行官方 HF 权重（无需 espeak-ng；建议改下 mlx-community/* 并使用 mlx-audio-venv）。'
+                : '用于直接运行官方 HF 权重（建议改下 mlx-community/* 并使用 mlx-audio-venv，Metal 速度更快）。'
             }}
           </span>
         </div>
@@ -799,45 +921,27 @@ onUnmounted(() => {
       <section class="panel">
         <div class="panel-header">
           <div>
-            <h3 class="section-title">
-              {{ ttsEngine === 'kokoro' ? 'Kokoro 本地文字转语音' : 'Qwen3-TTS 本地文字转语音' }}
-            </h3>
+            <h3 class="section-title">Qwen3-TTS 本地文字转语音</h3>
             <p class="section-sub">
-              {{
-                ttsEngine === 'kokoro'
-                  ? '支持中文（z）、美式英语（a）、英式英语（b），单次最多 5000 字符'
-                  : '免 espeak-ng，按模型变体自动适配预设音色 / 文字描述音色 / 参考音频克隆'
-              }}
+              使用本地下载的 Qwen3-TTS 模型，按模型变体自动适配预设音色 / 文字描述音色 / 参考音频克隆
             </p>
           </div>
           <div class="btn-group">
             <span class="badge" :class="ttsQwenEnvReady ? 'badge-ok' : 'badge-neutral'">
               {{
-                ttsEngine === 'kokoro'
-                  ? envStore.ttsReady
-                    ? 'tts-venv 已就绪'
+                ttsRequiredEnv === 'mlx-audio'
+                  ? envStore.mlxAudioReady
+                    ? 'mlx-audio 已就绪'
                     : '待安装'
-                  : ttsRequiredEnv === 'mlx-audio'
-                    ? envStore.mlxAudioReady
-                      ? 'mlx-audio 已就绪'
+                  : ttsRequiredEnv === 'qwen-audio'
+                    ? envStore.qwenAudioReady
+                      ? `qwen-audio 就绪${envStore.qwenAudioProvider ? ` · ${envStore.qwenAudioProvider.toUpperCase()}` : ''}`
                       : '待安装'
-                    : ttsRequiredEnv === 'qwen-audio'
-                      ? envStore.qwenAudioReady
-                        ? `qwen-audio 就绪${envStore.qwenAudioProvider ? ` · ${envStore.qwenAudioProvider.toUpperCase()}` : ''}`
-                        : '待安装'
-                      : '请选择模型'
+                    : '待下载模型'
               }}
             </span>
             <span
-              v-if="ttsEngine === 'kokoro'"
-              class="badge"
-              :class="envStore.espeakFound ? 'badge-ok' : 'badge-warn'"
-            >
-              <CheckCircle2 v-if="envStore.espeakFound" :size="11" />
-              <span>{{ envStore.espeakFound ? 'espeak-ng 就绪' : '缺 espeak-ng' }}</span>
-            </span>
-            <span
-              v-else-if="selectedTTSModel?.tts_model_type"
+              v-if="selectedTTSModel?.tts_model_type"
               class="badge badge-accent"
             >
               {{ ttsVariantLabel(selectedTTSModel.tts_model_type) }}
@@ -845,35 +949,42 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="panel-body form-stack">
-          <div class="form-grid-2">
-            <div class="form-field">
-              <label class="field-label">合成引擎</label>
-              <select v-model="ttsEngine" class="select">
-                <option value="kokoro">Kokoro（中英轻量内置）</option>
-                <option value="qwen3-tts">Qwen3-TTS（本地已下载模型）</option>
-              </select>
+          <div v-if="modelsStore.ttsModels.length === 0" class="tts-empty-card">
+            <div class="tts-empty-body">
+              <strong class="tts-empty-title">尚未检测到本地 Qwen3-TTS 模型</strong>
+              <p class="tts-empty-desc">
+                TTS 已切换为纯本地 Qwen3-TTS 推理（不再依赖内置 Kokoro 或系统 espeak-ng）。推荐优先下载
+                <code>CustomVoice</code> 变体（如 <code>Qwen3-TTS-12Hz-0.6B-CustomVoice</code>），无需参考音频即可直接合成：
+              </p>
+              <ul class="tts-empty-list">
+                <li v-if="!envStore.isTorch">
+                  macOS 推荐下载 <code>mlx-community/*</code> 的 CustomVoice 量化版（搭配 <code>mlx-audio-venv</code>，Metal 加速）
+                </li>
+                <li v-else>
+                  Windows 推荐下载官方 HF 权重 <code>Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice</code>（搭配 <code>qwen-audio-venv</code>）
+                </li>
+              </ul>
             </div>
-            <div v-if="ttsEngine === 'qwen3-tts'" class="form-field">
-              <label class="field-label">本地 Qwen3-TTS 模型</label>
-              <div class="input-row">
-                <select v-model="ttsModelID" class="select">
-                  <option value="" disabled>
-                    {{ modelsStore.ttsModels.length > 0 ? '请选择本地 TTS 模型' : '暂无已下载的 Qwen3-TTS 模型' }}
-                  </option>
-                  <option v-for="m in modelsStore.ttsModels" :key="m.id" :value="m.id">
-                    {{ m.repo_id }}（{{ m.format.toUpperCase() }}<template v-if="m.tts_model_type"> · {{ m.tts_model_type }}</template>）
-                  </option>
-                </select>
-                <button
-                  v-if="modelsStore.ttsModels.length === 0"
-                  type="button"
-                  class="btn btn-secondary"
-                  @click="appStore.setRoute('models')"
-                >
-                  前往模型库
-                </button>
-              </div>
-            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              @click="appStore.setRoute('models')"
+            >
+              <Download :size="13" />
+              <span>前往模型下载与库</span>
+            </button>
+          </div>
+
+          <div class="form-field">
+            <label class="field-label">本地 Qwen3-TTS 模型</label>
+            <select v-model="ttsModelID" class="select" :disabled="modelsStore.ttsModels.length === 0">
+              <option value="" disabled>
+                {{ modelsStore.ttsModels.length > 0 ? '请选择本地 TTS 模型' : '暂无已下载的 Qwen3-TTS 模型' }}
+              </option>
+              <option v-for="m in modelsStore.ttsModels" :key="m.id" :value="m.id">
+                {{ m.repo_id }}（{{ m.format.toUpperCase() }}<template v-if="m.tts_model_type"> · {{ m.tts_model_type }}</template>）
+              </option>
+            </select>
           </div>
 
           <div class="form-field">
@@ -890,42 +1001,8 @@ onUnmounted(() => {
             />
           </div>
 
-          <!-- Kokoro 参数 -->
-          <div v-if="ttsEngine === 'kokoro'" class="form-grid-3">
-            <div class="form-field">
-              <label class="field-label">语言</label>
-              <select v-model="ttsLang" class="select" @change="handleLangChange">
-                <option value="z">中文（普通话 · z）</option>
-                <option value="a">美式英语 (a)</option>
-                <option value="b">英式英语 (b)</option>
-              </select>
-            </div>
-            <div class="form-field">
-              <label class="field-label">音色</label>
-              <select v-model="ttsVoice" class="select">
-                <option v-for="v in filteredVoices" :key="v.id" :value="v.id">
-                  {{ v.label }}
-                </option>
-              </select>
-            </div>
-            <div class="form-field">
-              <label class="field-label">
-                <span>语速</span>
-                <span class="field-hint tabular-nums">{{ ttsSpeed.toFixed(2) }}x</span>
-              </label>
-              <input
-                v-model.number="ttsSpeed"
-                type="range"
-                min="0.7"
-                max="1.5"
-                step="0.05"
-                class="range-input"
-              />
-            </div>
-          </div>
-
           <!-- Qwen3-TTS 参数 -->
-          <template v-else-if="selectedTTSModel">
+          <template v-if="selectedTTSModel">
             <div class="form-grid-2">
               <div class="form-field">
                 <label class="field-label">合成语言</label>
@@ -1050,13 +1127,7 @@ onUnmounted(() => {
             </button>
             <span v-if="voiceStore.ttsRunning" class="progress-hint">
               <Loader2 :size="12" class="spin" />
-              <span>
-                {{
-                  ttsEngine === 'kokoro'
-                    ? '正在合成 24kHz WAV 音频（首次使用将下载 Kokoro 权重）…'
-                    : '正在使用本地 Qwen3-TTS 合成音频…'
-                }}
-              </span>
+              <span>正在使用本地 Qwen3-TTS 合成音频…</span>
             </span>
           </div>
         </div>
@@ -1204,6 +1275,70 @@ onUnmounted(() => {
   word-break: break-word;
 }
 
+.segment-draft {
+  opacity: 0.72;
+  border: 1px dashed var(--border-default);
+}
+
+.mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+}
+
+.mode-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: calc(var(--radius-control) - 2px);
+  cursor: pointer;
+}
+
+.mode-btn.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.mode-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mic-panel {
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+}
+
+.mic-status-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.mic-meter {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 80ms linear;
+}
+
 .empty-hint {
   font-size: 12.5px;
   color: var(--text-secondary);
@@ -1211,9 +1346,44 @@ onUnmounted(() => {
   text-align: center;
 }
 
-.range-input {
-  width: 100%;
-  accent-color: var(--accent);
+.tts-empty-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius-panel);
+  border: 1px dashed var(--border-default);
+  background: var(--bg-subtle);
+  flex-wrap: wrap;
+}
+
+.tts-empty-body {
+  flex: 1;
+  min-width: 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tts-empty-title {
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.tts-empty-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.tts-empty-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
 .audio-player {

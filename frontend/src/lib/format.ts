@@ -190,6 +190,102 @@ export function formatModelCategory(pipelineTag: string, tags: string[] = []): M
   return { label: pipelineTag || '通用', cls: 'badge-neutral' }
 }
 
+export interface HFModelCompatibility {
+  usable: boolean
+  capability: 'llm' | 'vlm' | 'asr' | 'tts' | 'other'
+  label: string
+  detail: string
+}
+
+const UNSUPPORTED_FORMAT_RE = /(?:^|[-_./])(gguf|onnx|tflite|coreml|openvino|tensorrt)(?:$|[-_./])/i
+const UNSUPPORTED_FORMAT_TAGS = new Set(['gguf', 'onnx', 'tflite', 'coreml', 'openvino', 'tensorrt'])
+const QWEN3_ASR_RE = /qwen3[-_]?asr/i
+const QWEN3_TTS_RE = /qwen3[-_]?tts/i
+
+/**
+ * 判断 Hugging Face 模型在当前 TuneDesk 后端是否可直接下载入库并运行。
+ */
+export function assessHFModelCompatibility(
+  repoId: string,
+  pipelineTag: string | undefined,
+  tags: string[] | undefined,
+  isTorch: boolean,
+): HFModelCompatibility {
+  const repo = (repoId || '').trim().toLowerCase()
+  const ptag = (pipelineTag || '').trim().toLowerCase()
+  const lowerTags = (tags || []).map((t) => String(t).trim().toLowerCase()).filter(Boolean)
+  const tagSet = new Set(lowerTags)
+
+  const formatMatch = UNSUPPORTED_FORMAT_RE.exec(repo)
+  if (formatMatch) {
+    const fmt = formatMatch[1].toUpperCase()
+    return {
+      usable: false,
+      capability: 'other',
+      label: `${fmt} 暂不支持`,
+      detail: `本地模型库与语音后端暂仅识别 safetensors 格式（config.json + *.safetensors），不支持 ${fmt}。`,
+    }
+  }
+  const hasBadFormatTag = lowerTags.some((t) => UNSUPPORTED_FORMAT_TAGS.has(t))
+  if (hasBadFormatTag && !tagSet.has('safetensors')) {
+    return {
+      usable: false,
+      capability: 'other',
+      label: '非 safetensors',
+      detail: '仓库未提供 safetensors 权重，暂无法直接入库运行。',
+    }
+  }
+
+  const isMLXOnly =
+    repo.startsWith('mlx-community/') || (tagSet.has('mlx') && !tagSet.has('transformers'))
+  if (isTorch && isMLXOnly) {
+    return {
+      usable: false,
+      capability: 'other',
+      label: '仅 macOS MLX',
+      detail: 'MLX 专用量化格式仅支持 macOS Apple Silicon，Windows 请选择官方 safetensors 仓库。',
+    }
+  }
+
+  if (ptag === 'text-generation') {
+    return { usable: true, capability: 'llm', label: '可用', detail: '支持本地对话与微调' }
+  }
+  if (ptag === 'image-text-to-text') {
+    return { usable: true, capability: 'vlm', label: '可用', detail: '支持本地识图对话' }
+  }
+  if (ptag === 'automatic-speech-recognition') {
+    const isQwen3ASR = QWEN3_ASR_RE.test(repo) || lowerTags.some((t) => QWEN3_ASR_RE.test(t))
+    if (isQwen3ASR) {
+      return { usable: true, capability: 'asr', label: '可用', detail: '支持本地 Qwen3-ASR 语音转写（仅推理）' }
+    }
+    return {
+      usable: false,
+      capability: 'asr',
+      label: '仅支持 Qwen3-ASR',
+      detail: '本地 ASR 仓库仅支持 Qwen3-ASR（如需使用 Whisper，请直接在「语音工具」选用 faster-whisper 内置规格）。',
+    }
+  }
+  if (ptag === 'text-to-speech') {
+    const isQwen3TTS = QWEN3_TTS_RE.test(repo) || lowerTags.some((t) => QWEN3_TTS_RE.test(t))
+    if (isQwen3TTS) {
+      return { usable: true, capability: 'tts', label: '可用', detail: '支持本地 Qwen3-TTS 语音合成（仅推理）' }
+    }
+    return {
+      usable: false,
+      capability: 'tts',
+      label: '仅支持 Qwen3-TTS',
+      detail: '本地 TTS 仅支持 Qwen3-TTS 模型（推荐 CustomVoice 变体，免参考音频）。',
+    }
+  }
+
+  return {
+    usable: false,
+    capability: 'other',
+    label: '暂不支持此类任务',
+    detail: 'TuneDesk 目前仅直接运行对话（text-generation）、识图（image-text-to-text）、Qwen3-ASR 与 Qwen3-TTS 模型。',
+  }
+}
+
 export interface HFModelFitInfo {
   inferGB: number
   trainGB: number
@@ -204,13 +300,53 @@ export function estimateHFModelFit(
   tags: string[] | undefined,
   totalMemGB: number,
   isTorch: boolean,
+  pipelineTag = '',
 ): HFModelFitInfo {
+  const compat = assessHFModelCompatibility(repoId, pipelineTag, tags, isTorch)
+  const weightGB = Number.isFinite(estSizeBytes) && estSizeBytes > 0 ? estSizeBytes / (1024 * 1024 * 1024) : 0
+  const inferGB = weightGB > 0 ? weightGB * 1.2 + 0.8 : 0
+  const trainGB = weightGB > 0 ? weightGB * 1.15 + 3.2 : 0
+
+  if (pipelineTag && !compat.usable) {
+    return {
+      inferGB,
+      trainGB,
+      label: compat.label,
+      cls: 'badge-warn',
+      detail: compat.detail,
+    }
+  }
   if (!Number.isFinite(estSizeBytes) || estSizeBytes <= 0) {
     return { inferGB: 0, trainGB: 0, label: '待估算', cls: 'badge-neutral', detail: '未获取到参数规模元信息' }
   }
-  const weightGB = estSizeBytes / (1024 * 1024 * 1024)
-  const inferGB = weightGB * 1.2 + 0.8
-  const trainGB = weightGB * 1.15 + 3.2
+
+  if (compat.capability === 'asr' || compat.capability === 'tts') {
+    if (totalMemGB <= 0) {
+      return {
+        inferGB,
+        trainGB: 0,
+        label: '语音推理可用',
+        cls: 'badge-ok',
+        detail: `仅用于语音推理（约 ${inferGB.toFixed(1)} GB）`,
+      }
+    }
+    if (inferGB <= totalMemGB * 0.75) {
+      return {
+        inferGB,
+        trainGB: 0,
+        label: '强烈推荐',
+        cls: 'badge-ok',
+        detail: `语音推理内存较宽裕（约占 ${Math.round((inferGB / totalMemGB) * 100)}%）`,
+      }
+    }
+    return {
+      inferGB,
+      trainGB: 0,
+      label: '内存偏紧',
+      cls: 'badge-warn',
+      detail: `语音推理约需 ${inferGB.toFixed(1)} GB，建议关闭后台占用程序`,
+    }
+  }
 
   const lowerRepo = (repoId || '').toLowerCase()
   const lowerTags = (tags || []).map((t) => t.toLowerCase())

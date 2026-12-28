@@ -211,7 +211,7 @@ const pageMeta = computed<{ title: string; subtitle: string }>(() => {
     case 'kb':
       return { title: '知识库', subtitle: '本地文档切片导入、BM25 与语义向量混合检索（RRF）' }
     case 'voice':
-      return { title: '语音工具', subtitle: '本地隔离运行 ASR 语音转文字（faster-whisper）与 TTS 文字转语音（Kokoro）' }
+      return { title: '语音工具', subtitle: '本地隔离运行 ASR 语音转文字（faster-whisper / Qwen3-ASR）与 TTS 文字转语音（Qwen3-TTS）' }
     case 'train':
       return { title: '微调训练', subtitle: '显存估算预警、超参数预设、实时 Loss 曲线与续训' }
     case 'adapters':

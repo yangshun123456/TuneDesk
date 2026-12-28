@@ -269,11 +269,11 @@ export type ChatAttachment = server.ChatAttachment
 export type ChatMessage = Omit<server.ChatMessage, 'convertValues'>
 export type ChatRequest = server.ChatRequest
 export type ASRRequest = media.ASRRequest
+export type ASRStreamRequest = media.ASRStreamRequest
 export type ASRSegment = media.ASRSegment
 export type ASRResult = media.ASRResult
 export type TTSRequest = media.TTSRequest
 export type TTSResult = media.TTSResult
-export type TTSVoice = media.TTSVoice
 export type KBBase = kb.KBBase
 export type KBDocument = kb.KBDocument
 export type Citation = kb.Citation
@@ -339,13 +339,15 @@ export interface ChatErrorPayload {
 }
 
 export interface ASREventPayload {
-  event: 'progress' | 'warning' | 'segment' | 'done' | 'error' | string
+  event: 'ready' | 'progress' | 'warning' | 'partial' | 'segment' | 'done' | 'error' | string
   message?: string
   start?: number
   end?: number
   text?: string
   language?: string
   device_used?: string
+  is_final?: boolean
+  has_timestamps?: boolean
 }
 
 // 分组强类型 RPC 客户端。
@@ -371,8 +373,6 @@ export const wailsApi = {
     downloadKBModel: (): Promise<void> => call(() => WailsApp.EnvDownloadKBModel()),
     installASR: (pypiMirror: string): Promise<void> =>
       call(() => WailsApp.EnvInstallASR(pypiMirror)),
-    installTTS: (pypiMirror: string): Promise<void> =>
-      call(() => WailsApp.EnvInstallTTS(pypiMirror)),
     installVLM: (pypiMirror: string): Promise<void> =>
       call(() => WailsApp.EnvInstallVLM(pypiMirror)),
     installMLXAudio: (pypiMirror: string): Promise<void> =>
@@ -604,6 +604,12 @@ export const wailsApi = {
     transcribe: (req: ASRRequest): Promise<ASRResult> =>
       call(() => WailsApp.ASRTranscribe(req)),
     stopASR: (): Promise<void> => call(() => WailsApp.ASRStop()),
+    startASRStream: (req: ASRStreamRequest): Promise<void> =>
+      call(() => WailsApp.ASRStartStream(req)),
+    pushASRChunk: (pcmBase64: string): Promise<void> =>
+      call(() => WailsApp.ASRPushAudioChunk(pcmBase64)),
+    stopASRStream: (): Promise<ASRResult> =>
+      call(() => WailsApp.ASRStopStream()),
     synthesize: (req: TTSRequest): Promise<TTSResult> =>
       call(() => WailsApp.TTSSynthesize(req)),
     stopTTS: (): Promise<void> => call(() => WailsApp.TTSStop()),
@@ -611,6 +617,5 @@ export const wailsApi = {
       call(() => WailsApp.TTSSaveAudio(srcPath, destPath)),
     saveText: (destPath: string, content: string): Promise<void> =>
       call(() => WailsApp.ASRSaveText(destPath, content)),
-    listVoices: (): Promise<TTSVoice[]> => call(() => WailsApp.TTSListVoices()),
   },
 }

@@ -25,9 +25,7 @@ const (
 )
 
 var (
-	asrCorePackages = []string{"faster-whisper"}
-	// misaki[zh] 必须作为独立 argv 元素传给 uv pip install，禁止经由 shell 拼接。
-	ttsCorePackages       = []string{"kokoro>=0.9.4", "misaki[zh]", "soundfile", "torch"}
+	asrCorePackages       = []string{"faster-whisper"}
 	vlmCorePackages       = []string{"mlx-vlm", "pillow", "transformers"}
 	mlxAudioCorePackages  = []string{"mlx-audio", "soundfile", "av"}
 	qwenAudioCorePackages = []string{"qwen-asr", "qwen-tts", "av"}
@@ -79,14 +77,6 @@ type asrProbePayload struct {
 	FasterWhisper bool   `json:"faster_whisper"`
 }
 
-type ttsProbePayload struct {
-	Event       string `json:"event"`
-	Kokoro      bool   `json:"kokoro"`
-	Soundfile   bool   `json:"soundfile"`
-	EspeakFound bool   `json:"espeak_found"`
-	EspeakPath  string `json:"espeak_path"`
-}
-
 type vlmProbePayload struct {
 	Ready   bool   `json:"ready"`
 	Version string `json:"version"`
@@ -112,11 +102,6 @@ type qwenAudioProbePayload struct {
 // BuildASRVenvCmds 构造创建独立 ASR 虚拟环境（faster-whisper）的 uv 命令序列。
 func BuildASRVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror string, baseEnv []string) []task.ProcessSpec {
 	return buildIsolatedMediaVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror, asrCorePackages, baseEnv)
-}
-
-// BuildTTSVenvCmds 构造创建独立 TTS 虚拟环境（kokoro + misaki[zh] + soundfile + torch）的 uv 命令序列。
-func BuildTTSVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror string, baseEnv []string) []task.ProcessSpec {
-	return buildIsolatedMediaVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror, ttsCorePackages, baseEnv)
 }
 
 // BuildVLMVenvCmds 构造创建 macOS 独立 VLM 虚拟环境（mlx-vlm + pillow + transformers）的 uv 命令序列。
@@ -265,56 +250,9 @@ func buildIsolatedMediaVenvCmds(uvPath, venvDir, pypiMirror, pythonInstallMirror
 	}
 }
 
-// FindEspeakNGForOS 在指定扩展目录与 PATH 列表中查找 espeak-ng 可执行文件。
-func FindEspeakNGForOS(goos, pathEnv string, extraDirs []string) string {
-	binName := "espeak-ng"
-	if goos == "windows" {
-		binName = "espeak-ng.exe"
-	}
-
-	dirs := make([]string, 0, len(extraDirs)+8)
-	dirs = append(dirs, extraDirs...)
-	if strings.TrimSpace(pathEnv) != "" {
-		dirs = append(dirs, filepath.SplitList(pathEnv)...)
-	}
-
-	for _, dir := range dirs {
-		trimmed := strings.TrimSpace(dir)
-		if trimmed == "" {
-			continue
-		}
-		candidate := filepath.Join(trimmed, binName)
-		if IsExecutableFileForOS(goos, candidate) {
-			return filepath.Clean(candidate)
-		}
-	}
-	return ""
-}
-
-func defaultEspeakSearchDirs(goos string) []string {
-	if goos == "windows" {
-		var dirs []string
-		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-			if base := strings.TrimSpace(os.Getenv(envKey)); base != "" {
-				dirs = append(dirs, filepath.Join(base, "eSpeak NG"))
-			}
-		}
-		if len(dirs) == 0 {
-			dirs = []string{`C:\Program Files\eSpeak NG`, `C:\Program Files (x86)\eSpeak NG`}
-		}
-		return dirs
-	}
-	return []string{"/opt/homebrew/bin", "/usr/local/bin"}
-}
-
 // ASRPythonPath 返回独立 ASR 虚拟环境内的 Python 可执行文件路径。
 func (s *Service) ASRPythonPath() string {
 	return VenvPythonPathForOS(s.effectiveGOOS(), s.paths.ASRVenvDir)
-}
-
-// TTSPythonPath 返回独立 TTS 虚拟环境内的 Python 可执行文件路径。
-func (s *Service) TTSPythonPath() string {
-	return VenvPythonPathForOS(s.effectiveGOOS(), s.paths.TTSVenvDir)
 }
 
 // VLMPythonPath 返回独立 VLM 虚拟环境内的 Python 可执行文件路径。
@@ -346,24 +284,6 @@ func (s *Service) EnsureASRVenv(ctx context.Context, pypiMirror string, onLog fu
 		s.ASRPythonPath(),
 		pypiMirror,
 		BuildASRVenvCmds,
-		onLog,
-	)
-}
-
-// EnsureTTSVenv 使用优先探测到的 uv 创建或补装独立 tts-venv。
-func (s *Service) EnsureTTSVenv(ctx context.Context, pypiMirror string, onLog func(string)) error {
-	if !s.ttsInstallMu.TryLock() {
-		return errorsx.New("env_install_busy", "语音合成环境正在安装中，请等待当前任务完成后重试。", "tts-venv install already in progress")
-	}
-	defer s.ttsInstallMu.Unlock()
-
-	return s.ensureIsolatedMediaVenv(
-		ctx,
-		"安装语音合成环境（Kokoro 中英文）",
-		s.paths.TTSVenvDir,
-		s.TTSPythonPath(),
-		pypiMirror,
-		BuildTTSVenvCmds,
 		onLog,
 	)
 }
@@ -709,39 +629,6 @@ func (s *Service) probeASRVenv(ctx context.Context) (asrProbePayload, bool, erro
 	return payload, true, nil
 }
 
-func (s *Service) probeTTSVenv(ctx context.Context) (ttsProbePayload, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return ttsProbePayload{}, false, err
-	}
-	pythonPath := s.TTSPythonPath()
-	helperScript := filepath.Join(s.paths.ScriptsDir, "tts_helper.py")
-	if !IsExecutableFileForOS(s.effectiveGOOS(), pythonPath) || !isRegularFile(helperScript) {
-		return ttsProbePayload{}, false, nil
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(probeCtx, pythonPath, helperScript, "probe")
-	HideCmdWindow(cmd)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return ttsProbePayload{}, false, ctx.Err()
-		}
-		if probeCtx.Err() != nil {
-			return ttsProbePayload{}, false, probeCtx.Err()
-		}
-		return ttsProbePayload{}, false, nil
-	}
-
-	var payload ttsProbePayload
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &payload); err != nil {
-		return ttsProbePayload{}, false, nil
-	}
-	return payload, true, nil
-}
-
 func (s *Service) probeVLMVenv(ctx context.Context) (vlmProbePayload, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return vlmProbePayload{}, false, err
@@ -873,17 +760,6 @@ func (s *Service) probeQwenAudioVenv(ctx context.Context) (qwenAudioProbePayload
 		return qwenAudioProbePayload{}, false, nil
 	}
 	return payload, true, nil
-}
-
-func formatTTSPackages(p ttsProbePayload) string {
-	var pkgs []string
-	if p.Kokoro {
-		pkgs = append(pkgs, "kokoro")
-	}
-	if p.Soundfile {
-		pkgs = append(pkgs, "soundfile")
-	}
-	return strings.Join(pkgs, ", ")
 }
 
 func formatQwenAudioPackages(p qwenAudioProbePayload) string {

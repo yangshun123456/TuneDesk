@@ -80,10 +80,6 @@ type Status struct {
 	KBPackages        string              `json:"kb_packages"`
 	ASRVenvReady      bool                `json:"asr_venv_ready"`
 	ASRPackages       string              `json:"asr_packages"`
-	TTSVenvReady      bool                `json:"tts_venv_ready"`
-	TTSPackages       string              `json:"tts_packages"`
-	EspeakFound       bool                `json:"espeak_found"`
-	EspeakPath        string              `json:"espeak_path"`
 	VLMVenvReady              bool                `json:"vlm_venv_ready"`
 	VLMVersion                string              `json:"vlm_version"`
 	TorchPillowReady          bool                `json:"torch_pillow_ready"`
@@ -133,7 +129,6 @@ type Service struct {
 	ggufInstallMu  sync.Mutex
 	kbInstallMu    sync.Mutex
 	asrInstallMu   sync.Mutex
-	ttsInstallMu       sync.Mutex
 	vlmInstallMu       sync.Mutex
 	mlxAudioInstallMu  sync.Mutex
 	qwenAudioInstallMu sync.Mutex
@@ -459,24 +454,6 @@ func (s *Service) Detect(ctx context.Context) (Status, error) {
 	if asrOK && asrPayload.FasterWhisper {
 		status.ASRVenvReady = true
 		status.ASRPackages = "faster-whisper"
-	}
-
-	if espeakPath := FindEspeakNGForOS(goos, os.Getenv("PATH"), defaultEspeakSearchDirs(goos)); espeakPath != "" {
-		status.EspeakFound = true
-		status.EspeakPath = espeakPath
-	}
-
-	ttsPayload, ttsOK, err := s.probeTTSVenv(ctx)
-	if err != nil {
-		return Status{}, err
-	}
-	if ttsOK {
-		status.TTSVenvReady = ttsPayload.Kokoro && ttsPayload.Soundfile
-		status.TTSPackages = formatTTSPackages(ttsPayload)
-		if !status.EspeakFound && ttsPayload.EspeakFound && strings.TrimSpace(ttsPayload.EspeakPath) != "" {
-			status.EspeakFound = true
-			status.EspeakPath = ttsPayload.EspeakPath
-		}
 	}
 
 	if err := ctx.Err(); err != nil {

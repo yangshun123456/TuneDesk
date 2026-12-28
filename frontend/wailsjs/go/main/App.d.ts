@@ -13,9 +13,15 @@ import {sysmon} from '../models';
 import {task} from '../models';
 import {train} from '../models';
 
+export function ASRPushAudioChunk(arg1:string):Promise<void>;
+
 export function ASRSaveText(arg1:string,arg2:string):Promise<void>;
 
+export function ASRStartStream(arg1:media.ASRStreamRequest):Promise<void>;
+
 export function ASRStop():Promise<void>;
+
+export function ASRStopStream():Promise<media.ASRResult>;
 
 export function ASRTranscribe(arg1:media.ASRRequest):Promise<media.ASRResult>;
 
@@ -103,17 +109,15 @@ export function EnvInstallKB(arg1:string):Promise<void>;
 
 export function EnvInstallMLX(arg1:string,arg2:boolean):Promise<void>;
 
-export function EnvInstallRuntime(arg1:string,arg2:boolean):Promise<void>;
+export function EnvInstallMLXAudio(arg1:string):Promise<void>;
 
-export function EnvInstallTTS(arg1:string):Promise<void>;
+export function EnvInstallQwenAudio(arg1:string):Promise<void>;
+
+export function EnvInstallRuntime(arg1:string,arg2:boolean):Promise<void>;
 
 export function EnvInstallTorchPillow(arg1:string):Promise<void>;
 
 export function EnvInstallVLM(arg1:string):Promise<void>;
-
-export function EnvInstallMLXAudio(arg1:string):Promise<void>;
-
-export function EnvInstallQwenAudio(arg1:string):Promise<void>;
 
 export function ExportImportToOllama(arg1:string,arg2:string):Promise<void>;
 
@@ -196,8 +200,6 @@ export function SettingsSave(arg1:config.Settings):Promise<void>;
 export function SettingsSetHFToken(arg1:string):Promise<void>;
 
 export function SysSnapshot():Promise<sysmon.Snapshot>;
-
-export function TTSListVoices():Promise<Array<media.TTSVoice>>;
 
 export function TTSSaveAudio(arg1:string,arg2:string):Promise<void>;
 

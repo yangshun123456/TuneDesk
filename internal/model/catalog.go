@@ -12,6 +12,7 @@ type PresetModel struct {
 	MinMemGB    int      `json:"min_mem_gb"`
 	Description string   `json:"description"`
 	Tags        []string `json:"tags"`
+	Capability  string   `json:"capability,omitempty"`
 }
 
 var defaultPresets = []PresetModel{
@@ -115,6 +116,28 @@ var defaultPresets = []PresetModel{
 		Description: "Google 轻量高效架构，生成速度较快，适合 8GB/16GB 设备做轻量对话实验。",
 		Tags:        []string{"轻量高速", "8GB可跑"},
 	},
+	{
+		RepoID:      "mlx-community/Qwen3-ASR-0.6B-8bit",
+		Title:       "Qwen3-ASR 0.6B 语音识别（MLX 8-bit）",
+		Family:      "qwen3_asr",
+		Params:      "0.6B",
+		QuantBits:   8,
+		MinMemGB:    4,
+		Description: "Apple Silicon 原生 Metal 加速语音识别模型，支持文件转写与实时麦克风出字（搭配 mlx-audio-venv）。",
+		Tags:        []string{"语音识别", "Metal加速"},
+		Capability:  CapabilityASR,
+	},
+	{
+		RepoID:      "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit",
+		Title:       "Qwen3-TTS 0.6B 预设音色（MLX 8-bit）",
+		Family:      "qwen3_tts",
+		Params:      "0.6B",
+		QuantBits:   8,
+		MinMemGB:    4,
+		Description: "免参考音频、免 espeak-ng 的本地中文/多语言语音合成模型，下载即选即用（搭配 mlx-audio-venv）。",
+		Tags:        []string{"语音合成", "免参考音频"},
+		Capability:  CapabilityTTS,
+	},
 }
 
 var hfDefaultPresets = []PresetModel{
@@ -217,6 +240,28 @@ var hfDefaultPresets = []PresetModel{
 		MinMemGB:    8,
 		Description: "Google 轻量高效架构，适合轻量对话微调实验（需 HF 授权）。",
 		Tags:        []string{"轻量高速", "需授权"},
+	},
+	{
+		RepoID:      "Qwen/Qwen3-ASR-0.6B",
+		Title:       "Qwen3-ASR 0.6B 语音识别（HF 原版）",
+		Family:      "qwen3_asr",
+		Params:      "0.6B",
+		QuantBits:   0,
+		MinMemGB:    4,
+		Description: "官方 Qwen3-ASR 轻量语音识别模型，兼容 Windows CUDA/CPU（搭配 qwen-audio-venv）。",
+		Tags:        []string{"语音识别", "官方原版"},
+		Capability:  CapabilityASR,
+	},
+	{
+		RepoID:      "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+		Title:       "Qwen3-TTS 0.6B 预设音色（HF 原版）",
+		Family:      "qwen3_tts",
+		Params:      "0.6B",
+		QuantBits:   0,
+		MinMemGB:    4,
+		Description: "官方免参考音频 CustomVoice 语音合成模型，兼容 Windows CUDA/CPU（搭配 qwen-audio-venv）。",
+		Tags:        []string{"语音合成", "免参考音频"},
+		Capability:  CapabilityTTS,
 	},
 }
 

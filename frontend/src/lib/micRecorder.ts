@@ -3,8 +3,8 @@ import {
   bytesToBase64,
   calcRMS,
   createPCMChunker,
+  createStreamingResampler16k,
   float32ToPCM16Bytes,
-  resampleTo16k,
 } from './micAudioMath'
 
 const WORKLET_PROCESSOR_NAME = 'tunedesk-pcm-capture'
@@ -25,7 +25,7 @@ export interface MicRecorderOptions {
   onChunk: (pcmBase64: string) => void | Promise<void>
   onLevel: (level: number) => void
   onError: (message: string) => void
-  isWindows?: boolean
+  isWindows?: boolean | (() => boolean)
 }
 
 export interface MicRecorder {
@@ -63,7 +63,9 @@ export function translateMicError(err: unknown, isWindows: boolean): string {
 }
 
 export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
-  const isWindows = Boolean(opts.isWindows)
+  const resolveIsWindows = () =>
+    typeof opts.isWindows === 'function' ? opts.isWindows() : Boolean(opts.isWindows)
+  let sessionEpoch = 0
   let active = false
   let stopping = false
   let stream: MediaStream | null = null
@@ -72,6 +74,7 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
   let workletNode: AudioWorkletNode | null = null
   let processorNode: ScriptProcessorNode | null = null
   let silentGain: GainNode | null = null
+  let resampler = createStreamingResampler16k(16000)
   let chunker = createPCMChunker(CHUNK_SAMPLES)
   let pushChain: Promise<void> = Promise.resolve()
   let onEndedHandler: (() => void) | null = null
@@ -89,9 +92,9 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
       })
   }
 
-  function handleFloat32Frame(frame: Float32Array, inputRate: number): void {
+  function handleFloat32Frame(frame: Float32Array): void {
     if (!active || stopping) return
-    const resampled = resampleTo16k(frame, inputRate)
+    const resampled = resampler.push(frame)
     const chunks = chunker.push(resampled)
     for (const c of chunks) {
       enqueueChunk(c)
@@ -161,12 +164,14 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
       throw new Error('当前环境不支持麦克风采集接口（navigator.mediaDevices.getUserMedia 不可用）。')
     }
 
+    const epoch = ++sessionEpoch
     stopping = false
     chunker = createPCMChunker(CHUNK_SAMPLES)
     pushChain = Promise.resolve()
 
+    let acquired: MediaStream
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      acquired = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -175,8 +180,21 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
         },
       })
     } catch (err) {
-      throw new Error(translateMicError(err, isWindows))
+      if (epoch !== sessionEpoch) return
+      throw new Error(translateMicError(err, resolveIsWindows()))
     }
+
+    if (epoch !== sessionEpoch) {
+      for (const track of acquired.getTracks()) {
+        try {
+          track.stop()
+        } catch {
+          // 忽略取消清理异常
+        }
+      }
+      return
+    }
+    stream = acquired
 
     try {
       const AudioCtxCtor =
@@ -185,31 +203,42 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
       if (!AudioCtxCtor) {
         throw new Error('当前环境不支持 Web Audio API。')
       }
-      audioCtx = new AudioCtxCtor()
-      if (audioCtx.state === 'suspended') {
-        await audioCtx.resume()
+      const ctx = new AudioCtxCtor()
+      audioCtx = ctx
+      if (ctx.state === 'suspended') {
+        await ctx.resume()
       }
-      sourceNode = audioCtx.createMediaStreamSource(stream)
-      silentGain = audioCtx.createGain()
+      if (epoch !== sessionEpoch || !stream || !audioCtx) {
+        releaseGraph()
+        releaseMedia()
+        return
+      }
+      sourceNode = ctx.createMediaStreamSource(stream)
+      silentGain = ctx.createGain()
       silentGain.gain.value = 0
-      const inputRate = audioCtx.sampleRate
+      resampler = createStreamingResampler16k(ctx.sampleRate)
 
       let workletOK = false
-      if (typeof AudioWorkletNode === 'function' && audioCtx.audioWorklet) {
+      if (typeof AudioWorkletNode === 'function' && ctx.audioWorklet) {
         const blobURL = URL.createObjectURL(
           new Blob([WORKLET_CODE], { type: 'application/javascript' }),
         )
         try {
-          await audioCtx.audioWorklet.addModule(blobURL)
-          const node = new AudioWorkletNode(audioCtx, WORKLET_PROCESSOR_NAME)
+          await ctx.audioWorklet.addModule(blobURL)
+          if (epoch !== sessionEpoch || !audioCtx || !sourceNode || !silentGain) {
+            releaseGraph()
+            releaseMedia()
+            return
+          }
+          const node = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME)
           node.port.onmessage = (event: MessageEvent<Float32Array>) => {
             if (event.data instanceof Float32Array) {
-              handleFloat32Frame(event.data, inputRate)
+              handleFloat32Frame(event.data)
             }
           }
           sourceNode.connect(node)
           node.connect(silentGain)
-          silentGain.connect(audioCtx.destination)
+          silentGain.connect(ctx.destination)
           workletNode = node
           workletOK = true
         } catch {
@@ -219,15 +248,21 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
         }
       }
 
+      if (epoch !== sessionEpoch || !audioCtx || !sourceNode || !silentGain) {
+        releaseGraph()
+        releaseMedia()
+        return
+      }
+
       if (!workletOK) {
-        const proc = audioCtx.createScriptProcessor(CHUNK_SAMPLES, 1, 1)
+        const proc = ctx.createScriptProcessor(CHUNK_SAMPLES, 1, 1)
         proc.onaudioprocess = (ev: AudioProcessingEvent) => {
           const input = ev.inputBuffer.getChannelData(0)
-          handleFloat32Frame(new Float32Array(input), inputRate)
+          handleFloat32Frame(new Float32Array(input))
         }
         sourceNode.connect(proc)
         proc.connect(silentGain)
-        silentGain.connect(audioCtx.destination)
+        silentGain.connect(ctx.destination)
         processorNode = proc
       }
 
@@ -243,16 +278,25 @@ export function createMicRecorder(opts: MicRecorderOptions): MicRecorder {
     } catch (err) {
       releaseGraph()
       releaseMedia()
-      throw new Error(translateMicError(err, isWindows))
+      if (epoch !== sessionEpoch) return
+      throw new Error(translateMicError(err, resolveIsWindows()))
     }
   }
 
   async function stop(): Promise<void> {
+    sessionEpoch++
     if (!active && !stream && !audioCtx) return
     stopping = true
     active = false
     releaseGraph()
 
+    const rem = resampler.flush()
+    if (rem.length > 0) {
+      const remChunks = chunker.push(rem)
+      for (const c of remChunks) {
+        enqueueChunk(c)
+      }
+    }
     const tail = chunker.flush()
     if (tail && tail.length > 0) {
       enqueueChunk(tail)

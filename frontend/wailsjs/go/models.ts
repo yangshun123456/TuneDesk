@@ -186,10 +186,10 @@ export namespace config {
 	    gguf_tools_dir: string;
 	    asr_venv_dir: string;
 	    asr_models_dir: string;
-	    tts_venv_dir: string;
-	    tts_models_dir: string;
 	    tts_outputs_dir: string;
 	    vlm_venv_dir: string;
+	    mlx_audio_venv_dir: string;
+	    qwen_audio_venv_dir: string;
 	    chat_images_dir: string;
 	    default_artifacts_dir: string;
 	    default_hf_cache_dir: string;
@@ -213,10 +213,10 @@ export namespace config {
 	        this.gguf_tools_dir = source["gguf_tools_dir"];
 	        this.asr_venv_dir = source["asr_venv_dir"];
 	        this.asr_models_dir = source["asr_models_dir"];
-	        this.tts_venv_dir = source["tts_venv_dir"];
-	        this.tts_models_dir = source["tts_models_dir"];
 	        this.tts_outputs_dir = source["tts_outputs_dir"];
 	        this.vlm_venv_dir = source["vlm_venv_dir"];
+	        this.mlx_audio_venv_dir = source["mlx_audio_venv_dir"];
+	        this.qwen_audio_venv_dir = source["qwen_audio_venv_dir"];
 	        this.chat_images_dir = source["chat_images_dir"];
 	        this.default_artifacts_dir = source["default_artifacts_dir"];
 	        this.default_hf_cache_dir = source["default_hf_cache_dir"];
@@ -574,10 +574,6 @@ export namespace env {
 	    kb_packages: string;
 	    asr_venv_ready: boolean;
 	    asr_packages: string;
-	    tts_venv_ready: boolean;
-	    tts_packages: string;
-	    espeak_found: boolean;
-	    espeak_path: string;
 	    vlm_venv_ready: boolean;
 	    vlm_version: string;
 	    torch_pillow_ready: boolean;
@@ -629,10 +625,6 @@ export namespace env {
 	        this.kb_packages = source["kb_packages"];
 	        this.asr_venv_ready = source["asr_venv_ready"];
 	        this.asr_packages = source["asr_packages"];
-	        this.tts_venv_ready = source["tts_venv_ready"];
-	        this.tts_packages = source["tts_packages"];
-	        this.espeak_found = source["espeak_found"];
-	        this.espeak_path = source["espeak_path"];
 	        this.vlm_venv_ready = source["vlm_venv_ready"];
 	        this.vlm_version = source["vlm_version"];
 	        this.torch_pillow_ready = source["torch_pillow_ready"];
@@ -1051,6 +1043,26 @@ export namespace media {
 		}
 	}
 	
+	export class ASRStreamRequest {
+	    engine?: string;
+	    model: string;
+	    model_id?: string;
+	    language: string;
+	    device: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ASRStreamRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.engine = source["engine"];
+	        this.model = source["model"];
+	        this.model_id = source["model_id"];
+	        this.language = source["language"];
+	        this.device = source["device"];
+	    }
+	}
 	export class TTSRequest {
 	    text: string;
 	    voice: string;
@@ -1101,22 +1113,6 @@ export namespace media {
 	        this.duration_sec = source["duration_sec"];
 	        this.device_used = source["device_used"];
 	        this.warning = source["warning"];
-	    }
-	}
-	export class TTSVoice {
-	    id: string;
-	    label: string;
-	    lang: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new TTSVoice(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.id = source["id"];
-	        this.label = source["label"];
-	        this.lang = source["lang"];
 	    }
 	}
 
@@ -1185,6 +1181,7 @@ export namespace model {
 	    max_params: number;
 	    min_bytes: number;
 	    max_bytes: number;
+	    only_usable: boolean;
 	    page: number;
 	    page_size: number;
 	
@@ -1200,6 +1197,7 @@ export namespace model {
 	        this.max_params = source["max_params"];
 	        this.min_bytes = source["min_bytes"];
 	        this.max_bytes = source["max_bytes"];
+	        this.only_usable = source["only_usable"];
 	        this.page = source["page"];
 	        this.page_size = source["page_size"];
 	    }
@@ -1285,6 +1283,7 @@ export namespace model {
 	    min_mem_gb: number;
 	    description: string;
 	    tags: string[];
+	    capability?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new PresetModel(source);
@@ -1300,6 +1299,7 @@ export namespace model {
 	        this.min_mem_gb = source["min_mem_gb"];
 	        this.description = source["description"];
 	        this.tags = source["tags"];
+	        this.capability = source["capability"];
 	    }
 	}
 

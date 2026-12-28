@@ -25,8 +25,7 @@ const (
 	// EngineFasterWhisper / EngineQwen3ASR 为 ASR 引擎标识。
 	EngineFasterWhisper = "faster-whisper"
 	EngineQwen3ASR      = "qwen3-asr"
-	// EngineKokoro / EngineQwen3TTS 为 TTS 引擎标识。
-	EngineKokoro   = "kokoro"
+	// EngineQwen3TTS 为 TTS 引擎标识（已移除内置 Kokoro，强制使用本地 Qwen3-TTS 模型）。
 	EngineQwen3TTS = "qwen3-tts"
 
 	maxCapturedErrLines = 60
@@ -52,7 +51,6 @@ type Service struct {
 	// 测试注入钩子
 	goos              string
 	asrPythonFn       func() string
-	ttsPythonFn       func() string
 	mlxAudioPythonFn  func() string
 	qwenAudioPythonFn func() string
 	modelLookupFn     func(modelID string) (ModelRef, error)
@@ -62,6 +60,7 @@ type Service struct {
 	mu        sync.Mutex
 	asrCancel context.CancelFunc
 	asrActive bool
+	asrStream *asrStreamSession
 	ttsCancel context.CancelFunc
 	ttsActive bool
 }
@@ -91,16 +90,6 @@ func (s *Service) asrPythonPath() string {
 		return ""
 	}
 	return s.env.ASRPythonPath()
-}
-
-func (s *Service) ttsPythonPath() string {
-	if s.ttsPythonFn != nil {
-		return s.ttsPythonFn()
-	}
-	if s.env == nil {
-		return ""
-	}
-	return s.env.TTSPythonPath()
 }
 
 func (s *Service) mlxAudioPythonPath() string {

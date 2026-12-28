@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,17 +19,8 @@ import (
 
 const (
 	maxTTSTextRunes = 5000
-	minTTSSpeed     = 0.7
-	maxTTSSpeed     = 1.5
 	maxRefAudioSize = 50 * 1024 * 1024
 )
-
-// TTSVoice 描述 Kokoro 内置可选音色。
-type TTSVoice struct {
-	ID    string `json:"id"`
-	Label string `json:"label"`
-	Lang  string `json:"lang"`
-}
 
 // TTSRequest 描述一次文字转语音请求。
 type TTSRequest struct {
@@ -57,30 +46,7 @@ type TTSResult struct {
 	Warning      string  `json:"warning,omitempty"`
 }
 
-// ListVoices 返回首版支持的全部 Kokoro 中英文音色（z / a / b）。
-func ListVoices() []TTSVoice {
-	return []TTSVoice{
-		{ID: "zf_xiaobei", Label: "晓贝（中文女声）", Lang: "z"},
-		{ID: "zf_xiaoni", Label: "晓妮（中文女声）", Lang: "z"},
-		{ID: "zf_xiaoxiao", Label: "晓晓（中文女声）", Lang: "z"},
-		{ID: "zf_xiaoyi", Label: "晓伊（中文女声）", Lang: "z"},
-		{ID: "zm_yunjian", Label: "云健（中文男声）", Lang: "z"},
-		{ID: "zm_yunxi", Label: "云希（中文男声）", Lang: "z"},
-		{ID: "zm_yunxia", Label: "云夏（中文男声）", Lang: "z"},
-		{ID: "zm_yunyang", Label: "云扬（中文男声）", Lang: "z"},
-		{ID: "af_heart", Label: "Heart（美式女声）", Lang: "a"},
-		{ID: "af_bella", Label: "Bella（美式女声）", Lang: "a"},
-		{ID: "af_nicole", Label: "Nicole（美式女声）", Lang: "a"},
-		{ID: "am_adam", Label: "Adam（美式男声）", Lang: "a"},
-		{ID: "am_michael", Label: "Michael（美式男声）", Lang: "a"},
-		{ID: "bf_emma", Label: "Emma（英式女声）", Lang: "b"},
-		{ID: "bf_isabella", Label: "Isabella（英式女声）", Lang: "b"},
-		{ID: "bm_george", Label: "George（英式男声）", Lang: "b"},
-		{ID: "bm_lewis", Label: "Lewis（英式男声）", Lang: "b"},
-	}
-}
-
-// Synthesize 执行本地 Kokoro 文本转语音并返回 WAV 文件路径与 base64 试听链接（同时最多 1 个任务）。
+// Synthesize 使用本地下载的 Qwen3-TTS 模型执行文字转语音并返回 WAV 文件路径与 base64 试听链接（同时最多 1 个任务）。
 func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, error) {
 	text := strings.TrimSpace(req.Text)
 	if text == "" {
@@ -92,7 +58,21 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 
 	engine := strings.ToLower(strings.TrimSpace(req.Engine))
 	if engine == "" {
-		engine = EngineKokoro
+		engine = EngineQwen3TTS
+	}
+	if engine != EngineQwen3TTS {
+		return TTSResult{}, errorsx.New(
+			"invalid_tts_input",
+			"已移除内置 Kokoro 引擎，仅支持本地下载的 Qwen3-TTS 模型（qwen3-tts）。",
+			engine,
+		)
+	}
+	if strings.TrimSpace(req.ModelID) == "" {
+		return TTSResult{}, errorsx.New(
+			"invalid_model",
+			"请先在「模型下载与库」下载并选择一个本地 Qwen3-TTS 模型。",
+			"empty model_id",
+		)
 	}
 
 	if err := os.MkdirAll(s.paths.TTSOutputsDir, 0o755); err != nil {
@@ -101,143 +81,72 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 	outName := fmt.Sprintf("tts-%d.wav", time.Now().UnixNano())
 	outPath := filepath.Join(s.paths.TTSOutputsDir, outName)
 
-	var (
-		spec      task.ProcessSpec
-		taskTitle string
-	)
-	switch engine {
-	case EngineKokoro:
-		lang := strings.ToLower(strings.TrimSpace(req.Lang))
-		if lang == "" {
-			lang = "z"
+	ref, err := s.lookupModel(req.ModelID)
+	if err != nil {
+		return TTSResult{}, err
+	}
+	pythonPath, backend, helperScript, err := s.resolveQwenAudioRuntime(ref, "tts")
+	if err != nil {
+		return TTSResult{}, err
+	}
+	variant := strings.ToLower(strings.TrimSpace(ref.TTSModelType))
+	switch variant {
+	case "custom_voice":
+		if strings.TrimSpace(req.Voice) == "" {
+			return TTSResult{}, errorsx.New("invalid_tts_input", "CustomVoice 模式请选择或输入音色。", "empty voice")
 		}
-		if lang != "z" && lang != "a" && lang != "b" {
-			return TTSResult{}, errorsx.New("invalid_tts_input", "首版仅支持中文（z）、美式英语（a）、英式英语（b）。", lang)
+	case "voice_design":
+		if strings.TrimSpace(req.Instruct) == "" {
+			return TTSResult{}, errorsx.New("invalid_tts_input", "VoiceDesign 模式请填写音色描述（instruct）。", "empty instruct")
 		}
-		voice := strings.TrimSpace(req.Voice)
-		if voice == "" {
-			voice = "zf_xiaobei"
-		}
-		speed := req.Speed
-		if speed == 0 {
-			speed = 1.0
-		}
-		if math.IsNaN(speed) || math.IsInf(speed, 0) || speed < minTTSSpeed || speed > maxTTSSpeed {
-			return TTSResult{}, errorsx.New("invalid_tts_input", "语速必须设置在 0.7 到 1.5 之间。", fmt.Sprintf("speed=%v", speed))
-		}
-
-		pythonPath := s.ttsPythonPath()
-		if strings.TrimSpace(pythonPath) == "" || (s.ttsPythonFn == nil && !isRegularFile(pythonPath)) {
-			return TTSResult{}, errorsx.New(
-				errorsx.CodeMissingDependency,
-				"语音合成环境尚未安装：请先点击「一键安装语音合成环境」。",
-				"tts-venv python not found: "+pythonPath,
-			)
-		}
-		helperScript := filepath.Join(s.paths.ScriptsDir, "tts_helper.py")
-		if !isRegularFile(helperScript) {
-			return TTSResult{}, errorsx.New(
-				errorsx.CodeMissingDependency,
-				"未找到内置脚本 tts_helper.py，请重启应用后重试。",
-				helperScript,
-			)
-		}
-		if err := os.MkdirAll(s.paths.TTSModelsDir, 0o755); err != nil {
-			return TTSResult{}, fmt.Errorf("create tts models dir: %w", err)
-		}
-
-		ttsEnv := append([]string{}, s.buildEnv()...)
-		ttsEnv = append(ttsEnv,
-			"HF_HOME="+s.paths.TTSModelsDir,
-			"HF_HUB_CACHE="+filepath.Join(s.paths.TTSModelsDir, "hub"),
-		)
-		taskTitle = "本地文字转语音 (" + voice + ")"
-		spec = task.ProcessSpec{
-			Cmd: pythonPath,
-			Args: []string{
-				helperScript,
-				"synthesize",
-				"--text=" + text,
-				"--voice=" + voice,
-				"--lang=" + lang,
-				"--speed=" + strconv.FormatFloat(speed, 'f', 2, 64),
-				"--output=" + outPath,
-				"--cache-dir=" + s.paths.TTSModelsDir,
-			},
-			Env: ttsEnv,
-		}
-
-	case EngineQwen3TTS:
-		ref, err := s.lookupModel(req.ModelID)
-		if err != nil {
+	case "base":
+		if err := validateRefAudioFile(req.RefAudioPath); err != nil {
 			return TTSResult{}, err
 		}
-		pythonPath, backend, helperScript, err := s.resolveQwenAudioRuntime(ref, "tts")
-		if err != nil {
-			return TTSResult{}, err
-		}
-		variant := strings.ToLower(strings.TrimSpace(ref.TTSModelType))
-		switch variant {
-		case "custom_voice":
-			if strings.TrimSpace(req.Voice) == "" {
-				return TTSResult{}, errorsx.New("invalid_tts_input", "CustomVoice 模式请选择或输入音色。", "empty voice")
-			}
-		case "voice_design":
-			if strings.TrimSpace(req.Instruct) == "" {
-				return TTSResult{}, errorsx.New("invalid_tts_input", "VoiceDesign 模式请填写音色描述（instruct）。", "empty instruct")
-			}
-		case "base":
-			if err := validateRefAudioFile(req.RefAudioPath); err != nil {
-				return TTSResult{}, err
-			}
-		default:
-			return TTSResult{}, errorsx.New(
-				"invalid_tts_input",
-				"未识别的 Qwen3-TTS 变体（tts_model_type 必须为 custom_voice / voice_design / base）。",
-				fmt.Sprintf("model=%s tts_model_type=%q", ref.ID, ref.TTSModelType),
-			)
-		}
-
-		lang := strings.TrimSpace(req.Lang)
-		if lang == "" {
-			lang = "Chinese"
-		}
-		device := strings.ToLower(strings.TrimSpace(req.Device))
-		if device == "" {
-			device = "auto"
-		}
-		taskTitle = "Qwen3-TTS 合成 (" + variant + ")"
-		args := []string{
-			helperScript,
-			"tts",
-			"--backend=" + backend,
-			"--model-dir=" + ref.LocalPath,
-			"--text=" + text,
-			"--output=" + outPath,
-			"--language=" + lang,
-			"--variant=" + variant,
-			"--device=" + device,
-		}
-		if v := strings.TrimSpace(req.Voice); v != "" {
-			args = append(args, "--speaker="+v)
-		}
-		if ins := strings.TrimSpace(req.Instruct); ins != "" {
-			args = append(args, "--instruct="+ins)
-		}
-		if ra := strings.TrimSpace(req.RefAudioPath); ra != "" {
-			args = append(args, "--ref-audio="+ra)
-		}
-		if rt := strings.TrimSpace(req.RefText); rt != "" {
-			args = append(args, "--ref-text="+rt)
-		}
-		spec = task.ProcessSpec{
-			Cmd:  pythonPath,
-			Args: args,
-			Env:  s.buildQwenOfflineEnv(),
-		}
-
 	default:
-		return TTSResult{}, errorsx.New("invalid_tts_input", "不支持的语音合成引擎："+engine, engine)
+		return TTSResult{}, errorsx.New(
+			"invalid_tts_input",
+			"未识别的 Qwen3-TTS 变体（tts_model_type 必须为 custom_voice / voice_design / base）。",
+			fmt.Sprintf("model=%s tts_model_type=%q", ref.ID, ref.TTSModelType),
+		)
+	}
+
+	lang := strings.TrimSpace(req.Lang)
+	if lang == "" {
+		lang = "Chinese"
+	}
+	device := strings.ToLower(strings.TrimSpace(req.Device))
+	if device == "" {
+		device = "auto"
+	}
+	taskTitle := "Qwen3-TTS 合成 (" + variant + ")"
+	args := []string{
+		helperScript,
+		"tts",
+		"--backend=" + backend,
+		"--model-dir=" + ref.LocalPath,
+		"--text=" + text,
+		"--output=" + outPath,
+		"--language=" + lang,
+		"--variant=" + variant,
+		"--device=" + device,
+	}
+	if v := strings.TrimSpace(req.Voice); v != "" {
+		args = append(args, "--speaker="+v)
+	}
+	if ins := strings.TrimSpace(req.Instruct); ins != "" {
+		args = append(args, "--instruct="+ins)
+	}
+	if ra := strings.TrimSpace(req.RefAudioPath); ra != "" {
+		args = append(args, "--ref-audio="+ra)
+	}
+	if rt := strings.TrimSpace(req.RefText); rt != "" {
+		args = append(args, "--ref-text="+rt)
+	}
+	spec := task.ProcessSpec{
+		Cmd:  pythonPath,
+		Args: args,
+		Env:  s.buildQwenOfflineEnv(),
 	}
 
 	s.mu.Lock()
@@ -276,7 +185,7 @@ func (s *Service) Synthesize(ctx context.Context, req TTSRequest) (TTSResult, er
 		}
 	)
 
-	err := s.runner()(runCtx, spec, func(stream, line string) {
+	err = s.runner()(runCtx, spec, func(stream, line string) {
 		if s.tasks != nil && taskID != "" {
 			s.tasks.AppendLog(taskID, stream, line)
 		}

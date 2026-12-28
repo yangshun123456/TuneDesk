@@ -21,6 +21,7 @@ import {
 import ErrorCard from '@/components/ErrorCard.vue'
 import LogPanel from '@/components/LogPanel.vue'
 import {
+  assessHFModelCompatibility,
   basenamePath,
   estimateHFModelFit,
   formatBytes,
@@ -50,8 +51,23 @@ const workbench = useWorkbench()
 const activeTab = ref<ModelsTab>('local')
 
 // 搜索与下载
+const presetCapabilityFilter = ref<'all' | 'llm' | 'asr' | 'tts'>('all')
+const filteredPresets = computed(() => {
+  if (presetCapabilityFilter.value === 'all') return modelsStore.presets
+  return modelsStore.presets.filter(
+    (p) => (p.capability || 'llm') === presetCapabilityFilter.value,
+  )
+})
+const USABLE_CATEGORIES = new Set([
+  'all',
+  'text-generation',
+  'image-text-to-text',
+  'automatic-speech-recognition',
+  'text-to-speech',
+])
 const searchQuery = ref('')
 const searchCategory = ref('text-generation')
+const onlyUsable = ref(true)
 const searchParamRange = ref<'all' | 'le1b' | '1b_4b' | '4b_9b' | '9b_20b' | 'gt20b'>('all')
 const searchSizeRange = ref<'all' | 'lt2g' | '2_6g' | '6_12g' | 'gt12g'>('all')
 const pageSize = ref(20)
@@ -97,7 +113,7 @@ watch(
   () => activeTab.value,
   (tab) => {
     if (tab === 'search' && !modelsStore.searchHasLoaded && !modelsStore.searching) {
-      void modelsStore.searchHFPage(searchQuery.value, 1, pageSize.value)
+      void runSearch(searchQuery.value, 1)
     }
   },
 )
@@ -174,6 +190,9 @@ function isDownloadUnrecognized(item: { status: string; message: string }): bool
 }
 
 async function runSearch(query: string, page: number): Promise<void> {
+  if (onlyUsable.value && !USABLE_CATEGORIES.has(searchCategory.value)) {
+    searchCategory.value = 'text-generation'
+  }
   const paramBounds = PARAM_RANGE_BOUNDS[searchParamRange.value]
   const sizeBounds = SIZE_RANGE_BOUNDS[searchSizeRange.value]
   await modelsStore.searchHFPageFiltered(
@@ -185,6 +204,7 @@ async function runSearch(query: string, page: number): Promise<void> {
     pageSize.value,
     sizeBounds.min,
     sizeBounds.max,
+    onlyUsable.value,
   )
 }
 
@@ -204,6 +224,7 @@ async function handleClearSearch(): Promise<void> {
 async function handleResetAllFilters(): Promise<void> {
   searchQuery.value = ''
   searchCategory.value = 'text-generation'
+  onlyUsable.value = true
   searchParamRange.value = 'all'
   searchSizeRange.value = 'all'
   await runSearch('', 1)
@@ -220,6 +241,7 @@ async function handleSearchPage(nextPage: number): Promise<void> {
     pageSize.value,
     modelsStore.lastMinBytes,
     modelsStore.lastMaxBytes,
+    modelsStore.lastOnlyUsable,
   )
 }
 
@@ -233,6 +255,7 @@ async function handlePageSizeChange(): Promise<void> {
     pageSize.value,
     modelsStore.lastMinBytes,
     modelsStore.lastMaxBytes,
+    modelsStore.lastOnlyUsable,
   )
 }
 
@@ -636,13 +659,47 @@ async function submitConvert(): Promise<void> {
           <div>
             <h3 class="section-title">精选推荐模型</h3>
             <p class="section-sub">
-              已根据当前{{ envStore.isTorch ? (envStore.vramGB > 0 ? '显存' : '系统内存') : '统一内存' }}（{{ totalMemGB > 0 ? `${totalMemGB.toFixed(0)} GB` : '检测中' }}）评估适配度
+              全部均为当前平台可直接运行的 safetensors 模型 · 已根据{{ envStore.isTorch ? (envStore.vramGB > 0 ? '显存' : '系统内存') : '统一内存' }}（{{ totalMemGB > 0 ? `${totalMemGB.toFixed(0)} GB` : '检测中' }}）评估适配度
             </p>
+          </div>
+          <div class="preset-filter-group">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="presetCapabilityFilter === 'all' ? 'btn-primary' : 'btn-secondary'"
+              @click="presetCapabilityFilter = 'all'"
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="presetCapabilityFilter === 'llm' ? 'btn-primary' : 'btn-secondary'"
+              @click="presetCapabilityFilter = 'llm'"
+            >
+              语言对话
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="presetCapabilityFilter === 'asr' ? 'btn-primary' : 'btn-secondary'"
+              @click="presetCapabilityFilter = 'asr'"
+            >
+              语音识别 ASR
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="presetCapabilityFilter === 'tts' ? 'btn-primary' : 'btn-secondary'"
+              @click="presetCapabilityFilter = 'tts'"
+            >
+              语音合成 TTS
+            </button>
           </div>
         </div>
         <div class="panel-body">
           <div class="preset-grid">
-            <article v-for="p in modelsStore.presets" :key="p.repo_id" class="preset-card">
+            <article v-for="p in filteredPresets" :key="p.repo_id" class="preset-card">
               <div class="preset-head">
                 <div>
                   <div class="preset-title">{{ p.title }}</div>
@@ -654,6 +711,8 @@ async function submitConvert(): Promise<void> {
               </div>
               <p class="preset-desc">{{ p.description }}</p>
               <div class="preset-meta">
+                <span v-if="p.capability === 'asr'" class="badge badge-accent">ASR</span>
+                <span v-else-if="p.capability === 'tts'" class="badge badge-accent">TTS</span>
                 <span class="badge badge-neutral">{{ p.params }}</span>
                 <span class="badge badge-accent tabular-nums">{{ formatQuantLabel(p.quant_bits) }}</span>
                 <span v-for="t in p.tags?.slice(0, 2)" :key="t" class="badge badge-neutral">{{ t }}</span>
@@ -703,67 +762,69 @@ async function submitConvert(): Promise<void> {
             </p>
           </div>
           <form class="search-form" @submit.prevent="handleSearch">
+            <label class="usable-toggle" title="仅显示 TuneDesk 当前平台可直接入库运行的模型（自动排除 GGUF / ONNX / Whisper / Kokoro 等）">
+              <input v-model="onlyUsable" type="checkbox" @change="handleFilterChange" />
+              <span>仅看可用模型</span>
+            </label>
             <select
               v-model="searchCategory"
               class="select select-sm filter-select"
               title="按模型类别筛选"
               @change="handleFilterChange"
             >
-              <option value="all">全部类别</option>
-              <optgroup label="文本与语言">
+              <option value="all">{{ onlyUsable ? '全部可用类别' : '全部类别' }}</option>
+              <optgroup label="TuneDesk 可直接运行">
                 <option value="text-generation">语言 / 对话模型</option>
-                <option value="text2text-generation">文本到文本生成</option>
-                <option value="fill-mask">掩码填充</option>
-                <option value="summarization">文本摘要</option>
-                <option value="translation">机器翻译</option>
-                <option value="question-answering">抽取式问答</option>
-                <option value="table-question-answering">表格问答</option>
-                <option value="text-classification">文本分类</option>
-                <option value="token-classification">序列标注 / NER</option>
-                <option value="zero-shot-classification">零样本分类</option>
-                <option value="feature-extraction">向量嵌入 (Embedding)</option>
-                <option value="sentence-similarity">句向量 / 相似度</option>
-              </optgroup>
-              <optgroup label="多模态 / 视觉语言">
                 <option value="image-text-to-text">识图对话 (VLM)</option>
-                <option value="visual-question-answering">视觉问答 (VQA)</option>
-                <option value="document-question-answering">文档问答 / 解析</option>
-                <option value="video-text-to-text">视频理解</option>
-                <option value="any-to-any">全模态 (Any-to-Any)</option>
+                <option value="automatic-speech-recognition">语音识别 (Qwen3-ASR)</option>
+                <option value="text-to-speech">语音合成 (Qwen3-TTS)</option>
               </optgroup>
-              <optgroup label="图像与视觉">
-                <option value="text-to-image">文生图</option>
-                <option value="image-to-image">图生图 / 编辑</option>
-                <option value="image-to-text">图生文 / Caption</option>
-                <option value="object-detection">目标检测</option>
-                <option value="image-segmentation">图像分割</option>
-                <option value="image-classification">图像分类</option>
-                <option value="depth-estimation">深度估计</option>
-                <option value="zero-shot-image-classification">零样本图像分类</option>
-                <option value="image-feature-extraction">图像特征提取</option>
-                <option value="keypoint-detection">关键点检测</option>
-              </optgroup>
-              <optgroup label="语音与音频">
-                <option value="automatic-speech-recognition">语音识别 (ASR)</option>
-                <option value="text-to-speech">语音合成 (TTS)</option>
-                <option value="text-to-audio">文生音频 / 音效 / 音乐</option>
-                <option value="audio-classification">音频分类</option>
-                <option value="audio-to-audio">音频转换 / 分离</option>
-              </optgroup>
-              <optgroup label="视频与 3D">
-                <option value="text-to-video">文生视频</option>
-                <option value="image-to-video">图生视频</option>
-                <option value="video-classification">视频分类</option>
-                <option value="text-to-3d">文生 3D</option>
-                <option value="image-to-3d">图生 3D</option>
-              </optgroup>
-              <optgroup label="其他">
-                <option value="tabular-classification">表格分类</option>
-                <option value="tabular-regression">表格回归</option>
-                <option value="reinforcement-learning">强化学习</option>
-                <option value="graph-ml">图机器学习</option>
-                <option value="robotics">机器人 / VLA</option>
-              </optgroup>
+              <template v-if="!onlyUsable">
+                <optgroup label="其他文本任务（暂不可直用）">
+                  <option value="text2text-generation">文本到文本生成</option>
+                  <option value="fill-mask">掩码填充</option>
+                  <option value="summarization">文本摘要</option>
+                  <option value="translation">机器翻译</option>
+                  <option value="question-answering">抽取式问答</option>
+                  <option value="table-question-answering">表格问答</option>
+                  <option value="text-classification">文本分类</option>
+                  <option value="token-classification">序列标注 / NER</option>
+                  <option value="zero-shot-classification">零样本分类</option>
+                  <option value="feature-extraction">向量嵌入 (Embedding)</option>
+                  <option value="sentence-similarity">句向量 / 相似度</option>
+                </optgroup>
+                <optgroup label="其他多模态与视觉（暂不可直用）">
+                  <option value="visual-question-answering">视觉问答 (VQA)</option>
+                  <option value="document-question-answering">文档问答 / 解析</option>
+                  <option value="video-text-to-text">视频理解</option>
+                  <option value="any-to-any">全模态 (Any-to-Any)</option>
+                  <option value="text-to-image">文生图</option>
+                  <option value="image-to-image">图生图 / 编辑</option>
+                  <option value="image-to-text">图生文 / Caption</option>
+                  <option value="object-detection">目标检测</option>
+                  <option value="image-segmentation">图像分割</option>
+                  <option value="image-classification">图像分类</option>
+                  <option value="depth-estimation">深度估计</option>
+                  <option value="zero-shot-image-classification">零样本图像分类</option>
+                  <option value="image-feature-extraction">图像特征提取</option>
+                  <option value="keypoint-detection">关键点检测</option>
+                </optgroup>
+                <optgroup label="其他音频、视频与 3D（暂不可直用）">
+                  <option value="text-to-audio">文生音频 / 音效 / 音乐</option>
+                  <option value="audio-classification">音频分类</option>
+                  <option value="audio-to-audio">音频转换 / 分离</option>
+                  <option value="text-to-video">文生视频</option>
+                  <option value="image-to-video">图生视频</option>
+                  <option value="video-classification">视频分类</option>
+                  <option value="text-to-3d">文生 3D</option>
+                  <option value="image-to-3d">图生 3D</option>
+                  <option value="tabular-classification">表格分类</option>
+                  <option value="tabular-regression">表格回归</option>
+                  <option value="reinforcement-learning">强化学习</option>
+                  <option value="graph-ml">图机器学习</option>
+                  <option value="robotics">机器人 / VLA</option>
+                </optgroup>
+              </template>
             </select>
             <select
               v-model="searchParamRange"
@@ -827,27 +888,45 @@ async function submitConvert(): Promise<void> {
         </div>
 
         <div v-else-if="modelsStore.searchResults.length === 0" class="empty-state">
-          <div class="empty-state-icon"><Search :size="18" /></div>
+          <div class="empty-state-icon">
+            <AlertCircle v-if="modelsStore.searchError" :size="18" />
+            <Search v-else :size="18" />
+          </div>
           <h4 class="empty-state-title">
-            {{ modelsStore.searchHasLoaded ? '未找到匹配的模型' : '输入关键词或直接点「搜索」浏览热门模型' }}
+            {{
+              modelsStore.searchError
+                ? '加载模型列表失败'
+                : modelsStore.searchHasLoaded
+                  ? '未找到匹配的模型'
+                  : '输入关键词或直接点「搜索」浏览热门模型'
+            }}
           </h4>
-          <p v-if="modelsStore.lastSearchQuery" class="empty-state-desc">
-            请尝试更短的关键词，或清空搜索查看默认热门模型列表。
-          </p>
-          <p v-else-if="envStore.isTorch" class="empty-state-desc">
-            建议搜索标准 Hugging Face safetensors 仓库，如 <code>Qwen/Qwen2.5-0.5B-Instruct</code> 或 <code>Qwen/Qwen2.5-1.5B-Instruct</code>。
-          </p>
-          <p v-else class="empty-state-desc">
-            建议搜索 <code>Qwen3</code>、<code>DeepSeek</code> 或清空搜索浏览 <code>mlx-community</code> 热门量化模型。
-          </p>
-          <button
-            v-if="modelsStore.lastSearchQuery || searchParamRange !== 'all' || searchSizeRange !== 'all' || searchCategory !== 'text-generation'"
-            type="button"
-            class="btn btn-sm btn-secondary"
-            @click="handleResetAllFilters"
-          >
-            重置筛选，浏览热门语言模型
-          </button>
+          <template v-if="modelsStore.searchError">
+            <p class="empty-state-desc">{{ modelsStore.searchError.userMessage }}</p>
+            <button type="button" class="btn btn-sm btn-primary" @click="handleSearch">
+              <RefreshCw :size="12" />
+              <span>重试加载</span>
+            </button>
+          </template>
+          <template v-else>
+            <p v-if="modelsStore.lastSearchQuery" class="empty-state-desc">
+              请尝试更短的关键词，或清空搜索查看默认热门模型列表。
+            </p>
+            <p v-else-if="envStore.isTorch" class="empty-state-desc">
+              建议搜索标准 Hugging Face safetensors 仓库，如 <code>Qwen/Qwen2.5-0.5B-Instruct</code> 或 <code>Qwen/Qwen2.5-1.5B-Instruct</code>。
+            </p>
+            <p v-else class="empty-state-desc">
+              建议搜索 <code>Qwen3</code>、<code>DeepSeek</code> 或清空搜索浏览 <code>mlx-community</code> 热门量化模型。
+            </p>
+            <button
+              v-if="modelsStore.lastSearchQuery || !onlyUsable || searchParamRange !== 'all' || searchSizeRange !== 'all' || searchCategory !== 'text-generation'"
+              type="button"
+              class="btn btn-sm btn-secondary"
+              @click="handleResetAllFilters"
+            >
+              重置筛选，浏览热门语言模型
+            </button>
+          </template>
         </div>
 
         <template v-else>
@@ -893,22 +972,40 @@ async function submitConvert(): Promise<void> {
                   </td>
                   <td class="tabular-nums nowrap-cell">
                     <template v-if="item.est_size_bytes > 0">
-                      <div class="mem-est-main">
-                        微调 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).trainGB.toFixed(1) }} GB
-                      </div>
-                      <div class="field-hint">
-                        推理 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).inferGB.toFixed(1) }} GB
-                      </div>
+                      <template
+                        v-if="!assessHFModelCompatibility(item.repo_id, item.pipeline_tag, item.tags, envStore.isTorch).usable"
+                      >
+                        <div class="field-hint">—</div>
+                      </template>
+                      <template
+                        v-else-if="
+                          assessHFModelCompatibility(item.repo_id, item.pipeline_tag, item.tags, envStore.isTorch).capability === 'asr' ||
+                          assessHFModelCompatibility(item.repo_id, item.pipeline_tag, item.tags, envStore.isTorch).capability === 'tts'
+                        "
+                      >
+                        <div class="mem-est-main">
+                          推理 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch, item.pipeline_tag).inferGB.toFixed(1) }} GB
+                        </div>
+                        <div class="field-hint">仅语音推理</div>
+                      </template>
+                      <template v-else>
+                        <div class="mem-est-main">
+                          微调 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch, item.pipeline_tag).trainGB.toFixed(1) }} GB
+                        </div>
+                        <div class="field-hint">
+                          推理 ≈ {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch, item.pipeline_tag).inferGB.toFixed(1) }} GB
+                        </div>
+                      </template>
                     </template>
                     <span v-else class="field-hint">—</span>
                   </td>
                   <td class="nowrap-cell">
                     <span
                       class="badge"
-                      :class="estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).cls"
-                      :title="estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).detail"
+                      :class="estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch, item.pipeline_tag).cls"
+                      :title="estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch, item.pipeline_tag).detail"
                     >
-                      {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch).label }}
+                      {{ estimateHFModelFit(item.est_size_bytes, item.repo_id, item.tags, totalMemGB, envStore.isTorch, item.pipeline_tag).label }}
                     </span>
                   </td>
                   <td class="tabular-nums nowrap-cell">
@@ -926,6 +1023,15 @@ async function submitConvert(): Promise<void> {
                       @click="activeTab = 'local'"
                     >
                       已下载
+                    </button>
+                    <button
+                      v-else-if="!assessHFModelCompatibility(item.repo_id, item.pipeline_tag, item.tags, envStore.isTorch).usable"
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled
+                      :title="assessHFModelCompatibility(item.repo_id, item.pipeline_tag, item.tags, envStore.isTorch).detail"
+                    >
+                      不可直用
                     </button>
                     <button
                       v-else
@@ -1547,5 +1653,29 @@ async function submitConvert(): Promise<void> {
   flex-direction: column;
   gap: 2px;
   font-size: 12.5px;
+}
+
+.preset-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.usable-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.usable-toggle input {
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 </style>

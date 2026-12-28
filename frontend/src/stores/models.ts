@@ -39,14 +39,17 @@ export const useModelsStore = defineStore('models', () => {
   const lastMaxParams = ref(0)
   const lastMinBytes = ref(0)
   const lastMaxBytes = ref(0)
+  const lastOnlyUsable = ref(true)
   const downloads = ref<Record<string, DownloadTaskItem>>({})
   const loadingPresets = ref(false)
   const loadingLocal = ref(false)
   const searching = ref(false)
+  const searchError = ref<FrontendError | null>(null)
   const error = ref<FrontendError | null>(null)
 
   let unsubs: Array<() => void> = []
   let initialized = false
+  let searchSeq = 0
 
   const activeDownloads = computed(() =>
     Object.values(downloads.value).filter((item) => item.status === 'running'),
@@ -118,8 +121,11 @@ export const useModelsStore = defineStore('models', () => {
     pageSize = 20,
     minBytes = 0,
     maxBytes = 0,
+    onlyUsable = false,
   ): Promise<HFModelItem[]> {
+    const seq = ++searchSeq
     searching.value = true
+    searchError.value = null
     clearError()
     try {
       const res = await wailsApi.model.searchHFFiltered({
@@ -129,9 +135,11 @@ export const useModelsStore = defineStore('models', () => {
         max_params: maxParams,
         min_bytes: minBytes,
         max_bytes: maxBytes,
+        only_usable: onlyUsable,
         page,
         page_size: pageSize,
       })
+      if (seq !== searchSeq) return []
       searchResults.value = res.items ?? []
       searchPage.value = res.page || page
       searchPageSize.value = res.page_size || pageSize
@@ -142,14 +150,20 @@ export const useModelsStore = defineStore('models', () => {
       lastMaxParams.value = maxParams
       lastMinBytes.value = minBytes
       lastMaxBytes.value = maxBytes
+      lastOnlyUsable.value = onlyUsable
       searchHasLoaded.value = true
       return searchResults.value
     } catch (err) {
-      setError(err)
+      if (seq !== searchSeq) return []
+      const fe = new FrontendError(parseAppError(err))
+      error.value = fe
+      searchError.value = fe
       searchHasLoaded.value = true
       return []
     } finally {
-      searching.value = false
+      if (seq === searchSeq) {
+        searching.value = false
+      }
     }
   }
 
@@ -355,12 +369,14 @@ export const useModelsStore = defineStore('models', () => {
     lastMaxParams,
     lastMinBytes,
     lastMaxBytes,
+    lastOnlyUsable,
     downloads,
     activeDownloads,
     hasFinishedDownloads,
     loadingPresets,
     loadingLocal,
     searching,
+    searchError,
     error,
     init,
     dispose,

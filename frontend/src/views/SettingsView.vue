@@ -201,12 +201,6 @@ async function handleInstallASR(): Promise<void> {
   if (ok) workbench.notify('语音识别环境 (asr-venv) 安装/修复完成', 'ok')
 }
 
-async function handleInstallTTS(): Promise<void> {
-  installLogs.value = []
-  const ok = await envStore.installTTS(form.value.pypi_mirror.trim())
-  if (ok) workbench.notify('语音合成环境 (tts-venv) 安装/修复完成', 'ok')
-}
-
 async function handleInstallVLM(): Promise<void> {
   installLogs.value = []
   const ok = await envStore.installVLM(form.value.pypi_mirror.trim())
@@ -752,36 +746,6 @@ async function handleExportDiagnostics(): Promise<void> {
             </div>
           </div>
 
-          <div class="venv-card">
-            <div class="venv-head">
-              <div>
-                <strong>语音合成环境（tts-venv）</strong>
-                <div class="field-hint">
-                  独立安装 Kokoro + misaki[zh]（需系统 espeak-ng，不含日语）
-                </div>
-              </div>
-              <span class="badge" :class="envStore.ttsReady ? 'badge-ok' : 'badge-neutral'">
-                {{ envStore.ttsReady ? '已就绪' : '未安装' }}
-              </span>
-            </div>
-            <div class="path-text">
-              组件：{{ envStore.status?.tts_packages || 'kokoro / soundfile（未安装）' }} · espeak-ng：{{ envStore.espeakFound ? '已就绪' : '未检测到' }}
-            </div>
-            <div class="venv-actions">
-              <button
-                type="button"
-                class="btn btn-sm"
-                :class="envStore.ttsReady ? 'btn-secondary' : 'btn-primary'"
-                :disabled="envStore.installingTTS"
-                @click="handleInstallTTS"
-              >
-                <Loader2 v-if="envStore.installingTTS" :size="12" class="spin" />
-                <Download v-else :size="12" />
-                <span>{{ envStore.ttsReady ? '修复/重检 tts-venv' : '安装 tts-venv' }}</span>
-              </button>
-            </div>
-          </div>
-
           <div v-if="!envStore.isTorch" class="venv-card">
             <div class="venv-head">
               <div>
@@ -938,7 +902,7 @@ async function handleExportDiagnostics(): Promise<void> {
         </div>
 
         <LogPanel
-          v-if="envStore.installingRuntime || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || envStore.installingASR || envStore.installingTTS || envStore.installingVLM || envStore.installingMLXAudio || envStore.installingQwenAudio || envStore.installingTorchPillow || installLogs.length > 0"
+          v-if="envStore.installingRuntime || envStore.installingGGUF || envStore.installingKB || envStore.downloadingKBModel || envStore.installingASR || envStore.installingVLM || envStore.installingMLXAudio || envStore.installingQwenAudio || envStore.installingTorchPillow || installLogs.length > 0"
           :logs="installLogs"
           title="环境安装与升级日志"
           max-height="210px"
