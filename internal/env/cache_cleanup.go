@@ -416,7 +416,28 @@ func (s *Service) scanUVCache(ctx context.Context) (string, int64) {
 	if statErr != nil || !info.IsDir() {
 		return "", 0
 	}
-	return cleanDir, dirRegularBytes(cleanDir)
+	return cleanDir, dirUVCacheBytes(cleanDir)
+}
+
+// dirUVCacheBytes 统计 uv 缓存目录体积，忽略 uv cache clean 会故意保留的顶层 CACHEDIR.TAG 与 .lock 标记文件。
+func dirUVCacheBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if filepath.Dir(p) == root {
+			name := d.Name()
+			if name == "CACHEDIR.TAG" || name == ".lock" {
+				return nil
+			}
+		}
+		if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func (s *Service) cleanUVCache(ctx context.Context) error {
