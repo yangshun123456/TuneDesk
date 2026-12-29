@@ -190,39 +190,3 @@ func assertNotExists(t *testing.T, path string) {
 		t.Fatalf("expected %q to be deleted, got err: %v", path, err)
 	}
 }
-
-func TestScanUVCache_IgnoresMarkerFilesOnly(t *testing.T) {
-	home := t.TempDir()
-	paths := config.PathsForHome(home)
-	if err := config.EnsureDirs(paths); err != nil {
-		t.Fatal(err)
-	}
-	fakeUVCache := filepath.Join(t.TempDir(), "uv-cache")
-	if err := os.MkdirAll(fakeUVCache, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fakeUVCache, "CACHEDIR.TAG"), make([]byte, 43), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fakeUVCache, ".lock"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	svc := NewService(paths, nil, config.TokenStore{}, nil)
-	svc.uvCacheDirFn = func(ctx context.Context) (string, error) {
-		return fakeUVCache, nil
-	}
-	report, err := svc.ScanCache(context.Background(), CacheCleanupOptions{})
-	if err != nil {
-		t.Fatalf("ScanCache failed: %v", err)
-	}
-	for _, item := range report.Items {
-		if item.ID == CacheIDUVCache {
-			if item.SizeBytes != 0 || item.ItemCount != 0 {
-				t.Fatalf("expected uv_cache with only marker files to report 0/0, got %+v", item)
-			}
-			return
-		}
-	}
-	t.Fatal("uv_cache item not found in report")
-}

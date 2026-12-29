@@ -53,31 +53,23 @@ def import_hf_hub():
 
 
 class ProgressReporter:
-    """线程安全的字节进度节流器（按文件 key 去重取最大值，避免重试/续传重复累加）。"""
+    """线程安全的字节进度节流器（默认每 ~300ms 输出一次）。"""
 
     def __init__(self, expected_total: int = 0, interval: float = 0.3) -> None:
         self._lock = threading.Lock()
         self._interval = interval
         self._expected_total = max(0, int(expected_total or 0))
-        self._bar_seq = 0
-        self._bar_totals: Dict[str, int] = {}
-        self._bar_bytes: Dict[str, int] = {}
-        self._legacy_total = 0
-        self._legacy_downloaded = 0
+        self._dynamic_total = 0
+        self._downloaded = 0
         self._start_time = time.monotonic()
         self._last_emit = 0.0
         self._last_downloaded = 0
         self._last_speed_time = self._start_time
 
-    def next_anon_key(self) -> str:
-        with self._lock:
-            self._bar_seq += 1
-            return f"__anon_{self._bar_seq}"
-
     def add_total(self, total: int) -> None:
         if total and total > 0:
             with self._lock:
-                self._legacy_total += int(total)
+                self._dynamic_total += int(total)
 
     def add_bytes(self, delta: int) -> None:
         if not delta:
@@ -85,40 +77,11 @@ class ProgressReporter:
         payload = None
         now = time.monotonic()
         with self._lock:
-            self._legacy_downloaded = max(0, self._legacy_downloaded + int(delta))
+            self._downloaded = max(0, self._downloaded + int(delta))
             if self._last_emit == 0.0 or (now - self._last_emit) >= self._interval:
                 payload = self._build_payload_locked(now)
         if payload is not None:
             emit(payload)
-
-    def update_bar(self, key: str, current_n: int, bar_total: Optional[int] = None) -> None:
-        payload = None
-        now = time.monotonic()
-        with self._lock:
-            if bar_total is not None and int(bar_total) > 0:
-                self._bar_totals[key] = max(self._bar_totals.get(key, 0), int(bar_total))
-            known_total = self._bar_totals.get(key, 0)
-            clamped = max(0, int(current_n))
-            if known_total > 0 and clamped > known_total:
-                clamped = known_total
-            prev = self._bar_bytes.get(key, 0)
-            if clamped > prev:
-                self._bar_bytes[key] = clamped
-            if self._last_emit == 0.0 or (now - self._last_emit) >= self._interval:
-                payload = self._build_payload_locked(now)
-        if payload is not None:
-            emit(payload)
-
-    def rename_bar(self, old_key: str, new_key: str) -> None:
-        if not old_key or not new_key or old_key == new_key:
-            return
-        with self._lock:
-            old_total = self._bar_totals.pop(old_key, 0)
-            if old_total > 0:
-                self._bar_totals[new_key] = max(self._bar_totals.get(new_key, 0), old_total)
-            old_bytes = self._bar_bytes.pop(old_key, 0)
-            if old_bytes > 0:
-                self._bar_bytes[new_key] = max(self._bar_bytes.get(new_key, 0), old_bytes)
 
     def flush(self) -> None:
         now = time.monotonic()
@@ -127,35 +90,28 @@ class ProgressReporter:
         emit(payload)
 
     def _build_payload_locked(self, now: float) -> Dict[str, Any]:
-        downloaded = sum(self._bar_bytes.values()) + self._legacy_downloaded
-        dynamic_total = sum(self._bar_totals.values()) + self._legacy_total
-        if self._expected_total > 0:
-            total = self._expected_total
-            if downloaded > total:
-                downloaded = total
-        else:
-            total = dynamic_total
-            if total < downloaded:
-                total = downloaded
+        total = self._expected_total if self._expected_total > 0 else self._dynamic_total
+        if total < self._downloaded:
+            total = self._downloaded
         dt = now - self._last_speed_time
         if dt > 0.05:
-            speed = max(0.0, (downloaded - self._last_downloaded) / dt)
+            speed = max(0.0, (self._downloaded - self._last_downloaded) / dt)
         else:
             elapsed = max(0.001, now - self._start_time)
-            speed = max(0.0, downloaded / elapsed)
+            speed = max(0.0, self._downloaded / elapsed)
         self._last_emit = now
-        self._last_downloaded = downloaded
+        self._last_downloaded = self._downloaded
         self._last_speed_time = now
         return {
             "event": "progress",
-            "downloaded": downloaded,
+            "downloaded": self._downloaded,
             "total": total,
             "speed": round(speed, 1),
         }
 
 
 def make_tqdm_class(reporter: ProgressReporter):
-    """构造兼容 huggingface_hub 的最小 tqdm 实现，仅对字节进度条按文件去重上报。"""
+    """构造兼容 huggingface_hub 的最小 tqdm 实现，仅对字节进度条累加下载量。"""
 
     class ProgressTqdm:
         def __init__(self, iterable=None, *args, **kwargs) -> None:
@@ -167,11 +123,11 @@ def make_tqdm_class(reporter: ProgressReporter):
             self.desc = str(kwargs.get("desc") or "")
             self.disable = bool(kwargs.get("disable", False))
             self._is_byte_bar = self.unit.upper() in ("B", "BYTES")
-            clean_desc = self.desc.strip()
-            self._bar_key = clean_desc if clean_desc else reporter.next_anon_key()
             if self._is_byte_bar:
-                bar_total = int(self.total) if self.total else None
-                reporter.update_bar(self._bar_key, self.initial, bar_total)
+                if self.total:
+                    reporter.add_total(int(self.total))
+                if self.initial > 0:
+                    reporter.add_bytes(self.initial)
 
         def __iter__(self):
             if self._iterable is None:
@@ -192,24 +148,22 @@ def make_tqdm_class(reporter: ProgressReporter):
                 n = 1
             self.n += n
             if self._is_byte_bar and n > 0:
-                bar_total = int(self.total) if self.total else None
-                reporter.update_bar(self._bar_key, int(self.n), bar_total)
+                reporter.add_bytes(int(n))
             return True
 
         def reset(self, total=None):
+            if self._is_byte_bar and self.n > 0:
+                reporter.add_bytes(-int(self.n))
             self.n = 0
             if total is not None:
+                old_total = int(self.total or 0)
                 self.total = total
-                if self._is_byte_bar:
-                    reporter.update_bar(self._bar_key, 0, int(total))
+                if self._is_byte_bar and int(total) > old_total:
+                    reporter.add_total(int(total) - old_total)
 
         def set_description(self, desc=None, refresh=True):
             if desc is not None:
                 self.desc = str(desc)
-                clean_desc = self.desc.strip()
-                if self._is_byte_bar and clean_desc and clean_desc != self._bar_key:
-                    reporter.rename_bar(self._bar_key, clean_desc)
-                    self._bar_key = clean_desc
 
         def set_description_str(self, desc=None, refresh=True):
             self.set_description(desc, refresh=refresh)

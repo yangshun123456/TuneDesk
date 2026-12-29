@@ -76,61 +76,6 @@ class TestHFHelperUsability(unittest.TestCase):
         self.assertEqual(self.hf._resolve_usable_query("custom", ["text-to-speech"], True), "custom")
         self.assertIsNone(self.hf._resolve_usable_query("", ["text-to-speech"], False))
 
-    def test_progress_reporter_dedupes_retries_and_preserves_expected_total(self) -> None:
-        events = []
-        orig_emit = self.hf.emit
-        self.hf.emit = lambda payload: events.append(payload)
-        try:
-            reporter = self.hf.ProgressReporter(expected_total=2500, interval=0.0)
-            tqdm_cls = self.hf.make_tqdm_class(reporter)
-
-            # 首次下载 model.safetensors 至 1000 B 后中断关闭
-            b1 = tqdm_cls(total=1800, initial=0, unit="B", desc="model.safetensors")
-            b1.update(1000)
-            b1.close()
-
-            # 断线重试/续传：以相同 desc、initial=1000 新建进度条并继续下载 300 B
-            b2 = tqdm_cls(total=1800, initial=1000, unit="B", desc="model.safetensors")
-            b2.update(300)
-            b2.close()
-
-            reporter.flush()
-            self.assertTrue(events)
-            last = events[-1]
-            self.assertEqual(last["downloaded"], 1300)
-            self.assertEqual(last["total"], 2500)
-
-            # 再次从 initial=1300 重试且调用 reset() 后重新下载 200 B，不得重复累加或撑大 total
-            b3 = tqdm_cls(total=1800, initial=1300, unit="B", desc="model.safetensors")
-            b3.reset(total=1800)
-            b3.update(200)
-            b3.close()
-            reporter.flush()
-            last = events[-1]
-            self.assertEqual(last["downloaded"], 1300)
-            self.assertEqual(last["total"], 2500)
-
-            # 另一文件以空 desc 创建后再 set_description 为真实文件名
-            b4 = tqdm_cls(total=700, initial=0, unit="B", desc="")
-            b4.set_description("speech_tokenizer/model.safetensors")
-            b4.update(700)
-            b4.close()
-            reporter.flush()
-            last = events[-1]
-            self.assertEqual(last["downloaded"], 2000)
-            self.assertEqual(last["total"], 2500)
-
-            # 若某个重试条异常超报，也不得把 total 改写超过 expected_total
-            b5 = tqdm_cls(total=1800, initial=1800, unit="B", desc="model.safetensors")
-            b5.update(400)
-            b5.close()
-            reporter.flush()
-            last = events[-1]
-            self.assertEqual(last["downloaded"], 2500)
-            self.assertEqual(last["total"], 2500)
-        finally:
-            self.hf.emit = orig_emit
-
 
 if __name__ == "__main__":
     unittest.main()
